@@ -337,7 +337,7 @@ object SeedData {
         ParseRuleEntity(
             id = "rule_cmb_expense_builtin",
             name = "招商银行支出模板",
-            packageName = "com.cmbchina.pb",
+            packageName = "cmb.pb",
             source = DataSource.CMB_APP,
             direction = TransactionType.EXPENSE,
             institution = "招商银行",
@@ -354,7 +354,7 @@ object SeedData {
         ParseRuleEntity(
             id = "rule_cmb_income_builtin",
             name = "招商银行收入模板",
-            packageName = "com.cmbchina.pb",
+            packageName = "cmb.pb",
             source = DataSource.CMB_APP,
             direction = TransactionType.INCOME,
             institution = "招商银行",

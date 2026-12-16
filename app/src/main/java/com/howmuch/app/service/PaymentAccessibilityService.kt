@@ -1,6 +1,7 @@
 package com.howmuch.app.service
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.howmuch.app.data.preferences.AppPreferencesRepository
@@ -18,6 +19,7 @@ class PaymentAccessibilityService : AccessibilityService() {
 
     @Inject lateinit var coordinator: TransactionIngestionCoordinator
     @Inject lateinit var preferencesRepository: AppPreferencesRepository
+    @Inject lateinit var diagnostics: ListenerDiagnostics
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -34,7 +36,20 @@ class PaymentAccessibilityService : AccessibilityService() {
             "com.eg.android.AlipayGphone",
             "com.unionpay"
         )
-        private val SCREEN_CUES = listOf("支付成功", "付款成功", "账单详情", "交易详情", "已存入零钱", "提现申请已提交")
+        private val SCREEN_CUES = listOf(
+            "支付成功", "付款成功", "已支付", "已付款", "收款成功", "已收钱", "扣款成功", "交易成功",
+            "账单详情", "交易详情", "已存入零钱", "提现申请已提交"
+        )
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        diagnostics.setAccessibilityConnected(true)
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        diagnostics.setAccessibilityConnected(false)
+        return super.onUnbind(intent)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

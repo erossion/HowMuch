@@ -187,4 +187,111 @@ class RuleParserEngineTest {
         assertEquals("4321", parsed.cardLast4)
         assertEquals("星巴克", parsed.merchant)
     }
+
+    @Test
+    fun parsesCmbRealPackageNameCmbPb() {
+        val parsed = engine.parse(
+            RawEventInput(
+                source = DataSource.CMB_APP,
+                packageName = "cmb.pb",
+                rawTitle = "动账提醒",
+                rawContent = "您账户8888于12月16日消费CNY 25.00，余额12320.67元"
+            )
+        )
+        assertNotNull(parsed)
+        assertEquals(DataSource.CMB_APP, parsed!!.source)
+        assertEquals(TransactionType.EXPENSE, parsed.direction)
+        assertEquals(2500L, parsed.baseAmountCents)
+        assertEquals("8888", parsed.cardLast4)
+        assertEquals(1232067L, parsed.reportedBalanceCents)
+    }
+
+    @Test
+    fun parsesWeChatPaidShortNoticeAndReceiptNotice() {
+        val expense = engine.parse(
+            RawEventInput(
+                source = DataSource.WECHAT_NOTIFY,
+                packageName = "com.tencent.mm",
+                rawTitle = "微信支付",
+                rawContent = "已支付¥18.00"
+            )
+        )
+        assertNotNull(expense)
+        assertEquals(TransactionType.EXPENSE, expense!!.direction)
+        assertEquals(1800L, expense.baseAmountCents)
+
+        val income = engine.parse(
+            RawEventInput(
+                source = DataSource.WECHAT_NOTIFY,
+                packageName = "com.tencent.mm",
+                rawTitle = "微信支付",
+                rawContent = "收款到账通知：收到付款50.00元"
+            )
+        )
+        assertNotNull(income)
+        assertEquals(TransactionType.INCOME, income!!.direction)
+        assertEquals(5000L, income.baseAmountCents)
+    }
+
+    @Test
+    fun parsesAlipayTransactionReminderAndIntegerYuan() {
+        val decimalExp = engine.parse(
+            RawEventInput(
+                source = DataSource.ALIPAY_NOTIFY,
+                packageName = "com.eg.android.AlipayGphone",
+                rawTitle = "交易提醒",
+                rawContent = "您有一笔18.00元的支出"
+            )
+        )
+        assertNotNull(decimalExp)
+        assertEquals(TransactionType.EXPENSE, decimalExp!!.direction)
+        assertEquals(1800L, decimalExp.baseAmountCents)
+
+        val intExp = engine.parse(
+            RawEventInput(
+                source = DataSource.ALIPAY_NOTIFY,
+                packageName = "com.eg.android.AlipayGphone",
+                rawTitle = "动账通知",
+                rawContent = "扣款18元"
+            )
+        )
+        assertNotNull(intExp)
+        assertEquals(TransactionType.EXPENSE, intExp!!.direction)
+        assertEquals(1800L, intExp.baseAmountCents)
+    }
+
+    @Test
+    fun parsesIcbcIntegerYuanWithLongParenthesizedMerchant() {
+        val parsed = engine.parse(
+            RawEventInput(
+                source = DataSource.ICBC_APP,
+                packageName = "com.icbc",
+                rawTitle = "工行通知",
+                rawContent = "您尾号1234卡支出(财付通-深圳市瑞幸咖啡有限公司)18元，余额12345.67元"
+            )
+        )
+        assertNotNull(parsed)
+        assertEquals(TransactionType.EXPENSE, parsed!!.direction)
+        assertEquals(1800L, parsed.baseAmountCents)
+        assertEquals("1234", parsed.cardLast4)
+        assertEquals("财付通-深圳市瑞幸咖啡有限公司", parsed.merchant)
+        assertEquals(1234567L, parsed.reportedBalanceCents)
+    }
+
+    @Test
+    fun parsesUnknownPushProxyPackageWithBankAnchor() {
+        val parsed = engine.parse(
+            RawEventInput(
+                source = DataSource.GENERIC_BANK_NOTIFY,
+                packageName = "com.vivo.pushservice",
+                rawTitle = "招商银行",
+                rawContent = "您尾号8888借记卡入账人民币500元，余额12845.67元"
+            )
+        )
+        assertNotNull(parsed)
+        assertEquals(TransactionType.INCOME, parsed!!.direction)
+        assertEquals(50000L, parsed.baseAmountCents)
+        assertEquals("8888", parsed.cardLast4)
+        assertEquals(1284567L, parsed.reportedBalanceCents)
+    }
 }

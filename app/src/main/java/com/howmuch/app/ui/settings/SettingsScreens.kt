@@ -331,7 +331,7 @@ private fun NotificationSettingsPage(
                     ToggleRow("清除短信通知", s.cancelSmsNotify) { viewModel.updateCancelNotify(sms = it) }
                     ToggleRow("清除微信独立支付通知（群聊永不误删）", s.cancelWeChatPayNotify) { viewModel.updateCancelNotify(wechat = it) }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("com.icbc" to "工行通知设置", "com.cmbchina.pb" to "招行通知设置", "com.unionpay" to "云闪付通知设置").forEach { (pkg, label) ->
+                        listOf("com.icbc" to "工行通知设置", "cmb.pb" to "招行通知设置", "com.unionpay" to "云闪付通知设置").forEach { (pkg, label) ->
                             OutlinedButton(onClick = {
                                 appLockManager.setExternalFlowExempt(true)
                                 val i = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
@@ -369,7 +369,7 @@ private fun NotificationSettingsPage(
                     }
                     Button(onClick = {
                         viewModel.updateMergeWindows(
-                            debounceText.toIntOrNull() ?: 15,
+                            debounceText.toIntOrNull() ?: 8,
                             backfillText.toIntOrNull() ?: 5
                         )
                         Toast.makeText(ctx, "时间窗已保存", Toast.LENGTH_SHORT).show()
@@ -380,6 +380,7 @@ private fun NotificationSettingsPage(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PermissionHealthPage(
     state: MainUiState,
@@ -418,10 +419,50 @@ private fun PermissionHealthPage(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { resumeTick++ }
 
+    val diag = state.diagnostics
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("实时服务连接诊断", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "通知监听实时连接：${if (diag.notificationListenerConnected) "已连接 ✓" else "未连接（若系统已授权请点下方重新绑定）"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (diag.notificationListenerConnected) HowMuchColors.IncomeLight else HowMuchColors.WarningAmber
+                    )
+                    Text(
+                        text = "无障碍服务实时连接：${if (diag.accessibilityConnected) "已连接 ✓" else "未连接（可选）"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (diag.accessibilityConnected) HowMuchColors.IncomeLight else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "本次启动已收到通知数：${diag.totalNotificationsSeen} 条" +
+                            if (diag.lastSeenPackage.isNotBlank()) "\n最近捕获：${diag.lastSeenPackage} (${diag.lastSeenTitle})" else "",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    diag.lastError?.let { err ->
+                        Text("最近异常：$err", style = MaterialTheme.typography.bodySmall, color = HowMuchColors.ExpenseLight)
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            HowMuchNotificationListenerService.requestRebindSafe(ctx)
+                            Toast.makeText(ctx, "已请求系统重新绑定通知监听服务", Toast.LENGTH_SHORT).show()
+                        }) { Text("重新绑定通知监听") }
+                        OutlinedButton(onClick = {
+                            appLockManager.setExternalFlowExempt(true)
+                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.parse("package:${ctx.packageName}")
+                            }
+                            ctx.startActivity(intent)
+                        }) { Text("应用信息（允许受限设置）") }
+                    }
+                }
+            }
+        }
         item {
             PermissionStatusCard(
                 title = "1. 通知使用权（核心必选）",
@@ -488,12 +529,13 @@ private fun PermissionHealthPage(
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("iQOO 15 / OriginOS 7 推荐设置", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text("iQOO 15 / OriginOS 7 排查与保活提示", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        "· 在「i管家 → 应用管理 → 权限管理 → 自启动」中允许 HowMuch 自启动\n" +
-                            "· 在「设置 → 电池 → 后台耗电管理」中设为「允许后台高耗电」（仅在有通知时触发，实际耗电极低）\n" +
-                            "· 多任务卡片下拉可锁定 HowMuch 不被一键清理\n" +
-                            "· 请确认工商银行、招商银行 App 内已开启“动账推送”",
+                        "· 若侧载安装后授权开关变灰或已授权仍“未连接”：点上方「应用信息 → 右上角⋮ → 允许受限设置」，再重新开关一次通知使用权\n" +
+                            "· 当前通知模式为「${state.settings.notificationMode.label}」：智能混合模式下默认单笔支出 ≥ ¥${state.settings.hybridExpenseThresholdCents / 100} 才即时提醒，小额会先静默记账（建议先切为「单笔合并」测试即时弹窗）\n" +
+                            "· 在「i管家 → 应用管理 → 权限管理 → 自启动」中允许 HowMuch 自启动\n" +
+                            "· 在「设置 → 电池 → 后台耗电管理」中设为「允许后台高耗电」\n" +
+                            "· 请确认工商银行、招商银行 App 内已开启“动账推送”，微信通知设置需开启“通知显示消息详情”",
                         style = MaterialTheme.typography.bodySmall
                     )
                     ToggleRow("启用轻量常驻保活前台通知（可选）", state.settings.keepAliveServiceEnabled) {
@@ -539,10 +581,12 @@ private fun PermissionStatusCard(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
-    var pkg by remember { mutableStateOf("com.cmbchina.pb") }
+    val ctx = LocalContext.current
+    var pkg by remember { mutableStateOf("cmb.pb") }
     var title by remember { mutableStateOf("招商银行动账提醒") }
     var content by remember { mutableStateOf("您账户8888于12月16日消费人民币18.00元，商户：财付通-瑞幸咖啡，当前余额12345.67元。") }
     var testResult by remember { mutableStateOf<RuleTestResult?>(null) }
+    var simStatus by remember { mutableStateOf<String?>(null) }
     var showAddRule by remember { mutableStateOf(false) }
 
     LazyColumn(
@@ -555,7 +599,7 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
                     Text("规则测试沙盒（粘贴任意短信或通知实时验证）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(
-                            "com.cmbchina.pb" to "招行",
+                            "cmb.pb" to "招行",
                             "com.icbc" to "工行",
                             "com.tencent.mm" to "微信",
                             "com.eg.android.AlipayGphone" to "支付宝",
@@ -567,15 +611,24 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
                     }
                     OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("通知标题 / 短信发件人") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = content, onValueChange = { content = it }, label = { Text("通知正文 / 短信全文") }, maxLines = 4, modifier = Modifier.fillMaxWidth())
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = {
                             testResult = viewModel.testParseInSandbox(pkg, title, content)
                         }) { Text("测试解析") }
+                        OutlinedButton(onClick = {
+                            viewModel.simulateIncomingEvent(pkg, title, content) { msg ->
+                                simStatus = msg
+                                Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        }) { Text("模拟入账测试") }
                         OutlinedButton(onClick = { showAddRule = true }) {
                             Icon(Icons.Default.Add, null)
                             Spacer(Modifier.width(4.dp))
                             Text("新增自定义规则")
                         }
+                    }
+                    simStatus?.let { msg ->
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     }
                     testResult?.let { res ->
                         val parsed = res.parsed
@@ -618,13 +671,28 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
         }
 
         item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ToggleRow("全量抓包诊断模式（临时记录所有 App 通知用于排查）", state.settings.debugCaptureAllNotifications) {
+                        viewModel.setDebugCaptureAllNotifications(it)
+                    }
+                    Text(
+                        "开启后可短暂接收一条银行/微信通知，下方日志会直接显示它的真实包名和完整原文，排查完可关闭。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        item {
             Text("最近原始事件审计日志 (${state.rawEvents.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
         }
         items(state.rawEvents.take(30), key = { it.id }) { ev ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(10.dp)) {
                     Text(
-                        "${ev.source.displayName} · ${AmountFormatter.formatDateTimeShort(ev.occurredAt)} · ${ev.ignoreReason ?: (ev.parsedDirection?.label ?: "已记录")}",
+                        "${ev.source.displayName} [${ev.packageName}] · ${AmountFormatter.formatDateTimeShort(ev.occurredAt)} · ${ev.ignoreReason ?: (ev.parsedDirection?.label ?: "已记录")}",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold
                     )

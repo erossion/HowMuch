@@ -39,8 +39,11 @@ import com.howmuch.app.domain.model.TransactionStatus
 import com.howmuch.app.domain.model.TransactionType
 import com.howmuch.app.domain.model.TransferSubType
 import com.howmuch.app.service.KeepAliveForegroundService
+import com.howmuch.app.service.ListenerDiagnosticState
+import com.howmuch.app.service.ListenerDiagnostics
 import com.howmuch.app.service.NotificationHubManager
 import com.howmuch.app.service.SummaryAlarmScheduler
+import com.howmuch.app.service.TransactionIngestionCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -66,7 +69,8 @@ data class MainUiState(
     val cycleStats: CycleStats? = null,
     val budgetProgresses: List<BudgetProgress> = emptyList(),
     val pendingUncategorizedCount: Int = 0,
-    val pendingReviewCount: Int = 0
+    val pendingReviewCount: Int = 0,
+    val diagnostics: ListenerDiagnosticState = ListenerDiagnosticState()
 )
 
 @HiltViewModel
@@ -81,7 +85,9 @@ class MainViewModel @Inject constructor(
     private val billImportReconciler: BillImportReconciler,
     private val backupProvider: LocalEncryptedBackupProvider,
     private val notificationHubManager: NotificationHubManager,
-    private val summaryAlarmScheduler: SummaryAlarmScheduler
+    private val summaryAlarmScheduler: SummaryAlarmScheduler,
+    private val coordinator: TransactionIngestionCoordinator,
+    private val listenerDiagnostics: ListenerDiagnostics
 ) : ViewModel() {
 
     private val cycleOffsetFlow = MutableStateFlow(0)
@@ -109,8 +115,9 @@ class MainViewModel @Inject constructor(
     val uiState: StateFlow<MainUiState> = combine(
         coreCollectionsFlow,
         ledgerCollectionsFlow,
-        cycleOffsetFlow
-    ) { core, ledger, offset ->
+        cycleOffsetFlow,
+        listenerDiagnostics.state
+    ) { core, ledger, offset, diagState ->
         val cycle = BudgetCycleCalculator.cycleForOffset(core.settings.budgetCycleStartDay, offset)
         val stats = accountingEngine.computeCycleStats(cycle)
         val progresses = accountingEngine.computeBudgetProgress(cycle)
@@ -137,7 +144,8 @@ class MainViewModel @Inject constructor(
             cycleStats = stats,
             budgetProgresses = progresses,
             pendingUncategorizedCount = uncatCount,
-            pendingReviewCount = reviewCount
+            pendingReviewCount = reviewCount,
+            diagnostics = diagState
         )
     }.stateIn(
         scope = viewModelScope,
@@ -501,20 +509,48 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun testParseInSandbox(packageName: String, title: String, content: String): RuleTestResult {
-        val source = when {
-            packageName == "com.icbc" -> DataSource.ICBC_APP
-            packageName.contains("cmb") -> DataSource.CMB_APP
-            packageName == "com.tencent.mm" -> DataSource.WECHAT_NOTIFY
-            packageName == "com.eg.android.AlipayGphone" -> DataSource.ALIPAY_NOTIFY
-            packageName == "com.unionpay" -> DataSource.UNIONPAY_NOTIFY
-            packageName == "sms" -> DataSource.GENERIC_BANK_SMS
-            else -> DataSource.GENERIC_BANK_NOTIFY
+    fun setDebugCaptureAllNotifications(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setDebugCaptureAllNotifications(enabled)
         }
+    }
+
+    private fun resolveSourceFromPackage(packageName: String): DataSource = when {
+        packageName == "com.icbc" || packageName.startsWith("com.icbc.") -> DataSource.ICBC_APP
+        packageName == "cmb.pb" || packageName.startsWith("cmb.") || packageName.contains("cmbchina") -> DataSource.CMB_APP
+        packageName == "com.tencent.mm" -> DataSource.WECHAT_NOTIFY
+        packageName == "com.eg.android.AlipayGphone" -> DataSource.ALIPAY_NOTIFY
+        packageName == "com.unionpay" || packageName.startsWith("com.unionpay.") -> DataSource.UNIONPAY_NOTIFY
+        packageName == "sms" -> DataSource.GENERIC_BANK_SMS
+        else -> DataSource.GENERIC_BANK_NOTIFY
+    }
+
+    fun testParseInSandbox(packageName: String, title: String, content: String): RuleTestResult {
+        val source = resolveSourceFromPackage(packageName)
         return parserEngine.parseWithDiagnostics(
             RawEventInput(source, packageName, title, content),
             uiState.value.parseRules
         )
+    }
+
+    fun simulateIncomingEvent(
+        packageName: String,
+        title: String,
+        content: String,
+        onResult: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val source = resolveSourceFromPackage(packageName)
+            val res = coordinator.processIncomingEvent(
+                RawEventInput(source, packageName, title, content)
+            )
+            val msg = if (res.isFinancialEvent) {
+                "模拟入账成功！若为单笔合并模式，将在 ${uiState.value.settings.debounceWindowSeconds} 秒防抖后推送汇总通知。"
+            } else {
+                "未识别为交易（已记录到下方原始日志可供检查）"
+            }
+            onResult(msg)
+        }
     }
 
     fun upsertParseRule(rule: ParseRuleEntity) {

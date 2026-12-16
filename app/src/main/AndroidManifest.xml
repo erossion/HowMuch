@@ -13,7 +13,10 @@
 
     <queries>
         <package android:name="com.icbc" />
+        <package android:name="com.icbc.elife" />
+        <package android:name="cmb.pb" />
         <package android:name="com.cmbchina.pb" />
+        <package android:name="com.cmbchina.ccd.pluto.cmbActivity" />
         <package android:name="com.tencent.mm" />
         <package android:name="com.eg.android.AlipayGphone" />
         <package android:name="com.unionpay" />

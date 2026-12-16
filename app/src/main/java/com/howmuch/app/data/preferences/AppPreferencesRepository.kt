@@ -31,7 +31,7 @@ data class AppSettings(
     val periodicTimes: List<String> = listOf("12:30", "21:30"),
     val periodicCountEnabled: Boolean = false,
     val periodicCountThreshold: Int = 5,
-    val debounceWindowSeconds: Int = 15,
+    val debounceWindowSeconds: Int = 8,
     val delayedBackfillMinutes: Int = 5,
     val cancelIcbcNotify: Boolean = true,
     val cancelCmbNotify: Boolean = true,
@@ -41,6 +41,7 @@ data class AppSettings(
     val cancelWeChatPayNotify: Boolean = false,
     val accessibilityEnabledByUser: Boolean = true,
     val keepAliveServiceEnabled: Boolean = false,
+    val debugCaptureAllNotifications: Boolean = false,
     val budgetCycleStartDay: Int = 1,
     val activeAutoTagId: String? = null,
     val biometricLockEnabled: Boolean = false,
@@ -87,6 +88,7 @@ class AppPreferencesRepository @Inject constructor(
         val CANCEL_WECHAT = booleanPreferencesKey("cancel_wechat")
         val A11Y_USER_ENABLED = booleanPreferencesKey("a11y_user_enabled")
         val KEEP_ALIVE_ENABLED = booleanPreferencesKey("keep_alive_enabled")
+        val DEBUG_CAPTURE_ALL = booleanPreferencesKey("debug_capture_all")
         val BUDGET_CYCLE_START_DAY = intPreferencesKey("budget_cycle_start_day")
         val ACTIVE_AUTO_TAG_ID = stringPreferencesKey("active_auto_tag_id")
         val BIOMETRIC_LOCK_ENABLED = booleanPreferencesKey("biometric_lock_enabled")
@@ -137,7 +139,7 @@ class AppPreferencesRepository @Inject constructor(
             periodicTimes = times,
             periodicCountEnabled = prefs[Keys.PERIODIC_COUNT_ENABLED] ?: false,
             periodicCountThreshold = prefs[Keys.PERIODIC_COUNT_THRESHOLD] ?: 5,
-            debounceWindowSeconds = prefs[Keys.DEBOUNCE_SECONDS] ?: 15,
+            debounceWindowSeconds = prefs[Keys.DEBOUNCE_SECONDS] ?: 8,
             delayedBackfillMinutes = prefs[Keys.BACKFILL_MINUTES] ?: 5,
             cancelIcbcNotify = prefs[Keys.CANCEL_ICBC] ?: true,
             cancelCmbNotify = prefs[Keys.CANCEL_CMB] ?: true,
@@ -147,6 +149,7 @@ class AppPreferencesRepository @Inject constructor(
             cancelWeChatPayNotify = prefs[Keys.CANCEL_WECHAT] ?: false,
             accessibilityEnabledByUser = prefs[Keys.A11Y_USER_ENABLED] ?: true,
             keepAliveServiceEnabled = prefs[Keys.KEEP_ALIVE_ENABLED] ?: false,
+            debugCaptureAllNotifications = prefs[Keys.DEBUG_CAPTURE_ALL] ?: false,
             budgetCycleStartDay = (prefs[Keys.BUDGET_CYCLE_START_DAY] ?: 1).coerceIn(1, 31),
             activeAutoTagId = prefs[Keys.ACTIVE_AUTO_TAG_ID]?.takeIf { it.isNotBlank() },
             biometricLockEnabled = prefs[Keys.BIOMETRIC_LOCK_ENABLED] ?: false,
@@ -232,6 +235,10 @@ class AppPreferencesRepository @Inject constructor(
 
     suspend fun setKeepAliveServiceEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.KEEP_ALIVE_ENABLED] = enabled }
+    }
+
+    suspend fun setDebugCaptureAllNotifications(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.DEBUG_CAPTURE_ALL] = enabled }
     }
 
     suspend fun setBudgetCycleStartDay(day: Int) {

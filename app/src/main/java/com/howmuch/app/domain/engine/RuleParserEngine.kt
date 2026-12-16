@@ -86,21 +86,28 @@ class RuleParserEngine @Inject constructor() {
                 parseAlipay(input, combined)
 
             input.source == DataSource.UNIONPAY_NOTIFY || input.source == DataSource.UNIONPAY_A11Y ||
-                input.packageName == "com.unionpay" ->
+                input.packageName == "com.unionpay" || input.packageName.startsWith("com.unionpay.") ->
                 parseUnionPay(input, combined)
 
             input.source == DataSource.ICBC_APP || input.source == DataSource.ICBC_SMS ||
-                input.packageName == "com.icbc" ||
+                input.packageName == "com.icbc" || input.packageName.startsWith("com.icbc.") ||
                 (isExplicitOrSms && (combined.contains("工商银行") || combined.contains("95588"))) ->
                 parseIcbc(input, combined)
 
             input.source == DataSource.CMB_APP || input.source == DataSource.CMB_SMS ||
+                input.packageName == "cmb.pb" || input.packageName.startsWith("cmb.") ||
                 input.packageName == "com.cmbchina.pb" || input.packageName.contains("cmbchina") ||
                 (isExplicitOrSms && (combined.contains("招商银行") || combined.contains("招行") || combined.contains("95555"))) ->
                 parseCmb(input, combined)
 
             combined.contains("云闪付") ->
                 parseUnionPay(input, combined)
+
+            combined.contains("工商银行") || combined.contains("95588") ->
+                parseIcbc(input, combined)
+
+            combined.contains("招商银行") || combined.contains("招行") || combined.contains("95555") ->
+                parseCmb(input, combined)
 
             else -> null
         }
@@ -273,17 +280,19 @@ class RuleParserEngine @Inject constructor() {
     private fun parseWeChat(input: RawEventInput, text: String): ParsedEvent? {
         // Ignore pure chat messages without financial markers
         val wechatFinancialMarkers = listOf(
-            "微信支付", "付款", "零钱", "提现", "转账", "红包", "收款", "退款", "支付成功", "已收钱", "已存入零钱"
+            "微信支付", "付款", "零钱", "提现", "转账", "红包", "收款", "退款",
+            "支付成功", "已支付", "已收钱", "收钱", "已存入零钱", "扣款", "消费",
+            "账单", "服务通知", "到账", "入账", "支出"
         )
         if (wechatFinancialMarkers.none { text.contains(it) }) return null
 
         // Special handling: WeChat withdrawal with fee
         if (text.contains("提现")) {
-            val amountCents = Regex("提现(?:金额)?[：:]?\\s*(?:¥|￥|RMB)?\\s*([0-9,]+\\.\\d{1,2}|[0-9,]+)\\s*元?")
+            val amountCents = Regex("提现(?:金额)?[：:]?\\s*(?:¥|￥|RMB|CNY)?\\s*([0-9,]+\\.\\d{1,2}|[0-9,]+)\\s*元?")
                 .find(text)?.groupValues?.getOrNull(1)?.let { parseYuanStringToCents(it) }
                 ?: extractCentsFromText(text)
                 ?: return null
-            val feeCents = Regex("手续费[：:]?\\s*(?:¥|￥|RMB)?\\s*([0-9,]+\\.\\d{1,2}|[0-9,]+)\\s*元?")
+            val feeCents = Regex("手续费[：:]?\\s*(?:¥|￥|RMB|CNY)?\\s*([0-9,]+\\.\\d{1,2}|[0-9,]+)\\s*元?")
                 .find(text)?.groupValues?.getOrNull(1)?.let { parseYuanStringToCents(it) } ?: 0L
             val targetLast4 = extractCardLast4(text)
             val targetBank = when {
@@ -350,7 +359,11 @@ class RuleParserEngine @Inject constructor() {
     }
 
     private fun parseAlipay(input: RawEventInput, text: String): ParsedEvent? {
-        val markers = listOf("支付宝", "花呗", "余额宝", "付款", "收款", "退款", "转账", "消费", "支付成功")
+        val markers = listOf(
+            "支付宝", "花呗", "余额宝", "付款", "收款", "退款", "转账", "消费",
+            "支付成功", "已支付", "支出", "收入", "扣款", "动账", "账单",
+            "到账", "入账", "支付", "元", "¥", "￥"
+        )
         if (markers.none { text.contains(it) }) return null
 
         val direction = when {
@@ -359,10 +372,12 @@ class RuleParserEngine @Inject constructor() {
                 text.contains("余额宝转出") || text.contains("充值") || text.contains("提现") ->
                 TransactionType.TRANSFER
             text.contains("收款") || text.contains("向你转账") || text.contains("已转入你") ||
-                text.contains("收钱") || text.contains("收入") ->
+                text.contains("收钱") || text.contains("收入") ||
+                text.contains("到账") || text.contains("入账") || text.contains("转入") ->
                 TransactionType.INCOME
             text.contains("付款") || text.contains("消费") || text.contains("支出") ||
-                text.contains("花呗") || text.contains("支付成功") ->
+                text.contains("扣款") || text.contains("已支付") ||
+                text.contains("花呗") || text.contains("支付成功") || text.contains("支付") ->
                 TransactionType.EXPENSE
             else -> detectDirection(text)
         } ?: return null
@@ -482,12 +497,14 @@ class RuleParserEngine @Inject constructor() {
             text.contains("退款") || text.contains("已退回") -> TransactionType.REFUND
             text.contains("提现") -> TransactionType.TRANSFER
             text.contains("收到") || text.contains("收款") || text.contains("已收钱") ||
-                text.contains("向你付款") || text.contains("已存入零钱") -> TransactionType.INCOME
+                text.contains("向你付款") || text.contains("已存入零钱") ||
+                text.contains("到账") || text.contains("入账") || text.contains("转入") -> TransactionType.INCOME
             text.contains("向") && text.contains("付款") -> TransactionType.EXPENSE
             text.contains("转账") && text.contains("发出") -> TransactionType.EXPENSE
             text.contains("向") && text.contains("转账") -> TransactionType.EXPENSE
-            text.contains("支付成功") || text.contains("付款") || text.contains("消费") ||
-                text.contains("发出") -> TransactionType.EXPENSE
+            text.contains("支付成功") || text.contains("已支付") || text.contains("付款") ||
+                text.contains("消费") || text.contains("扣款") || text.contains("支出") ||
+                text.contains("发出") || text.contains("支付") -> TransactionType.EXPENSE
             else -> null
         }
     }
@@ -566,7 +583,7 @@ class RuleParserEngine @Inject constructor() {
     }
 
     private fun extractBalanceCents(text: String): Long? {
-        val match = Regex("(?:余额|可用余额)(?:为)?(?:人民币|RMB|¥|￥)?\\s*([0-9,]+\\.\\d{1,2}|[0-9,]+)\\s*元?")
+        val match = Regex("(?:余额|可用余额)(?:为)?(?:人民币|RMB|CNY|¥|￥)?\\s*([0-9,]+\\.\\d{1,2}|[0-9,]+)\\s*元?")
             .find(text) ?: return null
         return parseYuanStringToCents(match.groupValues[1])
     }
@@ -618,19 +635,20 @@ class RuleParserEngine @Inject constructor() {
     }
 
     private fun extractCentsFromText(text: String): Long? {
-        // Remove balance portion so we don't accidentally pick balance as transaction amount
+        // Remove balance and fee portions so we don't accidentally pick balance/fee as transaction amount
         val withoutBalance = text.replace(
-            Regex("(?:当前)?(?:余额|可用余额|可用额度)(?:为)?(?:人民币|RMB|¥|￥)?\\s*[0-9,]+(?:\\.\\d{1,2})?\\s*元?"),
+            Regex("(?:当前)?(?:余额|可用余额|可用额度)(?:为)?(?:人民币|RMB|CNY|¥|￥)?\\s*[0-9,]+(?:\\.\\d{1,2})?\\s*元?"),
             " "
         ).replace(
-            Regex("手续费[：:]?\\s*(?:¥|￥|RMB)?\\s*[0-9,]+(?:\\.\\d{1,2})?\\s*元?"),
+            Regex("手续费[：:]?\\s*(?:¥|￥|RMB|CNY)?\\s*[0-9,]+(?:\\.\\d{1,2})?\\s*元?"),
             " "
         )
 
         val patterns = listOf(
-            Regex("(?:人民币|RMB|¥|￥)\\s*([0-9,]+\\.\\d{1,2})\\s*元?"),
-            Regex("([0-9,]+\\.\\d{1,2})\\s*元"),
-            Regex("(?:支出|消费|扣款|付款|转出|收入|入账|到账|转入|收款|退款|还款|提现)[^0-9]{0,12}?([0-9,]+(?:\\.\\d{1,2})?)\\s*元?")
+            Regex("(?:人民币|RMB|CNY|¥|￥)\\s*([0-9,]+(?:\\.\\d{1,2})?)\\s*元?"),
+            Regex("([0-9,]+(?:\\.\\d{1,2})?)\\s*元"),
+            Regex("(?:^|[^0-9])[+-]\\s*([0-9,]+\\.\\d{1,2})"),
+            Regex("(?:支出|消费|扣款|付款|转出|收入|入账|到账|转入|收款|退款|还款|提现)[^0-9]{0,32}?([0-9,]+(?:\\.\\d{1,2})?)\\s*元?")
         )
         for (re in patterns) {
             val m = re.find(withoutBalance) ?: continue

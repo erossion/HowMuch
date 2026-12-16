@@ -41,8 +41,12 @@ class TransactionIngestionCoordinator @Inject constructor(
         val parsed = diag.parsed
 
         if (parsed == null) {
-            // Keep non-OTP financial-candidate logs only when helpful for sandbox debugging
-            if (input.rawContent.any { it.isDigit() } && input.rawContent.length <= 500) {
+            // Log unmatched notifications from tracked packages (or numeric texts) for Rule Sandbox inspection
+            val isTrackedPkg = input.packageName in setOf(
+                "com.icbc", "cmb.pb", "com.cmbchina.pb", "com.tencent.mm",
+                "com.eg.android.AlipayGphone", "com.unionpay", "sms"
+            ) || input.packageName.startsWith("cmb.") || input.packageName.startsWith("com.icbc.")
+            if ((isTrackedPkg || input.rawContent.any { it.isDigit() }) && input.rawContent.length <= 500) {
                 store.upsertRawEvent(
                     RawEventEntity(
                         source = input.source,
