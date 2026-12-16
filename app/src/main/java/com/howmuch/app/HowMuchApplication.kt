@@ -6,6 +6,7 @@ import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
 import com.howmuch.app.data.local.DatabaseSeeder
 import com.howmuch.app.service.HowMuchNotificationListenerService
+import com.howmuch.app.service.ListenerHealthScheduler
 import com.howmuch.app.service.NotificationHubManager
 import com.howmuch.app.service.SummaryAlarmScheduler
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
@@ -23,6 +24,7 @@ class HowMuchApplication : Application(), Configuration.Provider {
     @Inject lateinit var seeder: DatabaseSeeder
     @Inject lateinit var notificationHubManager: NotificationHubManager
     @Inject lateinit var summaryAlarmScheduler: SummaryAlarmScheduler
+    @Inject lateinit var listenerHealthScheduler: ListenerHealthScheduler
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -41,6 +43,7 @@ class HowMuchApplication : Application(), Configuration.Provider {
         appScope.launch {
             seeder.ensureSeeded()
             summaryAlarmScheduler.scheduleNext()
+            listenerHealthScheduler.syncSchedule()
         }
     }
 }

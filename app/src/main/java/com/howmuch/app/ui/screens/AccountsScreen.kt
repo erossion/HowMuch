@@ -57,15 +57,19 @@ fun AccountsScreen(
     state: MainUiState,
     onUpsertAccount: (AccountEntity) -> Unit,
     onRepayCreditCard: (fromId: String, creditId: String, amountCents: Long, note: String) -> Unit,
-    onResolveCalibrationLog: (BalanceCalibrationLogEntity) -> Unit
+    onResolveCalibrationLog: (BalanceCalibrationLogEntity) -> Unit,
+    onCalibrateInvestmentEquity: (accountId: String, newEquityCents: Long, note: String) -> Unit = { _, _, _ -> }
 ) {
     var editingAccount by remember { mutableStateOf<AccountEntity?>(null) }
-    var showCreateAccount by remember { mutableStateOf(false) }
+    var createAccountType by remember { mutableStateOf<AccountType?>(null) }
     var repayTargetCard by remember { mutableStateOf<AccountEntity?>(null) }
+    var calibrateTarget by remember { mutableStateOf<AccountEntity?>(null) }
 
-    val assetAccounts = state.accounts.filter { it.type != AccountType.CREDIT_CARD }
+    val allAssets = state.accounts.filter { it.type != AccountType.CREDIT_CARD }
+    val regularAssetAccounts = allAssets.filter { it.type != AccountType.INVESTMENT }
+    val investmentAccounts = allAssets.filter { it.type == AccountType.INVESTMENT }
     val creditCards = state.accounts.filter { it.type == AccountType.CREDIT_CARD }
-    val totalAssets = assetAccounts.sumOf { it.balanceCents }
+    val totalAssets = allAssets.sumOf { it.balanceCents }
     val totalDebt = creditCards.sumOf { it.creditUsedCents }
     val netWorth = totalAssets - totalDebt
 
@@ -92,7 +96,7 @@ fun AccountsScreen(
                                 style = tabularNumberStyle(MaterialTheme.typography.headlineMedium, bold = true)
                             )
                         }
-                        OutlinedButton(onClick = { showCreateAccount = true }) {
+                        OutlinedButton(onClick = { createAccountType = AccountType.DEBIT_CARD }) {
                             Icon(Icons.Default.Add, null)
                             Spacer(Modifier.width(4.dp))
                             Text("添加账户")
@@ -134,7 +138,7 @@ fun AccountsScreen(
         item {
             Text("储蓄卡与电子钱包", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         }
-        items(assetAccounts, key = { it.id }) { acc ->
+        items(regularAssetAccounts, key = { it.id }) { acc ->
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -161,6 +165,71 @@ fun AccountsScreen(
                         text = AmountFormatter.formatCentsPlain(acc.balanceCents),
                         style = tabularNumberStyle(MaterialTheme.typography.titleMedium, bold = true)
                     )
+                }
+            }
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("投资与理财（期货 / 基金 / 理财）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                TextButton(onClick = { createAccountType = AccountType.INVESTMENT }) {
+                    Text("+ 添加期货/理财")
+                }
+            }
+        }
+        if (investmentAccounts.isEmpty()) {
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { createAccountType = AccountType.INVESTMENT }
+                ) {
+                    Text(
+                        text = "尚未添加投资账户。点击添加「期货保证金 / 朝朝宝 / 基金」账户：银期或理财划转会自动记为内部转账，并支持一键权益市值校准算盈亏（与日常消费预算隔离）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+        } else {
+            items(investmentAccounts, key = { it.id }) { acc ->
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { editingAccount = acc }
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = acc.name + (acc.cardLast4?.let { " ($it)" } ?: ""),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "${acc.type.label} · ${acc.institution.ifBlank { "银期/理财独立权益账户" }}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = AmountFormatter.formatCentsPlain(acc.balanceCents),
+                                style = tabularNumberStyle(MaterialTheme.typography.titleMedium, bold = true)
+                            )
+                            OutlinedButton(onClick = { calibrateTarget = acc }) {
+                                Text("校准权益")
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -255,6 +324,7 @@ fun AccountsScreen(
     editingAccount?.let { acc ->
         EditAccountDialog(
             initial = acc,
+            defaultType = acc.type,
             onDismiss = { editingAccount = null },
             onSave = {
                 onUpsertAccount(it)
@@ -263,13 +333,14 @@ fun AccountsScreen(
         )
     }
 
-    if (showCreateAccount) {
+    createAccountType?.let { defaultType ->
         EditAccountDialog(
             initial = null,
-            onDismiss = { showCreateAccount = false },
+            defaultType = defaultType,
+            onDismiss = { createAccountType = null },
             onSave = {
                 onUpsertAccount(it)
-                showCreateAccount = false
+                createAccountType = null
             }
         )
     }
@@ -277,11 +348,22 @@ fun AccountsScreen(
     repayTargetCard?.let { card ->
         RepayCreditCardDialog(
             card = card,
-            sourceAccounts = assetAccounts,
+            sourceAccounts = regularAssetAccounts,
             onDismiss = { repayTargetCard = null },
             onConfirm = { fromId, amountCents, note ->
                 onRepayCreditCard(fromId, card.id, amountCents, note)
                 repayTargetCard = null
+            }
+        )
+    }
+
+    calibrateTarget?.let { acc ->
+        CalibrateEquityDialog(
+            account = acc,
+            onDismiss = { calibrateTarget = null },
+            onConfirm = { newEquityCents, note ->
+                onCalibrateInvestmentEquity(acc.id, newEquityCents, note)
+                calibrateTarget = null
             }
         )
     }
@@ -291,11 +373,12 @@ fun AccountsScreen(
 @Composable
 private fun EditAccountDialog(
     initial: AccountEntity?,
+    defaultType: AccountType = AccountType.DEBIT_CARD,
     onDismiss: () -> Unit,
     onSave: (AccountEntity) -> Unit
 ) {
     var name by remember { mutableStateOf(initial?.name.orEmpty()) }
-    var type by remember { mutableStateOf(initial?.type ?: AccountType.DEBIT_CARD) }
+    var type by remember { mutableStateOf(initial?.type ?: defaultType) }
     var institution by remember { mutableStateOf(initial?.institution.orEmpty()) }
     var last4 by remember { mutableStateOf(initial?.cardLast4.orEmpty()) }
     var balanceText by remember {
@@ -335,7 +418,7 @@ private fun EditAccountDialog(
                 OutlinedTextField(
                     value = balanceText,
                     onValueChange = { balanceText = it },
-                    label = { Text(if (type == AccountType.CREDIT_CARD) "当前已用待还 (元)" else "当前余额 (元)") },
+                    label = { Text(if (type == AccountType.CREDIT_CARD) "当前已用待还 (元)" else if (type == AccountType.INVESTMENT) "当前账户总权益 (元)" else "当前余额 (元)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true
                 )
@@ -390,6 +473,53 @@ private fun EditAccountDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
         }
+    )
+}
+
+@Composable
+private fun CalibrateEquityDialog(
+    account: AccountEntity,
+    onDismiss: () -> Unit,
+    onConfirm: (newEquityCents: Long, note: String) -> Unit
+) {
+    var equityText by remember {
+        mutableStateOf(String.format(java.util.Locale.US, "%.2f", account.balanceCents / 100.0))
+    }
+    var note by remember { mutableStateOf("") }
+    val newCents = equityText.toDoubleOrNull()?.let { (it * 100.0).roundToLong() }
+    val delta = newCents?.let { it - account.balanceCents } ?: 0L
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("一键权益市值校准 · ${account.name}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("当前账面权益：${AmountFormatter.formatCentsPlain(account.balanceCents)}", style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(
+                    value = equityText,
+                    onValueChange = { equityText = it },
+                    label = { Text("最新账户总权益 (元)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true
+                )
+                if (newCents != null && delta != 0L) {
+                    val isProfit = delta > 0L
+                    Text(
+                        text = "将自动生成：${if (isProfit) "投资盈利 +" else "投资亏损 -"}${AmountFormatter.formatCentsPlain(kotlin.math.abs(delta))}（投资亏损已与日常消费预算隔离）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorForTransactionType(if (isProfit) TransactionType.INCOME else TransactionType.EXPENSE)
+                    )
+                }
+                OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("备注（如：本周螺纹钢平仓结算）") }, singleLine = true)
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = newCents != null && delta != 0L,
+                onClick = { if (newCents != null) onConfirm(newCents, note) }
+            ) { Text("确认生成盈亏流水") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
 }
 

@@ -24,7 +24,8 @@ class LocalRuleCategoryClassifier @Inject constructor(
         listOf("水费", "电费", "燃气", "物业", "宽带", "房租", "话费", "中国移动", "中国联通", "中国电信", "装修", "宜家") to "cat_exp_housing",
         listOf("医院", "药店", "大药房", "挂号", "门诊", "体检", "牙科", "医疗") to "cat_exp_medical",
         listOf("红包", "份子", "礼金", "送礼", "花店", "鲜花") to "cat_exp_social",
-        listOf("手续费", "服务费", "年费") to SeedData.CAT_EXPENSE_FEE
+        listOf("手续费", "服务费", "年费") to SeedData.CAT_EXPENSE_FEE,
+        listOf("投资亏损", "期货亏损", "平仓亏损", "理财亏损") to SeedData.CAT_EXPENSE_INVEST_LOSS
     )
 
     private val incomeKeywordMap: List<Pair<List<String>, String>> = listOf(
@@ -32,7 +33,7 @@ class LocalRuleCategoryClassifier @Inject constructor(
         listOf("奖金", "年终奖", "绩效", "分红", "补贴") to "cat_inc_bonus",
         listOf("红包") to "cat_inc_redpacket",
         listOf("转账", "收款", "向你付款", "收钱") to "cat_inc_transfer",
-        listOf("利息", "结息", "理财", "基金", "分红", "收益", "余额宝") to "cat_inc_invest",
+        listOf("利息", "结息", "理财", "基金", "分红", "收益", "余额宝", "期货", "股指", "债券", "朝朝宝", "活期+", "平仓盈利", "投资收益") to SeedData.CAT_INCOME_INVEST,
         listOf("报销", "差旅") to "cat_inc_reimburse"
     )
 

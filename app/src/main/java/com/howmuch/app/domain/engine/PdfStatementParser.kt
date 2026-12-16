@@ -146,7 +146,8 @@ object PdfStatementParser {
                 description = "卡号末四位: ${card4 ?: "-"}",
                 paymentMethod = if (card4 != null) "招商银行信用卡($card4)" else "招商银行信用卡",
                 externalOrderNo = null,
-                cardLast4 = card4
+                cardLast4 = card4,
+                hasTimeOfDay = false
             )
         }
 
@@ -324,7 +325,8 @@ object PdfStatementParser {
             description = tokens.joinToString(" ").take(80),
             paymentMethod = payMethod,
             externalOrderNo = null,
-            cardLast4 = cardLast4
+            cardLast4 = cardLast4,
+            hasTimeOfDay = dateStr.contains(":")
         )
     }
 

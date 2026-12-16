@@ -16,7 +16,9 @@ import javax.inject.Singleton
 object SeedData {
     const val CAT_EXPENSE_UNCATEGORIZED = "cat_exp_uncategorized"
     const val CAT_EXPENSE_FEE = "cat_exp_fee"
+    const val CAT_EXPENSE_INVEST_LOSS = "cat_exp_invest_loss"
     const val CAT_INCOME_UNCATEGORIZED = "cat_inc_uncategorized"
+    const val CAT_INCOME_INVEST = "cat_inc_invest"
 
     const val ACC_ICBC_DEBIT = "acc_icbc_debit"
     const val ACC_CMB_DEBIT = "acc_cmb_debit"
@@ -132,12 +134,23 @@ object SeedData {
             updatedAt = now
         ),
         CategoryEntity(
+            id = CAT_EXPENSE_INVEST_LOSS,
+            name = "投资亏损",
+            type = TransactionType.EXPENSE,
+            iconKey = "trending_down",
+            colorHex = "#546E7A",
+            sortOrder = 10,
+            isSystem = true,
+            createdAt = now,
+            updatedAt = now
+        ),
+        CategoryEntity(
             id = "cat_exp_other",
             name = "其他支出",
             type = TransactionType.EXPENSE,
             iconKey = "more_horiz",
             colorHex = "#546E7A",
-            sortOrder = 10,
+            sortOrder = 11,
             createdAt = now,
             updatedAt = now
         ),
@@ -195,7 +208,7 @@ object SeedData {
             updatedAt = now
         ),
         CategoryEntity(
-            id = "cat_inc_invest",
+            id = CAT_INCOME_INVEST,
             name = "理财收益",
             type = TransactionType.INCOME,
             iconKey = "trending_up",
@@ -441,6 +454,21 @@ class DatabaseSeeder @Inject constructor(
             }
             if (db.parseRuleDao().getAllRaw().isEmpty()) {
                 db.parseRuleDao().upsertAll(SeedData.defaultParseRules(now))
+            }
+            if (db.categoryDao().getById(SeedData.CAT_EXPENSE_INVEST_LOSS) == null) {
+                db.categoryDao().upsert(
+                    CategoryEntity(
+                        id = SeedData.CAT_EXPENSE_INVEST_LOSS,
+                        name = "投资亏损",
+                        type = TransactionType.EXPENSE,
+                        iconKey = "trending_down",
+                        colorHex = "#546E7A",
+                        sortOrder = 10,
+                        isSystem = true,
+                        createdAt = now,
+                        updatedAt = now
+                    )
+                )
             }
             seeded = true
         }

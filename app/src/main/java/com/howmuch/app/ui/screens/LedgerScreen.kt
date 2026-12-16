@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CallMerge
@@ -27,6 +28,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -49,10 +51,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.howmuch.app.data.local.SeedData
+import com.howmuch.app.data.local.entity.AccountEntity
 import com.howmuch.app.data.local.entity.RawEventEntity
 import com.howmuch.app.data.local.entity.TransactionEntity
+import com.howmuch.app.domain.engine.DuplicateSuspectGroup
 import com.howmuch.app.domain.model.AmountFormatter
 import com.howmuch.app.domain.model.TransactionStatus
 import com.howmuch.app.domain.model.TransactionType
@@ -63,6 +68,7 @@ import com.howmuch.app.ui.theme.tabularNumberStyle
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToLong
 
 enum class LedgerFilter(val label: String) {
     ALL("全部"),
@@ -79,7 +85,10 @@ fun LedgerScreen(
     initialFilter: LedgerFilter = LedgerFilter.ALL,
     onOpenTransaction: (TransactionEntity) -> Unit,
     onBatchCategorize: (List<String>, String) -> Unit,
-    onManualMerge: (String, String) -> Unit
+    onManualMerge: (String, String) -> Unit,
+    onMergeDuplicateGroup: (DuplicateSuspectGroup) -> Unit = {},
+    onMergeAllHighConfidenceDuplicates: () -> Unit = {},
+    onDismissDuplicateGroup: (String) -> Unit = {}
 ) {
     var activeFilter by remember(initialFilter) { mutableStateOf(initialFilter) }
     var searchQuery by remember { mutableStateOf("") }
@@ -89,6 +98,7 @@ fun LedgerScreen(
     var mergeSelectMode by remember { mutableStateOf(false) }
     var mergeSelectedIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var showBatchSheet by remember { mutableStateOf(false) }
+    var showDuplicateDialog by remember { mutableStateOf(false) }
 
     val accountMap = remember(state.accounts) { state.accounts.associateBy { it.id } }
     val categoryMap = remember(state.categories) { state.categories.associateBy { it.id } }
@@ -212,6 +222,29 @@ fun LedgerScreen(
             }
         }
 
+        if (state.duplicateSuspects.isNotEmpty()) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("检测到 ${state.duplicateSuspects.size} 组疑似重复账", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                        Text("含同日银行无时分秒流水/相近时间同额", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Button(onClick = { showDuplicateDialog = true }) {
+                        Text("核对/合并")
+                    }
+                }
+            }
+        }
+
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -280,6 +313,17 @@ fun LedgerScreen(
         }
     }
 
+    if (showDuplicateDialog && state.duplicateSuspects.isNotEmpty()) {
+        DuplicateReviewDialog(
+            suspects = state.duplicateSuspects,
+            accountMap = accountMap,
+            onDismiss = { showDuplicateDialog = false },
+            onMergeGroup = onMergeDuplicateGroup,
+            onMergeAllHighConfidence = onMergeAllHighConfidenceDuplicates,
+            onDismissPair = onDismissDuplicateGroup
+        )
+    }
+
     if (showBatchSheet) {
         val uncatExpenses = state.transactions.filter {
             it.status == TransactionStatus.BOOKED && it.categoryId == SeedData.CAT_EXPENSE_UNCATEGORIZED
@@ -321,6 +365,79 @@ fun LedgerScreen(
     }
 }
 
+@Composable
+fun DuplicateReviewDialog(
+    suspects: List<DuplicateSuspectGroup>,
+    accountMap: Map<String, AccountEntity>,
+    onDismiss: () -> Unit,
+    onMergeGroup: (DuplicateSuspectGroup) -> Unit,
+    onMergeAllHighConfidence: () -> Unit,
+    onDismissPair: (String) -> Unit
+) {
+    val highCount = suspects.count { it.highConfidence }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("疑似重复账单核对 (${suspects.size}组)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (highCount > 0) {
+                    Button(
+                        onClick = onMergeAllHighConfidence,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("一键合并高置信度组 ($highCount 组)")
+                    }
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().height(360.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(suspects, key = { it.pairKey }) { group ->
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "${if (group.highConfidence) "【高置信】" else "【疑似】"}${group.reason}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (group.highConfidence) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    "保留主记录：${group.primary.title}  ${AmountFormatter.formatSigned(group.primary.baseAmountCents, group.primary.type)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    "  ${AmountFormatter.formatDateTimeShort(group.primary.occurredAt)} · ${accountMap[group.primary.accountId]?.name ?: "账户"} · ${group.primary.mergedSources}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    "并入记录：${group.duplicate.title}  ${AmountFormatter.formatSigned(group.duplicate.baseAmountCents, group.duplicate.type)}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Text(
+                                    "  ${AmountFormatter.formatDateTimeShort(group.duplicate.occurredAt)} · ${accountMap[group.duplicate.accountId]?.name ?: "账户"} · ${group.duplicate.mergedSources}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = { onMergeGroup(group) }, modifier = Modifier.weight(1f)) {
+                                        Text("合并为一笔")
+                                    }
+                                    OutlinedButton(onClick = { onDismissPair(group.pairKey) }, modifier = Modifier.weight(1f)) {
+                                        Text("不是重复")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TransactionDetailSheet(
@@ -336,7 +453,8 @@ fun TransactionDetailSheet(
         newTargetAccountId: String?,
         newUserNote: String,
         newTagIds: List<String>,
-        learnMerchant: Boolean
+        learnMerchant: Boolean,
+        newAmountCents: Long?
     ) -> Unit,
     onConfirmPending: () -> Unit,
     onSplit: () -> Unit,
@@ -345,6 +463,11 @@ fun TransactionDetailSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedType by remember { mutableStateOf(tx.type) }
     var titleText by remember { mutableStateOf(tx.title) }
+    var amountText by remember(tx.id) {
+        mutableStateOf(
+            if (tx.baseAmountCents > 0L) String.format(Locale.US, "%.2f", tx.baseAmountCents / 100.0) else ""
+        )
+    }
     var selectedAccountId by remember { mutableStateOf(tx.accountId) }
     var selectedTargetAccountId by remember { mutableStateOf(tx.targetAccountId) }
     var selectedCategoryId by remember { mutableStateOf(tx.categoryId) }
@@ -352,6 +475,13 @@ fun TransactionDetailSheet(
     var selectedTagIds by remember { mutableStateOf(state.txTagMap[tx.id].orEmpty().toSet()) }
     var learnMerchant by remember { mutableStateOf(true) }
     var rawEvents by remember { mutableStateOf<List<RawEventEntity>>(emptyList()) }
+
+    val isZeroPlaceholder = tx.baseAmountCents == 0L
+    val resolvedAmountCents = if (isZeroPlaceholder) {
+        ((amountText.toDoubleOrNull() ?: 0.0) * 100.0).roundToLong().coerceAtLeast(0L)
+    } else {
+        tx.baseAmountCents
+    }
 
     LaunchedEffect(tx.id) {
         rawEvents = loadRawEvents(tx.id)
@@ -377,12 +507,16 @@ fun TransactionDetailSheet(
             ) {
                 Text("流水详情与编辑", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Text(
-                    text = AmountFormatter.formatSigned(
-                        baseCents = tx.baseAmountCents,
-                        type = selectedType,
-                        originalCents = tx.originalAmountCents,
-                        originalCurrency = tx.originalCurrency
-                    ),
+                    text = if (isZeroPlaceholder && resolvedAmountCents <= 0L) {
+                        "待补金额"
+                    } else {
+                        AmountFormatter.formatSigned(
+                            baseCents = resolvedAmountCents,
+                            type = selectedType,
+                            originalCents = if (isZeroPlaceholder) resolvedAmountCents else tx.originalAmountCents,
+                            originalCurrency = tx.originalCurrency
+                        )
+                    },
                     style = tabularNumberStyle(MaterialTheme.typography.headlineSmall, bold = true),
                     color = colorForTransactionType(selectedType)
                 )
@@ -395,10 +529,28 @@ fun TransactionDetailSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("此条置信度 ${tx.confidence}% · 待确认", style = MaterialTheme.typography.bodySmall)
-                        Button(onClick = { onConfirmPending(); onDismiss() }) { Text("确认入账") }
+                        Text(
+                            if (isZeroPlaceholder) "此条来自微信无金额通知，请补填金额或导入微信账单自动核销"
+                            else "此条置信度 ${tx.confidence}% · 待确认",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (!isZeroPlaceholder) {
+                            Button(onClick = { onConfirmPending(); onDismiss() }) { Text("确认入账") }
+                        }
                     }
                 }
+            }
+
+            if (isZeroPlaceholder) {
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = { amountText = it },
+                    label = { Text("补全真实金额 (元)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
 
             OutlinedTextField(
@@ -548,19 +700,23 @@ fun TransactionDetailSheet(
                 Row {
                     OutlinedButton(onClick = onDismiss) { Text("取消") }
                     Spacer(Modifier.width(8.dp))
-                    Button(onClick = {
-                        onSave(
-                            selectedType,
-                            titleText,
-                            selectedCategoryId,
-                            selectedAccountId,
-                            selectedTargetAccountId,
-                            userNote,
-                            selectedTagIds.toList(),
-                            learnMerchant
-                        )
-                        onDismiss()
-                    }) { Text("保存") }
+                    Button(
+                        enabled = resolvedAmountCents > 0L,
+                        onClick = {
+                            onSave(
+                                selectedType,
+                                titleText,
+                                selectedCategoryId,
+                                selectedAccountId,
+                                selectedTargetAccountId,
+                                userNote,
+                                selectedTagIds.toList(),
+                                learnMerchant,
+                                if (isZeroPlaceholder) resolvedAmountCents else null
+                            )
+                            onDismiss()
+                        }
+                    ) { Text("保存") }
                 }
             }
         }

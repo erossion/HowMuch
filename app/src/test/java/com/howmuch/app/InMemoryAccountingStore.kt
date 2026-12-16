@@ -116,10 +116,33 @@ class InMemoryAccountingStore(seedDefaults: Boolean = true) : AccountingStore {
         rawEvents[event.id] = event
     }
 
+    override suspend fun deleteRawEventById(id: String) {
+        rawEvents.remove(id)
+    }
+
+    override suspend fun deleteUnlinkedRawEvents() {
+        rawEvents.entries.removeAll { it.value.transactionId == null }
+    }
+
+    override suspend fun deleteAllRawEvents() {
+        rawEvents.clear()
+    }
+
     override suspend fun trimOldRawEvents(keepLimit: Int) {
-        if (rawEvents.size <= keepLimit) return
-        val keepIds = rawEvents.values.sortedByDescending { it.occurredAt }.take(keepLimit).map { it.id }.toSet()
-        rawEvents.keys.retainAll(keepIds)
+        val expireBeforeMs = System.currentTimeMillis() - 14L * 24 * 60 * 60 * 1000L
+        val keepUnlinkedIds = rawEvents.values
+            .filter { it.transactionId == null && it.occurredAt >= expireBeforeMs }
+            .sortedByDescending { it.occurredAt }
+            .take(keepLimit)
+            .map { it.id }
+            .toSet()
+        val keepLinkedIds = rawEvents.values
+            .filter { it.transactionId != null }
+            .sortedByDescending { it.occurredAt }
+            .take(500)
+            .map { it.id }
+            .toSet()
+        rawEvents.keys.retainAll(keepUnlinkedIds + keepLinkedIds)
     }
 
     override suspend fun getMerchantRules(): List<MerchantCategoryRuleEntity> =

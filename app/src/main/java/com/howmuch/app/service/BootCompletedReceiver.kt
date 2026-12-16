@@ -16,6 +16,7 @@ import javax.inject.Inject
 class BootCompletedReceiver : BroadcastReceiver() {
 
     @Inject lateinit var preferencesRepository: AppPreferencesRepository
+    @Inject lateinit var listenerHealthScheduler: ListenerHealthScheduler
 
     override fun onReceive(context: Context?, intent: Intent?) {
         val ctx = context ?: return
@@ -29,6 +30,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
+                listenerHealthScheduler.syncSchedule()
                 val settings = preferencesRepository.current()
                 if (settings.keepAliveServiceEnabled) {
                     runCatching { KeepAliveForegroundService.start(ctx) }

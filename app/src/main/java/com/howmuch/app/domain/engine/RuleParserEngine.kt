@@ -18,6 +18,12 @@ data class RuleTestResult(
     val ignoreReason: String? = null
 )
 
+data class WeChatNoAmountCue(
+    val isRedPacket: Boolean,
+    val counterparty: String,
+    val rawSummary: String
+)
+
 @Singleton
 class RuleParserEngine @Inject constructor() {
 
@@ -113,7 +119,7 @@ class RuleParserEngine @Inject constructor() {
         }
 
         if (specialized != null) {
-            return RuleTestResult(specialized, "内置专项规则 (${specialized.source.displayName})")
+            return RuleTestResult(enrichInvestmentTargets(specialized, combined), "内置专项规则 (${specialized.source.displayName})")
         }
 
         // 3. Enabled DB built-in rules (if user customized any)
@@ -122,20 +128,20 @@ class RuleParserEngine @Inject constructor() {
             .sortedBy { it.priority }
         for (rule in dbBuiltIn) {
             tryMatchCustomRule(rule, input, combined)?.let { parsed ->
-                return RuleTestResult(parsed, "规则模板: ${rule.name}")
+                return RuleTestResult(enrichInvestmentTargets(parsed, combined), "规则模板: ${rule.name}")
             }
         }
 
         // 4. Generic bank fallback
         val fallback = parseGenericBankFallback(input, combined)
         if (fallback != null) {
-            return RuleTestResult(fallback, "通用银行兜底规则")
+            return RuleTestResult(enrichInvestmentTargets(fallback, combined), "通用银行兜底规则")
         }
 
         // 5. Universal financial semantic fallback (captures monitored/custom apps cleanly)
         val universal = parseUniversalFinancialFallback(input, combined)
         if (universal != null) {
-            return RuleTestResult(universal, "通用金融语义识别")
+            return RuleTestResult(enrichInvestmentTargets(universal, combined), "通用金融语义识别")
         }
 
         return RuleTestResult(null, "未匹配", "未检测到可识别的金融交易要素")
@@ -143,6 +149,67 @@ class RuleParserEngine @Inject constructor() {
 
     fun parse(input: RawEventInput, customRules: List<ParseRuleEntity> = emptyList()): ParsedEvent? =
         parseWithDiagnostics(input, customRules).parsed
+
+    fun detectWeChatNoAmountEvent(input: RawEventInput): WeChatNoAmountCue? {
+        if (input.packageName != "com.tencent.mm" && input.source != DataSource.WECHAT_NOTIFY) {
+            return null
+        }
+        val combined = listOf(input.rawTitle, input.rawContent)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+            .replace('\n', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (combined.isBlank()) return null
+        if (extractCentsFromText(combined) != null) return null
+
+        val isRedPacket = combined.contains("[微信红包]") ||
+            combined.contains("发来一个红包") ||
+            (combined.contains("微信红包") && combined.contains("恭喜发财"))
+        val isTransfer = combined.contains("[转账]") ||
+            combined.contains("向你转账") ||
+            combined.contains("收到一笔转账") ||
+            combined.contains("转账给你")
+        if (!isRedPacket && !isTransfer) return null
+
+        val cleanTitle = input.rawTitle.trim()
+            .takeIf { it.isNotBlank() && it != "微信" && it != "WeChat" && it != "微信支付" }
+        val senderFromBody = Regex("^([^:：\\[\\]]{1,24})\\s*[:：]").find(input.rawContent.trim())
+            ?.groupValues?.getOrNull(1)?.trim()
+            ?.takeIf { it.isNotBlank() && it != "微信" && !it.startsWith("[") }
+        val counterparty = (cleanTitle ?: senderFromBody ?: "微信好友")
+            .replace(Regex("^\\[\\d+条\\]"), "")
+            .trim()
+            .ifBlank { "微信好友" }
+
+        return WeChatNoAmountCue(
+            isRedPacket = isRedPacket,
+            counterparty = counterparty,
+            rawSummary = combined.take(120)
+        )
+    }
+
+    private fun enrichInvestmentTargets(parsed: ParsedEvent, combined: String): ParsedEvent {
+        if (parsed.transferSubType != TransferSubType.INVESTMENT_TRANSFER) return parsed
+        val isRedeemOrOutflow = combined.contains("赎回") ||
+            combined.contains("出金") ||
+            combined.contains("银期转出") ||
+            combined.contains("转银行") ||
+            combined.contains("朝朝宝转出") ||
+            combined.contains("已转出") ||
+            (combined.contains("转入") && (combined.contains("储蓄卡") || combined.contains("尾号") || combined.contains("银行卡")) &&
+                !combined.contains("转入期货") && !combined.contains("转入理财") && !combined.contains("转入基金") && !combined.contains("朝朝宝转入"))
+        return if (isRedeemOrOutflow) {
+            parsed.copy(
+                accountHint = "投资理财",
+                targetAccountHint = parsed.institution ?: "招商银行"
+            )
+        } else {
+            parsed.copy(
+                targetAccountHint = "投资理财"
+            )
+        }
+    }
 
     private fun tryMatchCustomRule(
         rule: ParseRuleEntity,
@@ -534,6 +601,16 @@ class RuleParserEngine @Inject constructor() {
     }
 
     private fun detectDirection(text: String): TransactionType? {
+        val investTransferKeywords = listOf(
+            "银期转账", "银期转入", "银期转出", "期货保证金", "期货入金", "期货出金",
+            "银证转账", "证券转存", "证券转银行", "理财申购", "理财赎回", "基金申购", "基金赎回",
+            "朝朝宝转入", "朝朝宝转出"
+        )
+        if (investTransferKeywords.any { text.contains(it) } &&
+            !text.contains("收益") && !text.contains("分红") && !text.contains("利息")
+        ) {
+            return TransactionType.TRANSFER
+        }
         val withoutPayBrands = text
             .replace("支付宝", "")
             .replace("微信支付", "")
@@ -587,6 +664,9 @@ class RuleParserEngine @Inject constructor() {
         return when {
             text.contains("提现") -> TransferSubType.WECHAT_WITHDRAW
             text.contains("信用卡") || text.contains("还款") -> TransferSubType.CREDIT_CARD_REPAY
+            text.contains("银期") || text.contains("期货") || text.contains("银证") ||
+                text.contains("理财") || text.contains("基金") || text.contains("朝朝宝") ->
+                TransferSubType.INVESTMENT_TRANSFER
             text.contains("余额宝") -> TransferSubType.YUEBAO_MOVE
             text.contains("充值") -> TransferSubType.TOP_UP
             institution != null && institution.contains("银行") -> TransferSubType.BANK_TRANSFER

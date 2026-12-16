@@ -12,6 +12,8 @@ import com.howmuch.app.domain.model.ReadableNoteFormatter
 import com.howmuch.app.domain.model.TransactionStatus
 import com.howmuch.app.domain.model.TransactionType
 import com.howmuch.app.domain.model.TransferSubType
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -37,6 +39,7 @@ class DeduplicationFusionEngine @Inject constructor(
     private val store: AccountingStore,
     private val accountingEngine: AccountingEngine
 ) {
+    private val ingestionMutex = Mutex()
 
     suspend fun ingestParsedEvent(
         parsed: ParsedEvent,
@@ -44,7 +47,7 @@ class DeduplicationFusionEngine @Inject constructor(
         realtimeDebounceWindowMs: Long = 15_000L,
         delayedBackfillWindowMs: Long = 5 * 60_000L,
         autoTagId: String? = null
-    ): IngestionOutcome {
+    ): IngestionOutcome = ingestionMutex.withLock {
         val now = System.currentTimeMillis()
 
         // 1. Exact duplicate suppression (same fingerprint within 30s)
@@ -71,36 +74,36 @@ class DeduplicationFusionEngine @Inject constructor(
                     ignoreReason = "重复指纹跳过"
                 )
             )
-            return IngestionOutcome.DuplicateIgnored
+            return@withLock IngestionOutcome.DuplicateIgnored
         }
 
-        // Gather candidates inside extended window (for withdrawal pairing up to 10m, standard backfill up to delayedBackfillWindowMs)
+        // Gather candidates inside symmetric extended window
         val searchRadius = maxOf(delayedBackfillWindowMs, 10 * 60_000L)
         val candidates = store.getTransactionsInRange(
             parsed.occurredAt - searchRadius,
-            parsed.occurredAt + realtimeDebounceWindowMs
+            parsed.occurredAt + searchRadius
         ).filter { it.status != TransactionStatus.IGNORED }
 
         // 2. Check WeChat Withdrawal <-> Bank Inflow fee-tolerance pairing
         findWithdrawalMatch(parsed, candidates)?.let { matchedTx ->
-            return handleWithdrawalMerge(parsed, matchedTx, realtimeDebounceWindowMs, autoTagId)
+            return@withLock handleWithdrawalMerge(parsed, matchedTx, realtimeDebounceWindowMs, autoTagId)
         }
 
         // 3. Check Cross-Account Credit Card Repayment / Transfer pairing
         findTransferPairMatch(parsed, candidates, delayedBackfillWindowMs)?.let { matchedTx ->
-            return handleCreditCardRepayMerge(parsed, matchedTx, realtimeDebounceWindowMs)
+            return@withLock handleCreditCardRepayMerge(parsed, matchedTx, realtimeDebounceWindowMs)
         }
 
-        // 4. Standard cross-source dedup & fusion within backfill window
+        // 4. Standard cross-source / <=10s same-source refresh dedup & fusion within backfill window
         val standardCandidates = candidates.filter {
             abs(it.occurredAt - parsed.occurredAt) <= maxOf(realtimeDebounceWindowMs, delayedBackfillWindowMs)
         }
         findCrossSourceMatch(parsed, standardCandidates)?.let { existingTx ->
-            return mergeIntoExistingTransaction(parsed, existingTx, classifier, realtimeDebounceWindowMs)
+            return@withLock mergeIntoExistingTransaction(parsed, existingTx, classifier, realtimeDebounceWindowMs)
         }
 
         // 5. No match -> Book new transaction (or WeChat withdrawal + linked fee split)
-        return createNewTransaction(parsed, classifier, autoTagId)
+        createNewTransaction(parsed, classifier, autoTagId)
     }
 
     private fun existingSourcesOf(tx: TransactionEntity): List<DataSource> =
@@ -392,9 +395,17 @@ class DeduplicationFusionEngine @Inject constructor(
             if (tx.baseAmountCents != incoming.baseAmountCents) return@firstOrNull false
             if (tx.type != incoming.direction) return@firstOrNull false
 
-            // CRITICAL INVARIANT: Same DataSource NEVER merges with itself!
             val existingSources = existingSourcesOf(tx)
-            if (incoming.source in existingSources) return@firstOrNull false
+            if (incoming.source in existingSources) {
+                // Only merge same-source rapid refresh notifications within 10 seconds that describe the same transaction
+                val within10s = abs(tx.occurredAt - incoming.occurredAt) <= 10_000L
+                val sameSubject = tx.merchant.isNullOrBlank() ||
+                    incoming.merchant.isNullOrBlank() ||
+                    tx.merchant.contains(incoming.merchant, true) ||
+                    incoming.merchant.contains(tx.merchant, true) ||
+                    (!incoming.cardLast4.isNullOrBlank() && tx.autoNote.contains(incoming.cardLast4))
+                return@firstOrNull within10s && sameSubject
+            }
 
             // Channel linkage or cross-channel confirmation
             val hasPaymentAndBankMix =
@@ -495,9 +506,10 @@ class DeduplicationFusionEngine @Inject constructor(
 
         recordRawEvent(incoming, updated.id, isMerged = true)
 
-        if (incoming.reportedBalanceCents != null) {
+        val calibrationAccountId = resolveReportedBalanceAccountId(incoming, resolvedAccountId, updated.targetAccountId)
+        if (incoming.reportedBalanceCents != null && calibrationAccountId != null) {
             accountingEngine.calibrateBalance(
-                accountId = resolvedAccountId,
+                accountId = calibrationAccountId,
                 reportedBalanceCents = incoming.reportedBalanceCents,
                 source = incoming.source,
                 transactionId = updated.id,
@@ -505,6 +517,23 @@ class DeduplicationFusionEngine @Inject constructor(
             )
         }
         return IngestionOutcome.Merged(updated, isDelayedBackfill = isDelayed)
+    }
+
+    private fun resolveReportedBalanceAccountId(
+        event: ParsedEvent,
+        resolvedAccountId: String,
+        targetAccountId: String?
+    ): String? {
+        if (event.reportedBalanceCents == null) return null
+        val pointsToCardBalance = (
+            event.transferSubType == TransferSubType.INVESTMENT_TRANSFER &&
+                event.accountHint == "投资理财"
+            ) || event.transferSubType == TransferSubType.WECHAT_WITHDRAW
+        val fromBankOrCard = !event.cardLast4.isNullOrBlank() || event.source.isBankSource()
+        if (pointsToCardBalance && fromBankOrCard) {
+            return targetAccountId
+        }
+        return resolvedAccountId
     }
 
     private suspend fun createNewTransaction(
@@ -601,7 +630,12 @@ class DeduplicationFusionEngine @Inject constructor(
         }
 
         val targetAcc = if (parsed.direction == TransactionType.TRANSFER) {
-            val targetLast4 = if (parsed.transferSubType == TransferSubType.WECHAT_WITHDRAW) parsed.cardLast4 else null
+            val targetLast4 = if (
+                parsed.transferSubType == TransferSubType.WECHAT_WITHDRAW ||
+                (parsed.transferSubType == TransferSubType.INVESTMENT_TRANSFER && parsed.accountHint == "投资理财")
+            ) {
+                parsed.cardLast4
+            } else null
             accountingEngine.resolveTargetAccount(parsed.targetAccountHint, targetLast4)
                 ?.takeIf { it.id != account.id }
         } else null
@@ -653,9 +687,10 @@ class DeduplicationFusionEngine @Inject constructor(
             if (tx.type == TransactionType.REFUND) {
                 tx = accountingEngine.findAndLinkRefundTarget(tx) ?: tx
             }
-            if (parsed.reportedBalanceCents != null) {
+            val calibrationAccountId = resolveReportedBalanceAccountId(parsed, account.id, targetAcc?.id)
+            if (parsed.reportedBalanceCents != null && calibrationAccountId != null) {
                 accountingEngine.calibrateBalance(
-                    accountId = account.id,
+                    accountId = calibrationAccountId,
                     reportedBalanceCents = parsed.reportedBalanceCents,
                     source = parsed.source,
                     transactionId = tx.id,
@@ -742,16 +777,40 @@ class DeduplicationFusionEngine @Inject constructor(
         }
         accountingEngine.softDeleteTransaction(secondaryId)
 
+        val primaryDateOnly = DuplicateDetector.isLikelyDateOnly(primary)
+        val secondaryDateOnly = DuplicateDetector.isLikelyDateOnly(secondary)
+        val preferSecondaryMeta = primaryDateOnly && !secondaryDateOnly
+
+        val resolvedOccurredAt = if (preferSecondaryMeta) secondary.occurredAt else primary.occurredAt
+        val primaryGenericTitle = primary.merchant.isNullOrBlank() ||
+            primary.title.contains("银行") || primary.title.endsWith("支出") || primary.title.endsWith("收入")
+        val resolvedTitle = when {
+            preferSecondaryMeta && primaryGenericTitle -> secondary.merchant ?: secondary.title
+            preferSecondaryMeta && !secondary.merchant.isNullOrBlank() -> secondary.merchant
+            else -> primary.title
+        }
+        val resolvedMerchant = when {
+            preferSecondaryMeta && !secondary.merchant.isNullOrBlank() -> secondary.merchant
+            primary.merchant.isNullOrBlank() -> secondary.merchant
+            else -> primary.merchant
+        }
+
         val mergedSources = (existingSourcesOf(primary) + existingSourcesOf(secondary)).distinct()
         val combinedUserNote = listOf(primary.userNote, secondary.userNote)
             .filter { it.isNotBlank() }
             .distinct()
             .joinToString("; ")
-        val mergedAuto = "${primary.autoNote} | 手动合并(${secondary.title} ${AmountFormatter.formatCentsPlain(secondary.baseAmountCents)})"
+        val cleanedPrimaryAuto = primary.autoNote.replace(" | 纯日期流水(无时分秒)", "")
+        val mergedAuto = "$cleanedPrimaryAuto | 手动合并(${secondary.title} ${AmountFormatter.formatCentsPlain(secondary.baseAmountCents)})"
 
         val updatedPrimary = primary.copy(
+            title = resolvedTitle,
+            merchant = resolvedMerchant,
+            occurredAt = resolvedOccurredAt,
+            externalOrderNo = primary.externalOrderNo ?: secondary.externalOrderNo,
             userNote = combinedUserNote,
             autoNote = mergedAuto,
+            reconciled = primary.reconciled || secondary.reconciled,
             sourceCount = primary.sourceCount + secondary.sourceCount,
             mergedSources = mergedSources.joinToString(",") { it.name },
             updatedAt = now,

@@ -51,6 +51,7 @@ import com.howmuch.app.ui.security.BackgroundPrivacyShield
 import com.howmuch.app.ui.security.BiometricHelper
 import com.howmuch.app.ui.security.LockScreenGate
 import com.howmuch.app.ui.settings.SettingsFlowHost
+import com.howmuch.app.ui.settings.SettingsSubPage
 import com.howmuch.app.ui.theme.HowMuchTheme
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
@@ -70,6 +71,7 @@ class MainActivity : FragmentActivity() {
     @Inject lateinit var listenerDiagnostics: ListenerDiagnostics
 
     private var deepLinkTxId = mutableStateOf<String?>(null)
+    private var deepLinkSettingsPage = mutableStateOf<SettingsSubPage?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -113,7 +115,9 @@ class MainActivity : FragmentActivity() {
                         appLockManager = appLockManager,
                         activity = this@MainActivity,
                         deepLinkTxId = deepLinkTxId.value,
-                        onClearDeepLink = { deepLinkTxId.value = null }
+                        onClearDeepLink = { deepLinkTxId.value = null },
+                        deepLinkSettingsPage = deepLinkSettingsPage.value,
+                        onClearDeepLinkSettings = { deepLinkSettingsPage.value = null }
                     )
 
                     if (isLocked) {
@@ -148,7 +152,14 @@ class MainActivity : FragmentActivity() {
         if (!txId.isNullOrBlank()) {
             deepLinkTxId.value = txId
         }
+        val targetSettings = intent?.getStringExtra(NotificationHubManager.EXTRA_OPEN_SETTINGS_PAGE)
+        if (targetPageMatchesPermissionHealth(targetSettings)) {
+            deepLinkSettingsPage.value = SettingsSubPage.PERMISSIONS
+        }
     }
+
+    private fun targetPageMatchesPermissionHealth(value: String?): Boolean =
+        value == "PERMISSION_HEALTH" || value == SettingsSubPage.PERMISSIONS.name
 
     override fun onPause() {
         super.onPause()
@@ -174,10 +185,13 @@ private fun HowMuchMainShell(
     appLockManager: AppLockManager,
     activity: FragmentActivity,
     deepLinkTxId: String?,
-    onClearDeepLink: () -> Unit
+    onClearDeepLink: () -> Unit,
+    deepLinkSettingsPage: SettingsSubPage?,
+    onClearDeepLinkSettings: () -> Unit
 ) {
     var activeTab by remember { mutableStateOf(MainTab.HOME) }
     var showSettings by remember { mutableStateOf(false) }
+    var initialSettingsSubPage by remember { mutableStateOf<SettingsSubPage?>(null) }
     var showAddSheet by remember { mutableStateOf(false) }
     var selectedTx by remember { mutableStateOf<TransactionEntity?>(null) }
     var ledgerInitialFilter by remember { mutableStateOf(LedgerFilter.ALL) }
@@ -192,13 +206,25 @@ private fun HowMuchMainShell(
         }
     }
 
+    LaunchedEffect(deepLinkSettingsPage) {
+        if (deepLinkSettingsPage != null) {
+            initialSettingsSubPage = deepLinkSettingsPage
+            showSettings = true
+            onClearDeepLinkSettings()
+        }
+    }
+
     if (showSettings) {
         SettingsFlowHost(
             state = state,
             viewModel = viewModel,
             appLockManager = appLockManager,
             activity = activity,
-            onCloseSettings = { showSettings = false }
+            initialSubPage = initialSettingsSubPage,
+            onCloseSettings = {
+                showSettings = false
+                initialSettingsSubPage = null
+            }
         )
         return
     }
@@ -208,7 +234,10 @@ private fun HowMuchMainShell(
             TopAppBar(
                 title = { Text("HowMuch") },
                 actions = {
-                    IconButton(onClick = { showSettings = true }) {
+                    IconButton(onClick = {
+                        initialSettingsSubPage = null
+                        showSettings = true
+                    }) {
                         Icon(Icons.Default.Settings, contentDescription = "设置与运维")
                     }
                 }
@@ -258,7 +287,10 @@ private fun HowMuchMainShell(
                     onSaveDashboardCards = { viewModel.setDashboardCards(it) },
                     onClearAutoTag = { viewModel.setActiveAutoTag(null) },
                     onOpenStats = { activeTab = MainTab.STATS },
-                    onOpenAccounts = { activeTab = MainTab.ACCOUNTS }
+                    onOpenAccounts = { activeTab = MainTab.ACCOUNTS },
+                    onMergeDuplicateGroup = { viewModel.mergeDuplicateGroup(it) },
+                    onMergeAllHighConfidenceDuplicates = { viewModel.mergeAllHighConfidenceDuplicates() },
+                    onDismissDuplicateGroup = { viewModel.dismissDuplicateGroup(it) }
                 )
 
                 MainTab.LEDGER -> LedgerScreen(
@@ -266,7 +298,10 @@ private fun HowMuchMainShell(
                     initialFilter = ledgerInitialFilter,
                     onOpenTransaction = { selectedTx = it },
                     onBatchCategorize = { ids, catId -> viewModel.batchCategorize(ids, catId) },
-                    onManualMerge = { p, s -> viewModel.mergeTransactionsManually(p, s) }
+                    onManualMerge = { p, s -> viewModel.mergeTransactionsManually(p, s) },
+                    onMergeDuplicateGroup = { viewModel.mergeDuplicateGroup(it) },
+                    onMergeAllHighConfidenceDuplicates = { viewModel.mergeAllHighConfidenceDuplicates() },
+                    onDismissDuplicateGroup = { viewModel.dismissDuplicateGroup(it) }
                 )
 
                 MainTab.STATS -> StatsScreen(
@@ -283,7 +318,10 @@ private fun HowMuchMainShell(
                     onRepayCreditCard = { fromId, cardId, amt, note ->
                         viewModel.repayCreditCard(fromId, cardId, amt, note)
                     },
-                    onResolveCalibrationLog = { viewModel.resolveCalibrationLog(it) }
+                    onResolveCalibrationLog = { viewModel.resolveCalibrationLog(it) },
+                    onCalibrateInvestmentEquity = { accountId, newEquityCents, note ->
+                        viewModel.calibrateInvestmentEquity(accountId, newEquityCents, note)
+                    }
                 )
             }
         }
@@ -320,7 +358,7 @@ private fun HowMuchMainShell(
             state = state,
             loadRawEvents = { viewModel.getRawEventsForTransaction(it) },
             onDismiss = { selectedTx = null },
-            onSave = { newType, newTitle, newCatId, newAccId, newTargetId, newNote, newTagIds, learn ->
+            onSave = { newType, newTitle, newCatId, newAccId, newTargetId, newNote, newTagIds, learn, newAmountCents ->
                 viewModel.updateTransactionDetails(
                     txId = tx.id,
                     newType = newType,
@@ -330,7 +368,8 @@ private fun HowMuchMainShell(
                     newTargetAccountId = newTargetId,
                     newUserNote = newNote,
                     newTagIds = newTagIds,
-                    learnMerchant = learn
+                    learnMerchant = learn,
+                    newAmountCents = newAmountCents
                 )
             },
             onConfirmPending = { viewModel.confirmPendingTransaction(tx.id) },

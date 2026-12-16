@@ -125,9 +125,10 @@ fun SettingsFlowHost(
     viewModel: MainViewModel,
     appLockManager: AppLockManager,
     activity: FragmentActivity,
+    initialSubPage: SettingsSubPage? = null,
     onCloseSettings: () -> Unit
 ) {
-    var currentPage by remember { mutableStateOf(SettingsSubPage.HUB) }
+    var currentPage by remember(initialSubPage) { mutableStateOf(initialSubPage ?: SettingsSubPage.HUB) }
 
     BackHandler {
         if (currentPage == SettingsSubPage.HUB) onCloseSettings()
@@ -741,6 +742,23 @@ private fun PermissionHealthPage(
                     ToggleRow("启用轻量常驻保活前台通知（推荐在 OriginOS 开启）", state.settings.keepAliveServiceEnabled) {
                         viewModel.toggleKeepAlive(ctx, it)
                     }
+                    HorizontalDivider()
+                    Text("后台监听低功耗巡检（WorkManager · 不联网零唤醒）", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(15 to "每 15 分钟", 30 to "每 30 分钟", 0 to "关闭").forEach { (mins, label) ->
+                            FilterChip(
+                                selected = state.settings.healthCheckIntervalMinutes == mins,
+                                onClick = {
+                                    viewModel.setHealthCheckIntervalMinutes(mins)
+                                    Toast.makeText(ctx, if (mins > 0) "已设为每${mins}分钟自动巡检重绑" else "已关闭定时巡检", Toast.LENGTH_SHORT).show()
+                                },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    ToggleRow("连续巡检失联时发送恢复提醒通知", state.settings.notifyOnListenerDisconnect) {
+                        viewModel.setNotifyOnListenerDisconnect(it)
+                    }
                 }
             }
         }
@@ -788,6 +806,7 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
     var testResult by remember { mutableStateOf<RuleTestResult?>(null) }
     var simStatus by remember { mutableStateOf<String?>(null) }
     var showAddRule by remember { mutableStateOf(false) }
+    var showClearAllConfirm by remember { mutableStateOf(false) }
     var bookingRawEvent by remember { mutableStateOf<RawEventEntity?>(null) }
 
     val diag = state.diagnostics
@@ -809,7 +828,7 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
                         viewModel.setDebugCaptureAllNotifications(it)
                     }
                     Text(
-                        "开启后让手机收到任意通知，下方收件箱会立刻显示真实包名和完整原文，支持一键「转记账」；排查完毕随时关闭。",
+                        "开启后让手机收到任意通知，下方收件箱会立刻显示真实包名和完整原文，支持一键「转记账」；未入账噪音默认最多保留 200 条/14 天，已入账流水快照独立保留。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -818,7 +837,18 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
         }
 
         item {
-            Text("通知收件箱与原始审计日志 (${state.rawEvents.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("通知收件箱与原始审计日志 (${state.rawEvents.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                if (state.rawEvents.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            viewModel.clearUnlinkedRawEvents()
+                            Toast.makeText(ctx, "已清理未入账普通通知日志（已记账流水快照保留）", Toast.LENGTH_SHORT).show()
+                        }) { Text("清理未入账噪音") }
+                        OutlinedButton(onClick = { showClearAllConfirm = true }) { Text("清空全部日志") }
+                    }
+                }
+            }
         }
         if (state.rawEvents.isEmpty()) {
             item {
@@ -851,6 +881,9 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (ev.transactionId != null) HowMuchColors.IncomeLight else HowMuchColors.WarningAmber
                             )
+                            IconButton(onClick = { viewModel.deleteRawEvent(ev.id) }) {
+                                Icon(Icons.Default.Delete, contentDescription = "删除此日志", modifier = Modifier.size(18.dp))
+                            }
                         }
                         Text("${ev.rawTitle}  ${ev.rawContent}".trim(), style = MaterialTheme.typography.bodySmall, maxLines = 4)
                         if (ev.transactionId == null || !ev.isMerged) {
@@ -963,6 +996,28 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
                     Toast.makeText(ctx, "已成功转入账本", Toast.LENGTH_SHORT).show()
                 }
                 bookingRawEvent = null
+            }
+        )
+    }
+
+    if (showClearAllConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearAllConfirm = false },
+            title = { Text("确认清空全部通知日志？") },
+            text = {
+                Text("将清空收件箱中的全部原始通知与审计日志（共 ${state.rawEvents.size} 条）。已入账流水、账户余额与统计数据不会被删除，但之后流水详情中的历史原始快照将不再显示。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.clearAllRawEvents()
+                        showClearAllConfirm = false
+                        Toast.makeText(ctx, "已清空全部原始审计日志", Toast.LENGTH_SHORT).show()
+                    }
+                ) { Text("确认清空") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearAllConfirm = false }) { Text("取消") }
             }
         )
     }

@@ -61,7 +61,11 @@ data class AppSettings(
     val llmOnlyForUnknown: Boolean = true,
     val cloudSyncEndpoint: String = "",
     val pendingSummaryCount: Int = 0,
-    val lastSummarySentAtMs: Long = 0L
+    val lastSummarySentAtMs: Long = 0L,
+    val healthCheckIntervalMinutes: Int = 15,
+    val notifyOnListenerDisconnect: Boolean = true,
+    val consecutiveHealthDisconnects: Int = 0,
+    val dismissedDuplicatePairs: Set<String> = emptySet()
 )
 
 @Singleton
@@ -106,6 +110,10 @@ class AppPreferencesRepository @Inject constructor(
         val CLOUD_SYNC_ENDPOINT = stringPreferencesKey("cloud_sync_endpoint")
         val PENDING_SUMMARY_COUNT = intPreferencesKey("pending_summary_count")
         val LAST_SUMMARY_SENT_AT = longPreferencesKey("last_summary_sent_at")
+        val HEALTH_CHECK_INTERVAL_MIN = intPreferencesKey("health_check_interval_min")
+        val NOTIFY_LISTENER_DISCONNECT = booleanPreferencesKey("notify_listener_disconnect")
+        val CONSECUTIVE_HEALTH_DISCONNECTS = intPreferencesKey("consecutive_health_disconnects")
+        val DISMISSED_DUPLICATE_PAIRS = stringPreferencesKey("dismissed_duplicate_pairs")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -136,6 +144,19 @@ class AppPreferencesRepository @Inject constructor(
             ?.filter { it.isNotBlank() }
             ?.toSet()
             ?: emptySet()
+
+        val dismissedPairs = prefs[Keys.DISMISSED_DUPLICATE_PAIRS]
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() }
+            ?.toSet()
+            ?: emptySet()
+
+        val rawHealthMin = prefs[Keys.HEALTH_CHECK_INTERVAL_MIN] ?: 15
+        val healthInterval = when (rawHealthMin) {
+            0, 15, 30 -> rawHealthMin
+            else -> 15
+        }
 
         AppSettings(
             notificationMode = mode,
@@ -174,7 +195,11 @@ class AppPreferencesRepository @Inject constructor(
             llmOnlyForUnknown = prefs[Keys.LLM_ONLY_UNKNOWN] ?: true,
             cloudSyncEndpoint = prefs[Keys.CLOUD_SYNC_ENDPOINT] ?: "",
             pendingSummaryCount = prefs[Keys.PENDING_SUMMARY_COUNT] ?: 0,
-            lastSummarySentAtMs = prefs[Keys.LAST_SUMMARY_SENT_AT] ?: 0L
+            lastSummarySentAtMs = prefs[Keys.LAST_SUMMARY_SENT_AT] ?: 0L,
+            healthCheckIntervalMinutes = healthInterval,
+            notifyOnListenerDisconnect = prefs[Keys.NOTIFY_LISTENER_DISCONNECT] ?: true,
+            consecutiveHealthDisconnects = prefs[Keys.CONSECUTIVE_HEALTH_DISCONNECTS] ?: 0,
+            dismissedDuplicatePairs = dismissedPairs
         )
     }
 
@@ -323,6 +348,40 @@ class AppPreferencesRepository @Inject constructor(
         context.dataStore.edit { prefs ->
             prefs[Keys.PENDING_SUMMARY_COUNT] = 0
             prefs[Keys.LAST_SUMMARY_SENT_AT] = sentAtMs
+        }
+    }
+
+    suspend fun setHealthCheckIntervalMinutes(minutes: Int) {
+        val valid = when (minutes) {
+            0, 15, 30 -> minutes
+            else -> 15
+        }
+        context.dataStore.edit { it[Keys.HEALTH_CHECK_INTERVAL_MIN] = valid }
+    }
+
+    suspend fun setNotifyOnListenerDisconnect(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.NOTIFY_LISTENER_DISCONNECT] = enabled }
+    }
+
+    suspend fun setConsecutiveHealthDisconnects(count: Int) {
+        context.dataStore.edit { it[Keys.CONSECUTIVE_HEALTH_DISCONNECTS] = count.coerceAtLeast(0) }
+    }
+
+    suspend fun addDismissedDuplicatePair(pairKey: String) {
+        val clean = pairKey.trim()
+        if (clean.isBlank()) return
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.DISMISSED_DUPLICATE_PAIRS]
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() }
+                ?.toMutableList()
+                ?: mutableListOf()
+            if (clean !in current) {
+                current += clean
+            }
+            val capped = if (current.size > 500) current.takeLast(500) else current
+            prefs[Keys.DISMISSED_DUPLICATE_PAIRS] = capped.joinToString(",")
         }
     }
 }

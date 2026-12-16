@@ -1,0 +1,165 @@
+package com.howmuch.app.domain.engine
+
+import com.howmuch.app.data.local.entity.TransactionEntity
+import com.howmuch.app.domain.model.TransactionStatus
+import com.howmuch.app.domain.model.TransactionType
+import java.util.Calendar
+import java.util.TimeZone
+import kotlin.math.abs
+
+data class DuplicateSuspectGroup(
+    val pairKey: String,
+    val primary: TransactionEntity,
+    val duplicate: TransactionEntity,
+    val reason: String,
+    val highConfidence: Boolean
+)
+
+object DuplicateDetector {
+
+    private val chinaTz: TimeZone = TimeZone.getTimeZone("Asia/Shanghai")
+
+    fun pairKeyFor(id1: String, id2: String): String =
+        listOf(id1, id2).sorted().joinToString("|")
+
+    fun isSameChinaDay(ts1: Long, ts2: Long): Boolean {
+        val c1 = Calendar.getInstance(chinaTz).apply { timeInMillis = ts1 }
+        val c2 = Calendar.getInstance(chinaTz).apply { timeInMillis = ts2 }
+        return c1.get(Calendar.YEAR) == c2.get(Calendar.YEAR) &&
+            c1.get(Calendar.DAY_OF_YEAR) == c2.get(Calendar.DAY_OF_YEAR)
+    }
+
+    fun isLikelyDateOnly(tx: TransactionEntity): Boolean {
+        if (tx.autoNote.contains("纯日期")) return true
+        if (!tx.mergedSources.contains("BILL_IMPORT")) return false
+        val cal = Calendar.getInstance(chinaTz).apply { timeInMillis = tx.occurredAt }
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val minute = cal.get(Calendar.MINUTE)
+        val second = cal.get(Calendar.SECOND)
+        return (hour == 0 || hour == 12) && minute == 0 && second == 0
+    }
+
+    fun detectSuspects(
+        transactions: List<TransactionEntity>,
+        dismissedPairKeys: Set<String> = emptySet()
+    ): List<DuplicateSuspectGroup> {
+        val active = transactions.filter {
+            it.deletedAt == null && it.status != TransactionStatus.IGNORED && it.baseAmountCents > 0L
+        }
+        if (active.size < 2) return emptyList()
+
+        data class CandidatePair(
+            val group: DuplicateSuspectGroup,
+            val diffMs: Long
+        )
+
+        val allCandidates = mutableListOf<CandidatePair>()
+        val grouped = active.groupBy { it.baseAmountCents to it.type }
+
+        for ((_, txs) in grouped) {
+            if (txs.size < 2) continue
+            for (i in 0 until txs.size - 1) {
+                val a = txs[i]
+                for (j in i + 1 until txs.size) {
+                    val b = txs[j]
+                    val key = pairKeyFor(a.id, b.id)
+                    if (key in dismissedPairKeys) continue
+                    if (a.relatedTransactionId == b.id || b.relatedTransactionId == a.id) continue
+
+                    val dateOnlyA = isLikelyDateOnly(a)
+                    val dateOnlyB = isLikelyDateOnly(b)
+                    val sameDay = isSameChinaDay(a.occurredAt, b.occurredAt)
+                    val diffMs = abs(a.occurredAt - b.occurredAt)
+
+                    val sourcesA = a.mergedSources.split(",").map { it.trim() }.filter { it.isNotBlank() }.toSet()
+                    val sourcesB = b.mergedSources.split(",").map { it.trim() }.filter { it.isNotBlank() }.toSet()
+                    val crossSource = sourcesA.isNotEmpty() && sourcesB.isNotEmpty() && sourcesA.intersect(sourcesB).isEmpty()
+
+                    val match: Pair<Boolean, String>? = when {
+                        sameDay && (dateOnlyA || dateOnlyB) ->
+                            true to "同日同金额（含无时分秒银行流水）"
+                        crossSource && diffMs <= 2 * 60 * 60_000L ->
+                            true to "跨渠道相近时间同金额"
+                        diffMs <= 10 * 60_000L ->
+                            (diffMs <= 60_000L) to if (diffMs <= 60_000L) "1分钟内同金额高度疑似重复" else "10分钟内同金额疑似重复"
+                        !sameDay && diffMs <= 36 * 60 * 60_000L && (
+                            dateOnlyA || dateOnlyB ||
+                                sourcesA.any { it.contains("BILL_IMPORT") || it.contains("CMB") || it.contains("ICBC") } ||
+                                sourcesB.any { it.contains("BILL_IMPORT") || it.contains("CMB") || it.contains("ICBC") }
+                            ) ->
+                            false to "跨日入账(T+1)疑似同一笔"
+                        else -> null
+                    }
+                    if (match == null) continue
+
+                    val (primary, duplicate) = choosePrimaryAndDuplicate(a, b, dateOnlyA, dateOnlyB)
+                    allCandidates += CandidatePair(
+                        group = DuplicateSuspectGroup(
+                            pairKey = key,
+                            primary = primary,
+                            duplicate = duplicate,
+                            reason = match.second,
+                            highConfidence = match.first
+                        ),
+                        diffMs = diffMs
+                    )
+                }
+            }
+        }
+
+        val sorted = allCandidates.sortedWith(
+            compareByDescending<CandidatePair> { it.group.highConfidence }
+                .thenBy { it.diffMs }
+        )
+
+        val usedTxIds = mutableSetOf<String>()
+        val result = mutableListOf<DuplicateSuspectGroup>()
+        for (item in sorted) {
+            val pId = item.group.primary.id
+            val dId = item.group.duplicate.id
+            if (pId !in usedTxIds && dId !in usedTxIds) {
+                usedTxIds += pId
+                usedTxIds += dId
+                result += item.group
+            }
+        }
+        return result
+    }
+
+    fun findSuspectForTransaction(
+        tx: TransactionEntity,
+        recentTxs: List<TransactionEntity>,
+        dismissedPairKeys: Set<String> = emptySet()
+    ): DuplicateSuspectGroup? {
+        if (tx.baseAmountCents <= 0L || tx.status == TransactionStatus.IGNORED) return null
+        val combined = recentTxs.filter { it.id != tx.id } + tx
+        return detectSuspects(combined, dismissedPairKeys).firstOrNull {
+            it.primary.id == tx.id || it.duplicate.id == tx.id
+        }
+    }
+
+    private fun choosePrimaryAndDuplicate(
+        a: TransactionEntity,
+        b: TransactionEntity,
+        dateOnlyA: Boolean,
+        dateOnlyB: Boolean
+    ): Pair<TransactionEntity, TransactionEntity> {
+        fun score(tx: TransactionEntity, dateOnly: Boolean): Int {
+            var s = 0
+            if (!dateOnly) s += 100
+            s += tx.sourceCount * 15
+            if (!tx.merchant.isNullOrBlank()) s += 20
+            if (!tx.externalOrderNo.isNullOrBlank()) s += 15
+            if (!tx.title.endsWith("支出") && !tx.title.endsWith("收入") && !tx.title.contains("银行")) s += 10
+            return s
+        }
+        val sa = score(a, dateOnlyA)
+        val sb = score(b, dateOnlyB)
+        return when {
+            sa > sb -> a to b
+            sb > sa -> b to a
+            a.createdAt <= b.createdAt -> a to b
+            else -> b to a
+        }
+    }
+}

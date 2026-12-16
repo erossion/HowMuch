@@ -167,6 +167,33 @@ fun StatsScreen(
             }
         }
 
+        if ((stats?.investmentGainCents ?: 0L) > 0L || (stats?.investmentLossCents ?: 0L) > 0L) {
+            item {
+                val gain = stats?.investmentGainCents ?: 0L
+                val loss = stats?.investmentLossCents ?: 0L
+                val netInvest = gain - loss
+                val dailyExp = stats?.dailyNetExpenseCents ?: 0L
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("投资/理财盈亏（预算隔离）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("投资盈利 +${AmountFormatter.formatCentsPlain(gain)}", style = MaterialTheme.typography.bodySmall, color = colorForTransactionType(TransactionType.INCOME))
+                            Text("投资亏损 -${AmountFormatter.formatCentsPlain(loss)}", style = MaterialTheme.typography.bodySmall, color = colorForTransactionType(TransactionType.EXPENSE))
+                            Text(
+                                "净盈亏 ${if (netInvest >= 0) "+" else "-"}${AmountFormatter.formatCentsPlain(kotlin.math.abs(netInvest))}",
+                                style = tabularNumberStyle(MaterialTheme.typography.bodySmall, bold = true)
+                            )
+                        }
+                        Text(
+                            "投资亏损不计入日常消费总预算（日常消费净支出：${AmountFormatter.formatCentsPlain(dailyExp)}）。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
         item {
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 listOf(TransactionType.EXPENSE to "支出分布", TransactionType.INCOME to "收入分布")

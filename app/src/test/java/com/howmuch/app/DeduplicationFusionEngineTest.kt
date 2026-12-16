@@ -10,6 +10,8 @@ import com.howmuch.app.domain.model.DataSource
 import com.howmuch.app.domain.model.RawEventInput
 import com.howmuch.app.domain.model.TransactionType
 import com.howmuch.app.domain.model.TransferSubType
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -220,5 +222,108 @@ class DeduplicationFusionEngineTest {
         assertEquals(TransferSubType.CREDIT_CARD_REPAY, txs.first().transferSubType)
         assertEquals(200_000L, store.getAccountById(SeedData.ACC_ICBC_DEBIT)!!.balanceCents)
         assertEquals(100_000L, store.getAccountById(SeedData.ACC_CMB_CREDIT)!!.creditUsedCents)
+    }
+
+    @Test
+    fun concurrentMultiAppIngestionSerializesViaMutexWithoutDoubleDeduction() = runTest {
+        val store = InMemoryAccountingStore()
+        store.upsertAccount(
+            store.getAccountById(SeedData.ACC_CMB_DEBIT)!!.copy(
+                cardLast4 = "8888",
+                balanceCents = 100_000L
+            )
+        )
+        val accounting = AccountingEngine(store)
+        val classifier = LocalRuleCategoryClassifier(store)
+        val fusion = DeduplicationFusionEngine(store, accounting)
+        val parser = RuleParserEngine()
+        val t0 = 1_700_000_000_000L
+
+        val alipay = parser.parse(
+            RawEventInput(
+                source = DataSource.ALIPAY_NOTIFY,
+                packageName = "com.eg.android.AlipayGphone",
+                rawTitle = "支付宝成功付款35.00元",
+                rawContent = "支付宝向瑞幸咖啡付款35.00元，付款方式：招商银行储蓄卡(8888)",
+                occurredAt = t0
+            )
+        )!!
+        val cmb = parser.parse(
+            RawEventInput(
+                source = DataSource.CMB_APP,
+                packageName = "cmb.pb",
+                rawTitle = "招商银行",
+                rawContent = "您账户8888于12月16日消费人民币35.00元，商户：支付宝-瑞幸咖啡，当前余额965.00元。",
+                occurredAt = t0 + 1_000L
+            )
+        )!!
+
+        val (r1, r2) = coroutineScope {
+            val d1 = async { fusion.ingestParsedEvent(alipay, classifier) }
+            val d2 = async { fusion.ingestParsedEvent(cmb, classifier) }
+            d1.await() to d2.await()
+        }
+
+        assertTrue(
+            (r1 is IngestionOutcome.Created && r2 is IngestionOutcome.Merged) ||
+                (r2 is IngestionOutcome.Created && r1 is IngestionOutcome.Merged)
+        )
+        val txs = store.getAllTransactions()
+        assertEquals(1, txs.size)
+        assertEquals(2, txs.first().sourceCount)
+        assertEquals(96_500L, store.getAccountById(SeedData.ACC_CMB_DEBIT)!!.balanceCents)
+    }
+
+    @Test
+    fun mergesSameSourceRapidRefreshWithin10sAndSeparatesBeyond60s() = runTest {
+        val store = InMemoryAccountingStore()
+        store.upsertAccount(
+            store.getAccountById(SeedData.ACC_CMB_DEBIT)!!.copy(
+                cardLast4 = "8888",
+                balanceCents = 100_000L
+            )
+        )
+        val accounting = AccountingEngine(store)
+        val classifier = LocalRuleCategoryClassifier(store)
+        val fusion = DeduplicationFusionEngine(store, accounting)
+        val parser = RuleParserEngine()
+        val t0 = 1_700_000_000_000L
+
+        val first = parser.parse(
+            RawEventInput(
+                source = DataSource.CMB_APP,
+                packageName = "cmb.pb",
+                rawTitle = "招商银行",
+                rawContent = "您账户8888消费人民币12.00元（美团），当前余额988.00元。",
+                occurredAt = t0
+            )
+        )!!
+        val rapidRefresh = parser.parse(
+            RawEventInput(
+                source = DataSource.CMB_APP,
+                packageName = "cmb.pb",
+                rawTitle = "招商银行",
+                rawContent = "您账户8888快捷支付扣款12.00元，商户：美团点评，当前余额988.00元。",
+                occurredAt = t0 + 5_000L
+            )
+        )!!
+        val laterPurchase = parser.parse(
+            RawEventInput(
+                source = DataSource.CMB_APP,
+                packageName = "cmb.pb",
+                rawTitle = "招商银行",
+                rawContent = "您账户8888消费人民币12.00元（美团二单），当前余额976.00元。",
+                occurredAt = t0 + 90_000L
+            )
+        )!!
+
+        val out1 = fusion.ingestParsedEvent(first, classifier)
+        val out2 = fusion.ingestParsedEvent(rapidRefresh, classifier)
+        val out3 = fusion.ingestParsedEvent(laterPurchase, classifier)
+
+        assertTrue(out1 is IngestionOutcome.Created)
+        assertTrue(out2 is IngestionOutcome.Merged)
+        assertTrue(out3 is IngestionOutcome.Created)
+        assertEquals(2, store.getAllTransactions().size)
     }
 }

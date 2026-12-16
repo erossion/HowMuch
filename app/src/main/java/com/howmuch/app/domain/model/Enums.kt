@@ -17,6 +17,7 @@ enum class TransferSubType(val label: String) {
     TOP_UP("账户充值"),
     YUEBAO_MOVE("余额宝互转"),
     BANK_TRANSFER("银行卡互转"),
+    INVESTMENT_TRANSFER("银期/理财划转"),
     GENERAL_TRANSFER("内部转账")
 }
 
@@ -27,6 +28,7 @@ enum class AccountType(val label: String) {
     WECHAT("微信"),
     ALIPAY("支付宝"),
     CASH("现金"),
+    INVESTMENT("投资理财"),
     OTHER("其他账户")
 }
 

@@ -27,6 +27,7 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
     @Inject lateinit var store: AccountingStore
     @Inject lateinit var preferencesRepository: AppPreferencesRepository
     @Inject lateinit var diagnostics: ListenerDiagnostics
+    @Inject lateinit var notificationHubManager: NotificationHubManager
 
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         diagnostics.recordError("Listener协程异常: ${throwable.message ?: throwable.javaClass.simpleName}")
@@ -77,6 +78,10 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         diagnostics.setNotificationConnected(true)
+        scope.launch {
+            preferencesRepository.setConsecutiveHealthDisconnects(0)
+            notificationHubManager.cancelListenerDisconnectedAlert()
+        }
     }
 
     override fun onListenerDisconnected() {

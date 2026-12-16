@@ -19,6 +19,7 @@ import com.howmuch.app.data.preferences.AppPreferencesRepository
 import com.howmuch.app.data.preferences.AppSettings
 import com.howmuch.app.domain.engine.AccountingEngine
 import com.howmuch.app.domain.engine.BudgetCycleCalculator
+import com.howmuch.app.domain.engine.DuplicateDetector
 import com.howmuch.app.domain.interfaces.AccountingStore
 import com.howmuch.app.domain.model.AmountFormatter
 import com.howmuch.app.domain.model.NotificationMode
@@ -45,8 +46,10 @@ class NotificationHubManager @Inject constructor(
         const val CHANNEL_KEEP_ALIVE = "keep_alive"
 
         const val EXTRA_TX_ID = "extra_tx_id"
+        const val EXTRA_OPEN_SETTINGS_PAGE = "extra_open_settings_page"
         const val SUMMARY_NOTIFICATION_ID = 9001
         const val KEEP_ALIVE_NOTIFICATION_ID = 9002
+        const val LISTENER_ALERT_NOTIFICATION_ID = 9003
     }
 
     fun ensureChannels() {
@@ -169,6 +172,10 @@ class NotificationHubManager @Inject constructor(
         if (!canPostNotifications()) return
         ensureChannels()
 
+        val settings = preferencesRepository.current()
+        val recent10m = store.getTransactionsInRange(tx.occurredAt - 10 * 60_000L, tx.occurredAt + 10 * 60_000L)
+        val suspect = DuplicateDetector.findSuspectForTransaction(tx, recent10m, settings.dismissedDuplicatePairs)
+
         val account = store.getAccountById(tx.accountId)
         val targetAcc = tx.targetAccountId?.let { store.getAccountById(it) }
         val category = tx.categoryId?.let { store.getCategoryById(it) }
@@ -192,6 +199,7 @@ class NotificationHubManager @Inject constructor(
         val body = buildString {
             append("$accountFlow · $catText$statusText")
             if (tx.sourceCount > 1) append(" · 已合并${tx.sourceCount}条提醒")
+            if (suspect != null) append("\n⚠ 疑似与刚才一笔同金额流水重复，点此核对")
             if (!budgetAlert.isNullOrBlank()) append("\n$budgetAlert")
             else if (tx.autoNote.isNotBlank()) append("\n${tx.autoNote}")
         }
@@ -240,7 +248,7 @@ class NotificationHubManager @Inject constructor(
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val channelId = if (isAlert) CHANNEL_ALERT else CHANNEL_SINGLE
+        val channelId = if (isAlert || suspect != null) CHANNEL_ALERT else CHANNEL_SINGLE
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
@@ -347,6 +355,74 @@ class NotificationHubManager @Inject constructor(
 
     fun cancelTransactionNotification(txId: String) {
         NotificationManagerCompat.from(context).cancel(txId.hashCode())
+    }
+
+    fun postListenerDisconnectedAlert() {
+        if (!canPostNotifications()) return
+        ensureChannels()
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_SETTINGS_PAGE, "PERMISSION_HEALTH")
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            LISTENER_ALERT_NOTIFICATION_ID,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_ALERT)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("HowMuch 通知监听已与系统断开")
+            .setContentText("连续后台巡检均检测到监听未连接，请点此打开权限体检恢复自动记账")
+            .setStyle(
+                NotificationCompat.BigTextStyle()
+                    .bigText("连续后台巡检均检测到监听未连接，OriginOS 可能已回收监听绑定，请点此一键重绑恢复自动记账。")
+            )
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        NotificationManagerCompat.from(context).notify(LISTENER_ALERT_NOTIFICATION_ID, notification)
+    }
+
+    fun cancelListenerDisconnectedAlert() {
+        NotificationManagerCompat.from(context).cancel(LISTENER_ALERT_NOTIFICATION_ID)
+    }
+
+    fun postWeChatAmountFillPrompt(tx: TransactionEntity) {
+        if (!canPostNotifications()) return
+        ensureChannels()
+        val quickIntent = Intent(context, QuickCategorizeActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_TX_ID, tx.id)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            tx.id.hashCode() + 4,
+            quickIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val ignoreIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            action = NotificationActionReceiver.ACTION_IGNORE_TX
+            putExtra(EXTRA_TX_ID, tx.id)
+        }
+        val ignorePi = PendingIntent.getBroadcast(
+            context,
+            tx.id.hashCode() + 3,
+            ignoreIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val body = "微信通知未携带数额。点此 1 秒填入金额入账；也可留待导入微信账单时自动核销补齐。"
+        val notification = NotificationCompat.Builder(context, CHANNEL_ALERT)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle(tx.title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .addAction(0, "1秒填金额", pi)
+            .addAction(0, "忽略", ignorePi)
+            .build()
+        NotificationManagerCompat.from(context).notify(tx.id.hashCode(), notification)
     }
 
     private fun canPostNotifications(): Boolean {

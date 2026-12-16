@@ -139,8 +139,22 @@ class RoomAccountingStore @Inject constructor(
         db.rawEventDao().upsert(event)
     }
 
+    override suspend fun deleteRawEventById(id: String) {
+        db.rawEventDao().deleteById(id)
+    }
+
+    override suspend fun deleteUnlinkedRawEvents() {
+        db.rawEventDao().deleteUnlinkedEvents()
+    }
+
+    override suspend fun deleteAllRawEvents() {
+        db.rawEventDao().deleteAllEvents()
+    }
+
     override suspend fun trimOldRawEvents(keepLimit: Int) {
-        db.rawEventDao().trimOldEvents(keepLimit)
+        val expireBeforeMs = System.currentTimeMillis() - 14L * 24 * 60 * 60 * 1000L
+        db.rawEventDao().trimUnlinkedEvents(keepLimit = keepLimit, expireBeforeMs = expireBeforeMs)
+        db.rawEventDao().trimLinkedEvents(keepLimit = 500)
     }
 
     override suspend fun getMerchantRules(): List<MerchantCategoryRuleEntity> =

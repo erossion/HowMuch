@@ -158,6 +158,21 @@ interface RawEventDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(events: List<RawEventEntity>)
 
+    @Query("DELETE FROM raw_events WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM raw_events WHERE transactionId IS NULL")
+    suspend fun deleteUnlinkedEvents()
+
+    @Query("DELETE FROM raw_events")
+    suspend fun deleteAllEvents()
+
+    @Query("DELETE FROM raw_events WHERE transactionId IS NULL AND (occurredAt < :expireBeforeMs OR id NOT IN (SELECT id FROM raw_events WHERE transactionId IS NULL ORDER BY occurredAt DESC LIMIT :keepLimit))")
+    suspend fun trimUnlinkedEvents(keepLimit: Int = 200, expireBeforeMs: Long)
+
+    @Query("DELETE FROM raw_events WHERE transactionId IS NOT NULL AND id NOT IN (SELECT id FROM raw_events WHERE transactionId IS NOT NULL ORDER BY occurredAt DESC LIMIT :keepLimit)")
+    suspend fun trimLinkedEvents(keepLimit: Int = 500)
+
     @Query("DELETE FROM raw_events WHERE id NOT IN (SELECT id FROM raw_events ORDER BY occurredAt DESC LIMIT :keepLimit)")
     suspend fun trimOldEvents(keepLimit: Int = 300)
 }

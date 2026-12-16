@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -41,8 +42,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import kotlin.math.roundToLong
 import com.howmuch.app.data.local.entity.CategoryEntity
 import com.howmuch.app.data.local.entity.TagEntity
 import com.howmuch.app.data.local.entity.TransactionEntity
@@ -123,6 +126,7 @@ private fun QuickCategorizeHost(
     var selectedType by remember { mutableStateOf(TransactionType.EXPENSE) }
     var selectedCategoryId by remember { mutableStateOf<String?>(null) }
     var userNote by remember { mutableStateOf("") }
+    var amountText by remember { mutableStateOf("") }
     var rememberMerchant by remember { mutableStateOf(true) }
 
     LaunchedEffect(txId) {
@@ -163,6 +167,9 @@ private fun QuickCategorizeHost(
         selectedType = loaded.type
         selectedCategoryId = loaded.categoryId
         userNote = loaded.userNote
+        if (loaded.baseAmountCents > 0L) {
+            amountText = String.format(java.util.Locale.US, "%.2f", loaded.baseAmountCents / 100.0)
+        }
         categories = store.getCategories()
         allTags = store.getTags()
         selectedTagIds = store.getTagIdsForTransaction(txId).toSet()
@@ -203,6 +210,12 @@ private fun QuickCategorizeHost(
 
         val currentTx = tx ?: return@ModalBottomSheet
         val typeColor = colorForTransactionType(selectedType)
+        val isZeroPlaceholder = currentTx.baseAmountCents == 0L
+        val enteredCents = if (isZeroPlaceholder) {
+            ((amountText.toDoubleOrNull() ?: 0.0) * 100.0).roundToLong().coerceAtLeast(0L)
+        } else {
+            currentTx.baseAmountCents
+        }
         val filteredCats = remember(categories, selectedType) {
             val targetCatType = when (selectedType) {
                 TransactionType.INCOME -> TransactionType.INCOME
@@ -244,14 +257,30 @@ private fun QuickCategorizeHost(
                     )
                 }
                 Text(
-                    text = AmountFormatter.formatSigned(
-                        baseCents = currentTx.baseAmountCents,
-                        type = selectedType,
-                        originalCents = currentTx.originalAmountCents,
-                        originalCurrency = currentTx.originalCurrency
-                    ),
+                    text = if (isZeroPlaceholder && enteredCents <= 0L) {
+                        "待补金额"
+                    } else {
+                        AmountFormatter.formatSigned(
+                            baseCents = enteredCents,
+                            type = selectedType,
+                            originalCents = if (isZeroPlaceholder) enteredCents else currentTx.originalAmountCents,
+                            originalCurrency = currentTx.originalCurrency
+                        )
+                    },
                     style = tabularNumberStyle(MaterialTheme.typography.headlineSmall, bold = true),
                     color = typeColor
+                )
+            }
+
+            if (isZeroPlaceholder) {
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = { amountText = it },
+                    label = { Text("请输入真实金额 (元)") },
+                    placeholder = { Text("例如 88.00 或 520") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
 
@@ -350,33 +379,45 @@ private fun QuickCategorizeHost(
             ) {
                 OutlinedButton(onClick = onDone) { Text("取消") }
                 Spacer(Modifier.width(12.dp))
-                Button(onClick = {
-                    scope.launch {
-                        val old = currentTx
-                        if (old.status == TransactionStatus.BOOKED) {
-                            accountingEngine.applyBalanceEffect(old, reverse = true)
+                Button(
+                    enabled = enteredCents > 0L,
+                    onClick = {
+                        scope.launch {
+                            val old = currentTx
+                            if (old.status == TransactionStatus.BOOKED) {
+                                accountingEngine.applyBalanceEffect(old, reverse = true)
+                            }
+                            val finalTitle = if (isZeroPlaceholder) {
+                                old.title.removePrefix("待补金额 · ").trim().ifBlank { old.title }
+                            } else {
+                                old.title
+                            }
+                            val updated = old.copy(
+                                type = selectedType,
+                                transferSubType = if (selectedType == TransactionType.TRANSFER) {
+                                    old.transferSubType ?: TransferSubType.GENERAL_TRANSFER
+                                } else null,
+                                status = TransactionStatus.BOOKED,
+                                title = finalTitle,
+                                originalAmountCents = if (isZeroPlaceholder) enteredCents else old.originalAmountCents,
+                                baseAmountCents = if (isZeroPlaceholder) enteredCents else old.baseAmountCents,
+                                categoryId = if (selectedType == TransactionType.TRANSFER) null else selectedCategoryId,
+                                userNote = userNote.trim(),
+                                confidence = if (isZeroPlaceholder) 100 else old.confidence,
+                                updatedAt = System.currentTimeMillis(),
+                                syncVersion = old.syncVersion + 1
+                            )
+                            store.upsertTransaction(updated)
+                            accountingEngine.applyBalanceEffect(updated, reverse = false)
+                            store.setTransactionTags(updated.id, selectedTagIds.toList())
+                            if (rememberMerchant && !old.merchant.isNullOrBlank() && selectedCategoryId != null && selectedType != TransactionType.TRANSFER) {
+                                classifier.learnMerchantMapping(old.merchant, selectedType, selectedCategoryId!!)
+                            }
+                            notificationHubManager.cancelTransactionNotification(updated.id)
+                            onDone()
                         }
-                        val updated = old.copy(
-                            type = selectedType,
-                            transferSubType = if (selectedType == TransactionType.TRANSFER) {
-                                old.transferSubType ?: TransferSubType.GENERAL_TRANSFER
-                            } else null,
-                            status = TransactionStatus.BOOKED,
-                            categoryId = if (selectedType == TransactionType.TRANSFER) null else selectedCategoryId,
-                            userNote = userNote.trim(),
-                            updatedAt = System.currentTimeMillis(),
-                            syncVersion = old.syncVersion + 1
-                        )
-                        store.upsertTransaction(updated)
-                        accountingEngine.applyBalanceEffect(updated, reverse = false)
-                        store.setTransactionTags(updated.id, selectedTagIds.toList())
-                        if (rememberMerchant && !old.merchant.isNullOrBlank() && selectedCategoryId != null && selectedType != TransactionType.TRANSFER) {
-                            classifier.learnMerchantMapping(old.merchant, selectedType, selectedCategoryId!!)
-                        }
-                        notificationHubManager.cancelTransactionNotification(updated.id)
-                        onDone()
                     }
-                }) {
+                ) {
                     Text("保存并关闭")
                 }
             }

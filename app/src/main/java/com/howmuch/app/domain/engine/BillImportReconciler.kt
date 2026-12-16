@@ -32,13 +32,16 @@ class BillImportReconciler @Inject constructor(
         if (rows.isEmpty()) return ReconciliationPreview(emptyList(), emptyList())
         val existingAll = store.getAllTransactions()
             .filter { it.status != TransactionStatus.IGNORED }
+        val accountsById = store.getAccounts().associateBy { it.id }
 
         val matched = mutableListOf<ReconciledMatchedItem>()
         val missing = mutableListOf<ImportedBillRow>()
         val usedTxIds = mutableSetOf<String>()
         val twoHoursMs = 2 * 60 * 60_000L
+        val fifteenMinutesMs = 15 * 60_000L
 
         for (row in rows) {
+            // 1. Exact external order number match
             val foundByOrder = if (!row.externalOrderNo.isNullOrBlank()) {
                 existingAll.firstOrNull { tx ->
                     tx.id !in usedTxIds && tx.externalOrderNo == row.externalOrderNo
@@ -46,21 +49,64 @@ class BillImportReconciler @Inject constructor(
             } else {
                 null
             }
-            val found = foundByOrder ?: run {
+
+            // 2. Backfill WeChat 0-amount pending placeholder created from red-packet/transfer notice
+            val foundPlaceholder = foundByOrder ?: existingAll.firstOrNull { tx ->
+                tx.id !in usedTxIds &&
+                    tx.status == TransactionStatus.PENDING_REVIEW &&
+                    tx.baseAmountCents == 0L &&
+                    tx.mergedSources.contains("WECHAT_NOTIFY") &&
+                    row.sourceLabel.contains("微信") &&
+                    abs(tx.occurredAt - row.occurredAt) <= fifteenMinutesMs &&
+                    (
+                        (!tx.merchant.isNullOrBlank() && (row.merchant.contains(tx.merchant, true) || tx.merchant.contains(row.merchant, true))) ||
+                            row.description.contains("红包") || row.description.contains("转账") ||
+                            tx.title.contains("红包") || tx.title.contains("转账")
+                        )
+            }
+
+            // 3. Normal amount + date/time window match (same natural China day when either side is date-only)
+            val found = foundPlaceholder ?: run {
+                val rowIsDateOnly = !row.hasTimeOfDay
                 val candidates = existingAll.filter { tx ->
                     if (tx.id in usedTxIds) return@filter false
-                    val sameAmount = tx.baseAmountCents == row.amountCents
-                    val nearTime = abs(tx.occurredAt - row.occurredAt) <= twoHoursMs
+                    if (tx.baseAmountCents != row.amountCents) return@filter false
                     val compatibleType = tx.type == row.type ||
                         (tx.type == TransactionType.TRANSFER && row.type == TransactionType.TRANSFER)
-                    sameAmount && nearTime && compatibleType
+                    if (!compatibleType) return@filter false
+
+                    val txIsDateOnly = DuplicateDetector.isLikelyDateOnly(tx)
+                    if (rowIsDateOnly || txIsDateOnly) {
+                        DuplicateDetector.isSameChinaDay(tx.occurredAt, row.occurredAt)
+                    } else {
+                        abs(tx.occurredAt - row.occurredAt) <= twoHoursMs
+                    }
                 }
-                candidates.firstOrNull { tx ->
-                    tx.title.contains(row.merchant, true) ||
-                        row.merchant.contains(tx.title, true) ||
-                        tx.merchant?.contains(row.merchant, true) == true
-                } ?: candidates.firstOrNull { tx -> tx.sourceCount >= 1 } ?: candidates.firstOrNull()
+                candidates.maxWithOrNull(
+                    compareBy<TransactionEntity> { tx ->
+                        var score = 0
+                        if (tx.title.contains(row.merchant, true) ||
+                            row.merchant.contains(tx.title, true) ||
+                            tx.merchant?.contains(row.merchant, true) == true
+                        ) {
+                            score += 50
+                        }
+                        val txAcc = accountsById[tx.accountId]
+                        if (!row.cardLast4.isNullOrBlank() && txAcc?.cardLast4 == row.cardLast4) {
+                            score += 40
+                        }
+                        val instHint = listOf("招商", "工商", "微信", "支付宝", "云闪付")
+                            .firstOrNull { k ->
+                                (row.paymentMethod.contains(k) || row.sourceLabel.contains(k) || row.description.contains(k)) &&
+                                    (txAcc?.institution?.contains(k) == true || tx.autoNote.contains(k) || tx.mergedSources.contains(k))
+                            }
+                        if (instHint != null) score += 30
+                        if (tx.sourceCount >= 1) score += 5
+                        score
+                    }.thenBy { tx -> -abs(tx.occurredAt - row.occurredAt) }
+                )
             }
+
             if (found != null) {
                 usedTxIds += found.id
                 matched += ReconciledMatchedItem(row, found.id)
@@ -82,12 +128,65 @@ class BillImportReconciler @Inject constructor(
 
         for (m in preview.matched) {
             val tx = store.getTransactionById(m.existingTransactionId) ?: continue
-            if (!tx.reconciled || (tx.externalOrderNo.isNullOrBlank() && !m.row.externalOrderNo.isNullOrBlank())) {
+            val row = m.row
+
+            // Backfill 0-amount WeChat pending placeholder
+            if (tx.baseAmountCents == 0L && tx.status == TransactionStatus.PENDING_REVIEW) {
+                val catId = if (row.type == TransactionType.TRANSFER) {
+                    null
+                } else {
+                    classifier.classify(
+                        merchant = row.merchant,
+                        rawText = "${row.merchant} ${row.description}",
+                        type = row.type,
+                        amountCents = row.amountCents
+                    ).categoryId
+                }
+                val updated = tx.copy(
+                    type = row.type,
+                    status = TransactionStatus.BOOKED,
+                    title = if (row.type == TransactionType.REFUND) "退款 · ${row.merchant}" else row.merchant,
+                    originalAmountCents = row.amountCents,
+                    baseAmountCents = row.amountCents,
+                    categoryId = catId,
+                    merchant = row.merchant,
+                    occurredAt = row.occurredAt,
+                    externalOrderNo = tx.externalOrderNo ?: row.externalOrderNo,
+                    reconciled = true,
+                    autoNote = "${tx.autoNote} | 已由${row.sourceLabel}自动补齐金额",
+                    updatedAt = now,
+                    syncVersion = tx.syncVersion + 1
+                )
+                store.upsertTransaction(updated)
+                accountingEngine.applyBalanceEffect(updated, reverse = false)
+                if (updated.type == TransactionType.REFUND) {
+                    accountingEngine.findAndLinkRefundTarget(updated)
+                }
+                reconciledCount++
+                continue
+            }
+
+            val upgradeTimestamp = DuplicateDetector.isLikelyDateOnly(tx) && row.hasTimeOfDay
+            val needsNoteOrOrderUpdate = !tx.reconciled ||
+                (tx.externalOrderNo.isNullOrBlank() && !row.externalOrderNo.isNullOrBlank())
+
+            if (upgradeTimestamp || needsNoteOrOrderUpdate) {
+                val genericExistingTitle = tx.merchant.isNullOrBlank() ||
+                    tx.title.contains("银行") || tx.title.endsWith("支出") || tx.title.endsWith("收入")
+                val cleanedAutoNote = tx.autoNote.replace(" | 纯日期流水(无时分秒)", "")
+                val noteWithReconcile = if (cleanedAutoNote.contains("已对账") || cleanedAutoNote.contains("已核对")) {
+                    cleanedAutoNote
+                } else {
+                    "$cleanedAutoNote | ${row.sourceLabel}已核对"
+                }
                 store.upsertTransaction(
                     tx.copy(
+                        title = if (upgradeTimestamp && genericExistingTitle) row.merchant else tx.title,
+                        merchant = if (upgradeTimestamp && genericExistingTitle) row.merchant else tx.merchant,
+                        occurredAt = if (upgradeTimestamp) row.occurredAt else tx.occurredAt,
                         reconciled = true,
-                        externalOrderNo = tx.externalOrderNo ?: m.row.externalOrderNo,
-                        autoNote = if (tx.autoNote.contains("已对账")) tx.autoNote else "${tx.autoNote} | ${m.row.sourceLabel}已核对",
+                        externalOrderNo = tx.externalOrderNo ?: row.externalOrderNo,
+                        autoNote = noteWithReconcile,
                         updatedAt = now,
                         syncVersion = tx.syncVersion + 1
                     )
@@ -112,6 +211,9 @@ class BillImportReconciler @Inject constructor(
                 }
                 val note = buildString {
                     append("来源: ${row.sourceLabel}补录")
+                    if (!row.hasTimeOfDay) {
+                        append(" | 纯日期流水(无时分秒)")
+                    }
                     if (row.description.isNotBlank() && row.description != "/") {
                         append(" | 商品/说明: ${row.description}")
                     }

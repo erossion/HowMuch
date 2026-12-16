@@ -17,7 +17,8 @@ data class ImportedBillRow(
     val description: String,
     val paymentMethod: String,
     val externalOrderNo: String?,
-    val cardLast4: String? = null
+    val cardLast4: String? = null,
+    val hasTimeOfDay: Boolean = true
 )
 
 data class BillParseReport(
@@ -392,11 +393,12 @@ object CsvBillParser {
                 skip("时间为空")
                 continue
             }
-            val epoch = parseTimestamp(timeStr)
-            if (epoch == null) {
+            val ts = parseTimestampDetailed(timeStr)
+            if (ts == null) {
                 skip("时间格式无法解析")
                 continue
             }
+            val (epoch, hasTimeOfDay) = ts
 
             val status = cols.getOrNull(statusIdx).orEmpty()
             if (status.contains("交易关闭") || status.contains("已撤销") || status.contains("支付失败")) {
@@ -451,7 +453,8 @@ object CsvBillParser {
                 description = combinedDesc,
                 paymentMethod = payMethod,
                 externalOrderNo = orderNo,
-                cardLast4 = last4
+                cardLast4 = last4,
+                hasTimeOfDay = hasTimeOfDay
             )
         }
         return out
@@ -488,11 +491,12 @@ object CsvBillParser {
             if (cols.all { it.isBlank() }) continue
             val dateStr = cols.getOrNull(dateIdx).orEmpty().trim()
             if (dateStr.isBlank() || dateStr.startsWith("合计") || dateStr.startsWith("共")) continue
-            val epoch = parseTimestamp(dateStr)
-            if (epoch == null) {
+            val ts = parseTimestampDetailed(dateStr)
+            if (ts == null) {
                 skip("日期无法解析")
                 continue
             }
+            val (epoch, hasTimeOfDay) = ts
 
             var direction: TransactionType? = null
             var cents = 0L
@@ -558,7 +562,8 @@ object CsvBillParser {
                 description = desc,
                 paymentMethod = payMethod,
                 externalOrderNo = null,
-                cardLast4 = card4
+                cardLast4 = card4,
+                hasTimeOfDay = hasTimeOfDay
             )
         }
         return out
@@ -583,11 +588,12 @@ object CsvBillParser {
             if (cols.all { it.isBlank() }) continue
             val dateStr = cols.getOrNull(dateIdx).orEmpty().trim()
             if (dateStr.isBlank()) continue
-            val epoch = parseTimestamp(dateStr)
-            if (epoch == null) {
+            val ts = parseTimestampDetailed(dateStr)
+            if (ts == null) {
                 skip("日期无法解析")
                 continue
             }
+            val (epoch, hasTimeOfDay) = ts
 
             val signed = parseSignedCents(cols.getOrNull(amtIdx).orEmpty())
             if (signed == null || signed == 0L) {
@@ -616,7 +622,8 @@ object CsvBillParser {
                 description = desc,
                 paymentMethod = payMethod,
                 externalOrderNo = null,
-                cardLast4 = preambleLast4
+                cardLast4 = preambleLast4,
+                hasTimeOfDay = hasTimeOfDay
             )
         }
         return out
@@ -648,11 +655,12 @@ object CsvBillParser {
                 skip("日期为空")
                 continue
             }
-            val epoch = parseTimestamp(dateStr, fallbackYear, fallbackMonth)
-            if (epoch == null) {
+            val ts = parseTimestampDetailed(dateStr, fallbackYear, fallbackMonth)
+            if (ts == null) {
                 skip("日期无法解析")
                 continue
             }
+            val (epoch, hasTimeOfDay) = ts
 
             val signed = parseSignedCents(cols.getOrNull(rmbAmtIdx).orEmpty())
             if (signed == null || signed == 0L) {
@@ -678,7 +686,8 @@ object CsvBillParser {
                 description = "卡号末四位: ${card4 ?: "-"}",
                 paymentMethod = payMethod,
                 externalOrderNo = null,
-                cardLast4 = card4
+                cardLast4 = card4,
+                hasTimeOfDay = hasTimeOfDay
             )
         }
         return out
@@ -709,11 +718,12 @@ object CsvBillParser {
             val cols = rows[r]
             if (cols.all { it.isBlank() }) continue
             val dateStr = cols.getOrNull(dateIdx).orEmpty()
-            val epoch = parseTimestamp(dateStr, fallbackYear, fallbackMonth)
-            if (epoch == null) {
+            val ts = parseTimestampDetailed(dateStr, fallbackYear, fallbackMonth)
+            if (ts == null) {
                 skip("日期无效")
                 continue
             }
+            val (epoch, hasTimeOfDay) = ts
 
             var type: TransactionType? = null
             var cents = 0L
@@ -759,7 +769,8 @@ object CsvBillParser {
                 description = cols.filter { it.isNotBlank() && it != "/" }.take(4).joinToString(" · "),
                 paymentMethod = if (preambleLast4 != null) "银行卡($preambleLast4)" else "",
                 externalOrderNo = null,
-                cardLast4 = preambleLast4
+                cardLast4 = preambleLast4,
+                hasTimeOfDay = hasTimeOfDay
             )
         }
         return out
@@ -802,14 +813,22 @@ object CsvBillParser {
         raw: String,
         fallbackYear: Int? = null,
         fallbackMonth: Int? = null
-    ): Long? {
+    ): Long? = parseTimestampDetailed(raw, fallbackYear, fallbackMonth)?.first
+
+    fun parseTimestampDetailed(
+        raw: String,
+        fallbackYear: Int? = null,
+        fallbackMonth: Int? = null
+    ): Pair<Long, Boolean>? {
         var cleaned = raw.trim { it <= ' ' || it == '\u00A0' || it == '\uFEFF' }
         if (cleaned.isBlank()) return null
 
         // Handle Excel numeric serial date strings (e.g. 45990.51234)
         cleaned.toDoubleOrNull()?.let { serial ->
             if (serial in 25000.0..90000.0) {
-                cleaned = XlsxBillReader.excelSerialToDateTime(serial)
+                val hasFrac = kotlin.math.abs(serial - serial.toLong().toDouble()) > 1e-4
+                val formatted = XlsxBillReader.excelSerialToDateTime(serial)
+                cleaned = if (hasFrac) formatted else formatted.substringBefore(' ')
             }
         }
 
@@ -824,7 +843,7 @@ object CsvBillParser {
             .replace(Regex("\\s+"), " ")
             .trim()
 
-        // Handle short MM-dd dates (e.g. CMB Credit CSV: 12/29, 01/02)
+        // Handle short MM-dd dates (e.g. CMB Credit CSV: 12/29, 01/02 -> date-only)
         val mmDd = Regex("^(\\d{1,2})-(\\d{1,2})$").find(cleaned)
         if (mmDd != null) {
             val m = mmDd.groupValues[1].toIntOrNull()
@@ -838,7 +857,16 @@ object CsvBillParser {
                     m == 1 && baseMonth == 12 -> baseYear + 1
                     else -> baseYear
                 }
-                cleaned = String.format(Locale.ROOT, "%04d-%02d-%02d 12:00:00", resolvedYear, m, d)
+                val dateOnlyFormatted = String.format(Locale.ROOT, "%04d-%02d-%02d", resolvedYear, m, d)
+                val parsed = runCatching {
+                    SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).apply {
+                        isLenient = false
+                        timeZone = chinaTz
+                    }.parse(dateOnlyFormatted)?.time
+                }.getOrNull()
+                if (parsed != null) {
+                    return (parsed + 12L * 60 * 60_000L) to false
+                }
             }
         }
 
@@ -855,7 +883,7 @@ object CsvBillParser {
                     timeZone = chinaTz
                 }.parse(cleaned)?.time
             }.getOrNull()
-            if (parsed != null) return parsed
+            if (parsed != null) return parsed to true
         }
 
         val dateOnlyPatterns = listOf("yyyy-MM-dd", "yyyy-M-d", "yyyyMMdd")
@@ -868,7 +896,7 @@ object CsvBillParser {
             }.getOrNull()
             if (parsed != null) {
                 // Pin date-only rows to 12:00 Beijing time to avoid timezone midnight drift
-                return parsed + 12L * 60 * 60_000L
+                return (parsed + 12L * 60 * 60_000L) to false
             }
         }
         return null

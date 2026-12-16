@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.howmuch.app.data.local.entity.TransactionEntity
 import com.howmuch.app.domain.engine.CreditCardCycleCalculator
+import com.howmuch.app.domain.engine.DuplicateSuspectGroup
 import com.howmuch.app.domain.model.AccountType
 import com.howmuch.app.domain.model.AmountFormatter
 import com.howmuch.app.domain.model.DashboardCardType
@@ -64,9 +65,13 @@ fun HomeScreen(
     onSaveDashboardCards: (List<DashboardCardType>) -> Unit,
     onClearAutoTag: () -> Unit,
     onOpenStats: () -> Unit,
-    onOpenAccounts: () -> Unit
+    onOpenAccounts: () -> Unit,
+    onMergeDuplicateGroup: (DuplicateSuspectGroup) -> Unit = {},
+    onMergeAllHighConfidenceDuplicates: () -> Unit = {},
+    onDismissDuplicateGroup: (String) -> Unit = {}
 ) {
     var showCustomizeDialog by remember { mutableStateOf(false) }
+    var showDuplicateDialog by remember { mutableStateOf(false) }
     val accountMap = remember(state.accounts) { state.accounts.associateBy { it.id } }
     val categoryMap = remember(state.categories) { state.categories.associateBy { it.id } }
     val tagMap = remember(state.tags) { state.tags.associateBy { it.id } }
@@ -121,6 +126,33 @@ fun HomeScreen(
                             Text("自动标签进行中：#${tag.name}", style = MaterialTheme.typography.labelLarge)
                             TextButton(onClick = onClearAutoTag) { Text("停止") }
                         }
+                    }
+                }
+            }
+        }
+
+        if (state.duplicateSuspects.isNotEmpty()) {
+            item(key = "duplicate_suspects_banner") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showDuplicateDialog = true },
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("发现 ${state.duplicateSuspects.size} 组疑似重复账", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            val highCnt = state.duplicateSuspects.count { it.highConfidence }
+                            Text(
+                                text = if (highCnt > 0) "含 $highCnt 组高度疑似重复（同日无时分秒流水/相近时间同额）" else "包含跨日 T+1 或相近时间同额流水",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        AssistChip(onClick = { showDuplicateDialog = true }, label = { Text("一键核对") })
                     }
                 }
             }
@@ -363,6 +395,17 @@ fun HomeScreen(
                 onSaveDashboardCards(it)
                 showCustomizeDialog = false
             }
+        )
+    }
+
+    if (showDuplicateDialog && state.duplicateSuspects.isNotEmpty()) {
+        DuplicateReviewDialog(
+            suspects = state.duplicateSuspects,
+            accountMap = accountMap,
+            onDismiss = { showDuplicateDialog = false },
+            onMergeGroup = { group -> onMergeDuplicateGroup(group) },
+            onMergeAllHighConfidence = { onMergeAllHighConfidenceDuplicates() },
+            onDismissPair = { pairKey -> onDismissDuplicateGroup(pairKey) }
         )
     }
 }

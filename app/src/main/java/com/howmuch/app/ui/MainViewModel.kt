@@ -25,6 +25,8 @@ import com.howmuch.app.domain.engine.BudgetCycleCalculator
 import com.howmuch.app.domain.engine.BudgetProgress
 import com.howmuch.app.domain.engine.CycleStats
 import com.howmuch.app.domain.engine.DeduplicationFusionEngine
+import com.howmuch.app.domain.engine.DuplicateDetector
+import com.howmuch.app.domain.engine.DuplicateSuspectGroup
 import com.howmuch.app.domain.engine.LlmCategoryClassifier
 import com.howmuch.app.domain.engine.LocalEncryptedBackupProvider
 import com.howmuch.app.domain.engine.LocalRuleCategoryClassifier
@@ -44,6 +46,7 @@ import com.howmuch.app.domain.model.TransferSubType
 import com.howmuch.app.service.KeepAliveForegroundService
 import com.howmuch.app.service.ListenerDiagnosticState
 import com.howmuch.app.service.ListenerDiagnostics
+import com.howmuch.app.service.ListenerHealthScheduler
 import com.howmuch.app.service.NotificationHubManager
 import com.howmuch.app.service.SummaryAlarmScheduler
 import com.howmuch.app.service.TransactionIngestionCoordinator
@@ -94,6 +97,7 @@ data class MainUiState(
     val budgetProgresses: List<BudgetProgress> = emptyList(),
     val pendingUncategorizedCount: Int = 0,
     val pendingReviewCount: Int = 0,
+    val duplicateSuspects: List<DuplicateSuspectGroup> = emptyList(),
     val diagnostics: ListenerDiagnosticState = ListenerDiagnosticState()
 )
 
@@ -111,6 +115,7 @@ class MainViewModel @Inject constructor(
     private val backupProvider: LocalEncryptedBackupProvider,
     private val notificationHubManager: NotificationHubManager,
     private val summaryAlarmScheduler: SummaryAlarmScheduler,
+    private val listenerHealthScheduler: ListenerHealthScheduler,
     private val coordinator: TransactionIngestionCoordinator,
     private val listenerDiagnostics: ListenerDiagnostics
 ) : ViewModel() {
@@ -153,6 +158,9 @@ class MainViewModel @Inject constructor(
                     it.categoryId == SeedData.CAT_INCOME_UNCATEGORIZED)
         }
         val reviewCount = ledger.transactions.count { it.status == TransactionStatus.PENDING_REVIEW }
+        val suspects = withContext(Dispatchers.Default) {
+            DuplicateDetector.detectSuspects(ledger.transactions, core.settings.dismissedDuplicatePairs)
+        }
 
         MainUiState(
             settings = core.settings,
@@ -170,6 +178,7 @@ class MainViewModel @Inject constructor(
             budgetProgresses = progresses,
             pendingUncategorizedCount = uncatCount,
             pendingReviewCount = reviewCount,
+            duplicateSuspects = suspects,
             diagnostics = diagState
         )
     }.stateIn(
@@ -283,12 +292,22 @@ class MainViewModel @Inject constructor(
         newTargetAccountId: String?,
         newUserNote: String,
         newTagIds: List<String>,
-        learnMerchant: Boolean
+        learnMerchant: Boolean,
+        newAmountCents: Long? = null
     ) {
         viewModelScope.launch {
             val old = store.getTransactionById(txId) ?: return@launch
             if (old.status == TransactionStatus.BOOKED) {
                 accountingEngine.applyBalanceEffect(old, reverse = true)
+            }
+            val filledAmount = newAmountCents?.takeIf { it > 0L }
+            val resolvedBase = filledAmount ?: old.baseAmountCents
+            val resolvedOriginal = filledAmount ?: old.originalAmountCents
+            val rawTitle = newTitle.trim().ifBlank { old.title }
+            val strippedTitle = if (filledAmount != null && rawTitle.startsWith("待补金额 · ")) {
+                rawTitle.removePrefix("待补金额 · ").trim().ifBlank { "微信交易" }
+            } else {
+                rawTitle
             }
             val updated = old.copy(
                 type = newType,
@@ -296,7 +315,10 @@ class MainViewModel @Inject constructor(
                     old.transferSubType ?: TransferSubType.GENERAL_TRANSFER
                 } else null,
                 status = TransactionStatus.BOOKED,
-                title = newTitle.trim().ifBlank { old.title },
+                title = strippedTitle,
+                originalAmountCents = resolvedOriginal,
+                baseAmountCents = resolvedBase,
+                confidence = if (filledAmount != null) 100 else old.confidence,
                 accountId = newAccountId,
                 targetAccountId = if (newType == TransactionType.TRANSFER) newTargetAccountId else null,
                 categoryId = if (newType == TransactionType.TRANSFER) null else newCategoryId,
@@ -307,6 +329,9 @@ class MainViewModel @Inject constructor(
             store.upsertTransaction(updated)
             accountingEngine.applyBalanceEffect(updated, reverse = false)
             store.setTransactionTags(updated.id, newTagIds)
+            if (old.status == TransactionStatus.PENDING_REVIEW) {
+                notificationHubManager.cancelTransactionNotification(updated.id)
+            }
             if (learnMerchant && !updated.merchant.isNullOrBlank() && newCategoryId != null && newType != TransactionType.TRANSFER) {
                 localClassifier.learnMerchantMapping(updated.merchant, newType, newCategoryId)
             }
@@ -360,6 +385,32 @@ class MainViewModel @Inject constructor(
     fun mergeTransactionsManually(primaryId: String, secondaryId: String) {
         viewModelScope.launch {
             fusionEngine.mergeTransactionsManually(primaryId, secondaryId)
+        }
+    }
+
+    fun mergeDuplicateGroup(group: DuplicateSuspectGroup) {
+        viewModelScope.launch {
+            fusionEngine.mergeTransactionsManually(group.primary.id, group.duplicate.id)
+        }
+    }
+
+    fun mergeAllHighConfidenceDuplicates() {
+        viewModelScope.launch {
+            val highGroups = uiState.value.duplicateSuspects.filter { it.highConfidence }
+            val consumedIds = mutableSetOf<String>()
+            for (group in highGroups) {
+                if (group.primary.id in consumedIds || group.duplicate.id in consumedIds) continue
+                val merged = fusionEngine.mergeTransactionsManually(group.primary.id, group.duplicate.id)
+                if (merged != null) {
+                    consumedIds += group.duplicate.id
+                }
+            }
+        }
+    }
+
+    fun dismissDuplicateGroup(pairKey: String) {
+        viewModelScope.launch {
+            preferencesRepository.addDismissedDuplicatePair(pairKey)
         }
     }
 
@@ -543,6 +594,46 @@ class MainViewModel @Inject constructor(
     fun setCustomMonitoredPackages(packages: Set<String>) {
         viewModelScope.launch {
             preferencesRepository.setCustomMonitoredPackages(packages)
+        }
+    }
+
+    fun calibrateInvestmentEquity(accountId: String, newEquityCents: Long, note: String) {
+        viewModelScope.launch {
+            accountingEngine.calibrateInvestmentEquity(accountId, newEquityCents, note)
+        }
+    }
+
+    fun setHealthCheckIntervalMinutes(minutes: Int) {
+        viewModelScope.launch {
+            preferencesRepository.setHealthCheckIntervalMinutes(minutes)
+            listenerHealthScheduler.syncSchedule()
+        }
+    }
+
+    fun setNotifyOnListenerDisconnect(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setNotifyOnListenerDisconnect(enabled)
+            if (!enabled) {
+                notificationHubManager.cancelListenerDisconnectedAlert()
+            }
+        }
+    }
+
+    fun deleteRawEvent(id: String) {
+        viewModelScope.launch {
+            store.deleteRawEventById(id)
+        }
+    }
+
+    fun clearUnlinkedRawEvents() {
+        viewModelScope.launch {
+            store.deleteUnlinkedRawEvents()
+        }
+    }
+
+    fun clearAllRawEvents() {
+        viewModelScope.launch {
+            store.deleteAllRawEvents()
         }
     }
 

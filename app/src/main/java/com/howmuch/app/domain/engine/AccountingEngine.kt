@@ -35,7 +35,10 @@ data class CycleStats(
     val transferCents: Long,
     val netSavingsCents: Long,
     val expenseByCategory: List<CategoryBreakdownItem>,
-    val incomeByCategory: List<CategoryBreakdownItem>
+    val incomeByCategory: List<CategoryBreakdownItem>,
+    val investmentGainCents: Long = 0L,
+    val investmentLossCents: Long = 0L,
+    val dailyNetExpenseCents: Long = netExpenseCents
 )
 
 data class BudgetProgress(
@@ -57,6 +60,13 @@ class AccountingEngine @Inject constructor(
         if (event.transferSubType == com.howmuch.app.domain.model.TransferSubType.WECHAT_WITHDRAW) {
             accounts.firstOrNull { it.id == SeedData.ACC_WECHAT || it.type == AccountType.WECHAT }
                 ?.let { return it }
+        }
+
+        // 0b. Futures/wealth redemption or withdrawal originates from INVESTMENT account
+        if (event.transferSubType == com.howmuch.app.domain.model.TransferSubType.INVESTMENT_TRANSFER &&
+            event.accountHint == "投资理财"
+        ) {
+            accounts.firstOrNull { it.type == AccountType.INVESTMENT }?.let { return it }
         }
 
         // 1. Exact cardLast4 match
@@ -105,6 +115,9 @@ class AccountingEngine @Inject constructor(
             accounts.firstOrNull { it.cardLast4 == cardLast4 }?.let { return it }
         }
         if (hint.isNullOrBlank()) return null
+        if (hint.contains("投资") || hint.contains("期货") || hint.contains("理财") || hint.contains("基金") || hint.contains("证券")) {
+            accounts.firstOrNull { it.type == AccountType.INVESTMENT }?.let { return it }
+        }
         if (hint.contains("信用卡")) {
             accounts.firstOrNull {
                 it.type == AccountType.CREDIT_CARD &&
@@ -348,6 +361,9 @@ class AccountingEngine @Inject constructor(
         val netExpense = (grossExpense - totalRefundOffset).coerceAtLeast(0L)
         val totalIncome = incomes.sumOf { it.baseAmountCents }
         val totalTransfer = transfers.sumOf { it.baseAmountCents }
+        val investGain = incomes.filter { it.categoryId == SeedData.CAT_INCOME_INVEST }.sumOf { it.baseAmountCents }
+        val investLoss = expenses.filter { it.categoryId == SeedData.CAT_EXPENSE_INVEST_LOSS }.sumOf { it.baseAmountCents }
+        val dailyNetExpense = (netExpense - investLoss).coerceAtLeast(0L)
 
         val expBreakdown = expenses
             .groupBy { it.categoryId ?: SeedData.CAT_EXPENSE_UNCATEGORIZED }
@@ -389,7 +405,10 @@ class AccountingEngine @Inject constructor(
             transferCents = totalTransfer,
             netSavingsCents = totalIncome - netExpense,
             expenseByCategory = expBreakdown,
-            incomeByCategory = incBreakdown
+            incomeByCategory = incBreakdown,
+            investmentGainCents = investGain,
+            investmentLossCents = investLoss,
+            dailyNetExpenseCents = dailyNetExpense
         )
     }
 
@@ -400,7 +419,7 @@ class AccountingEngine @Inject constructor(
         val categoryNetMap = stats.expenseByCategory.associate { it.category.id to it.netCents }
         return budgets.map { budget ->
             val spent = if (budget.categoryId == null) {
-                stats.netExpenseCents
+                stats.dailyNetExpenseCents
             } else {
                 categoryNetMap[budget.categoryId] ?: 0L
             }
@@ -412,6 +431,48 @@ class AccountingEngine @Inject constructor(
                 remainingCents = budget.limitCents - spent
             )
         }
+    }
+
+    suspend fun calibrateInvestmentEquity(
+        accountId: String,
+        newEquityCents: Long,
+        userNote: String = ""
+    ): TransactionEntity? {
+        val account = store.getAccountById(accountId) ?: return null
+        if (account.type != AccountType.INVESTMENT) return null
+        val oldEquity = account.balanceCents
+        val delta = newEquityCents - oldEquity
+        if (delta == 0L) return null
+
+        val now = System.currentTimeMillis()
+        val isProfit = delta > 0L
+        val absDelta = kotlin.math.abs(delta)
+        val type = if (isProfit) TransactionType.INCOME else TransactionType.EXPENSE
+        val catId = if (isProfit) SeedData.CAT_INCOME_INVEST else SeedData.CAT_EXPENSE_INVEST_LOSS
+        val title = "${account.name} · ${if (isProfit) "投资盈利" else "投资亏损"}"
+        val note = "权益市值校准：由 ${AmountFormatter.formatCentsPlain(oldEquity)} 更新为 ${AmountFormatter.formatCentsPlain(newEquityCents)}（${if (isProfit) "+" else "-"}${AmountFormatter.formatCentsPlain(absDelta)}，投资亏损已与日常消费预算隔离）"
+
+        val tx = TransactionEntity(
+            id = UUID.randomUUID().toString(),
+            type = type,
+            status = TransactionStatus.BOOKED,
+            title = title,
+            originalAmountCents = absDelta,
+            baseAmountCents = absDelta,
+            accountId = account.id,
+            categoryId = catId,
+            merchant = account.institution.ifBlank { account.name },
+            userNote = userNote.trim(),
+            autoNote = note,
+            confidence = 100,
+            occurredAt = now,
+            mergedSources = DataSource.MANUAL.name,
+            createdAt = now,
+            updatedAt = now
+        )
+        store.upsertTransaction(tx)
+        applyBalanceEffect(tx, reverse = false)
+        return tx
     }
 
     suspend fun changeTransactionStatus(txId: String, newStatus: TransactionStatus) {
