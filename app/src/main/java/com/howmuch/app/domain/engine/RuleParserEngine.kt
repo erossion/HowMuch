@@ -34,7 +34,7 @@ class RuleParserEngine @Inject constructor() {
     )
 
     private val txConfirmKeywords = listOf(
-        "支出", "消费", "扣款", "付款", "转出", "收入", "入账", "到账", "转入", "收款", "退款", "退货", "提现", "还款", "代发"
+        "支出", "消费", "扣款", "付款", "支付", "转出", "收入", "入账", "到账", "转入", "收款", "收到", "退款", "退货", "提现", "还款", "代发", "收益"
     )
 
     fun parseWithDiagnostics(
@@ -91,22 +91,22 @@ class RuleParserEngine @Inject constructor() {
 
             input.source == DataSource.ICBC_APP || input.source == DataSource.ICBC_SMS ||
                 input.packageName == "com.icbc" || input.packageName.startsWith("com.icbc.") ||
-                (isExplicitOrSms && (combined.contains("工商银行") || combined.contains("95588"))) ->
+                (isExplicitOrSms && (combined.contains("工商银行") || combined.contains("工银") || combined.contains("95588"))) ->
                 parseIcbc(input, combined)
 
             input.source == DataSource.CMB_APP || input.source == DataSource.CMB_SMS ||
                 input.packageName == "cmb.pb" || input.packageName.startsWith("cmb.") ||
                 input.packageName == "com.cmbchina.pb" || input.packageName.contains("cmbchina") ||
-                (isExplicitOrSms && (combined.contains("招商银行") || combined.contains("招行") || combined.contains("95555"))) ->
+                (isExplicitOrSms && (combined.contains("招商银行") || combined.contains("招行") || combined.contains("掌上生活") || combined.contains("95555"))) ->
                 parseCmb(input, combined)
 
             combined.contains("云闪付") ->
                 parseUnionPay(input, combined)
 
-            combined.contains("工商银行") || combined.contains("95588") ->
+            combined.contains("工商银行") || combined.contains("工银信使") || combined.contains("95588") ->
                 parseIcbc(input, combined)
 
-            combined.contains("招商银行") || combined.contains("招行") || combined.contains("95555") ->
+            combined.contains("招商银行") || combined.contains("招行") || combined.contains("掌上生活") || combined.contains("95555") ->
                 parseCmb(input, combined)
 
             else -> null
@@ -129,7 +129,13 @@ class RuleParserEngine @Inject constructor() {
         // 4. Generic bank fallback
         val fallback = parseGenericBankFallback(input, combined)
         if (fallback != null) {
-            return RuleTestResult(fallback, "通用金融兜底规则")
+            return RuleTestResult(fallback, "通用银行兜底规则")
+        }
+
+        // 5. Universal financial semantic fallback (captures monitored/custom apps cleanly)
+        val universal = parseUniversalFinancialFallback(input, combined)
+        if (universal != null) {
+            return RuleTestResult(universal, "通用金融语义识别")
         }
 
         return RuleTestResult(null, "未匹配", "未检测到可识别的金融交易要素")
@@ -197,7 +203,7 @@ class RuleParserEngine @Inject constructor() {
         val direction = detectDirection(text) ?: return null
         val currencyAmount = extractCurrencyAndBase(text) ?: return null
 
-        val parenMerchant = Regex("(?:支出|消费|收入|转入|转出|扣款|入账|退款)\\(([^)]+)\\)")
+        val parenMerchant = Regex("(?:支出|消费|收入|转入|转出|扣款|入账|退款)\\s*[（(]([^）)]+)[）)]")
             .find(text)?.groupValues?.getOrNull(1)?.trim()
         val merchant = parenMerchant ?: extractGenericMerchant(text)
         val transferSubType = detectTransferSubType(text, direction, "中国工商银行")
@@ -234,13 +240,19 @@ class RuleParserEngine @Inject constructor() {
 
     private fun parseCmb(input: RawEventInput, text: String): ParsedEvent? {
         val last4 = extractCardLast4(text)
-        val isCreditCard = text.contains("信用卡") || text.contains("可用额度") || text.contains("掌上生活")
+        val isCreditCard = text.contains("信用卡") ||
+            text.contains("可用额度") ||
+            text.contains("掌上生活") ||
+            input.packageName == "com.cmbchina.ccd.pluto.cmbActivity"
         val balance = if (isCreditCard) null else extractBalanceCents(text)
         val direction = detectDirection(text) ?: return null
         val currencyAmount = extractCurrencyAndBase(text) ?: return null
 
         val cmbMerchant = Regex("(?:商户|附言|交易对方|备注)[：:]\\s*([^，。,\\s(]+)")
             .find(text)?.groupValues?.getOrNull(1)?.trim()
+            ?: Regex("【([^】]{2,40})】").findAll(text)
+                .map { it.groupValues[1].trim() }
+                .firstOrNull { !it.contains("招商银行") && !it.contains("掌上生活") }
             ?: Regex("[（(]([^（）()]{2,30})[）)]").findAll(text)
                 .map { it.groupValues[1].trim() }
                 .firstOrNull { !it.contains("尾号") && !it.contains("人民币") && !it.matches(Regex("\\d{4}")) }
@@ -280,11 +292,12 @@ class RuleParserEngine @Inject constructor() {
     private fun parseWeChat(input: RawEventInput, text: String): ParsedEvent? {
         // Ignore pure chat messages without financial markers
         val wechatFinancialMarkers = listOf(
-            "微信支付", "付款", "零钱", "提现", "转账", "红包", "收款", "退款",
+            "微信支付", "微信收款", "付款", "零钱", "提现", "转账", "红包", "收款", "退款",
             "支付成功", "已支付", "已收钱", "收钱", "已存入零钱", "扣款", "消费",
             "账单", "服务通知", "到账", "入账", "支出"
         )
-        if (wechatFinancialMarkers.none { text.contains(it) }) return null
+        val isBankOfficialNotice = text.contains("银行") && text.contains("尾号")
+        if (wechatFinancialMarkers.none { text.contains(it) } && !isBankOfficialNotice) return null
 
         // Special handling: WeChat withdrawal with fee
         if (text.contains("提现")) {
@@ -478,6 +491,48 @@ class RuleParserEngine @Inject constructor() {
         )
     }
 
+    private fun parseUniversalFinancialFallback(input: RawEventInput, text: String): ParsedEvent? {
+        if (input.packageName == "com.tencent.mm") {
+            val strongWechatMarkers = listOf("微信支付", "微信收款", "零钱", "银行", "尾号", "余额", "服务通知")
+            if (strongWechatMarkers.none { text.contains(it) }) return null
+        }
+        val direction = detectDirection(text) ?: detectWeChatDirection(text) ?: return null
+        val hasCurrencyCue = text.contains("¥") || text.contains("￥") || text.contains("元") ||
+            text.contains("人民币") || text.contains("RMB") || text.contains("CNY") ||
+            Regex("\\d+\\.\\d{2}").containsMatchIn(text)
+        if (!hasCurrencyCue) return null
+        val currencyAmount = extractCurrencyAndBase(text) ?: return null
+        val last4 = extractCardLast4(text)
+        val balance = extractBalanceCents(text)
+        val source = if (input.source == DataSource.GENERIC_BANK_SMS || input.packageName == "sms") {
+            DataSource.GENERIC_BANK_SMS
+        } else {
+            DataSource.GENERIC_BANK_NOTIFY
+        }
+        val inferredBank = detectBankInstitution(text)
+        return ParsedEvent(
+            source = source,
+            packageName = input.packageName,
+            direction = direction,
+            transferSubType = detectTransferSubType(text, direction, inferredBank),
+            originalAmountCents = currencyAmount.originalCents,
+            originalCurrency = currencyAmount.originalCurrency,
+            exchangeRate = currencyAmount.exchangeRate,
+            baseAmountCents = currencyAmount.baseCents,
+            merchant = extractGenericMerchant(text) ?: input.rawTitle.trim().takeIf { it.isNotBlank() && it.length <= 24 },
+            cardLast4 = last4,
+            institution = inferredBank,
+            accountHint = inferredBank,
+            channelLinkHint = detectChannelLinkHint(text),
+            reportedBalanceCents = balance,
+            occurredAt = input.occurredAt,
+            confidence = if (last4 != null) 82 else 78,
+            rawTitle = input.rawTitle,
+            rawContent = input.rawContent,
+            fingerprint = computeFingerprint(source, direction, currencyAmount.baseCents, text, input.occurredAt)
+        )
+    }
+
     private fun detectDirection(text: String): TransactionType? {
         return when {
             text.contains("退款") || text.contains("退货") || text.contains("退回") -> TransactionType.REFUND
@@ -487,7 +542,8 @@ class RuleParserEngine @Inject constructor() {
             text.contains("支出") || text.contains("消费") || text.contains("扣款") ||
                 text.contains("转出") || text.contains("付款") || text.contains("支付") -> TransactionType.EXPENSE
             text.contains("收入") || text.contains("入账") || text.contains("到账") ||
-                text.contains("转入") || text.contains("收款") || text.contains("代发") -> TransactionType.INCOME
+                text.contains("转入") || text.contains("收款") || text.contains("收到") ||
+                text.contains("代发") || text.contains("昨日收益") || text.contains("今日收益") -> TransactionType.INCOME
             else -> null
         }
     }
@@ -578,7 +634,7 @@ class RuleParserEngine @Inject constructor() {
     }
 
     private fun extractCardLast4(text: String): String? {
-        return Regex("(?:尾号|账户|\\*|卡号)(\\d{4})").find(text)?.groupValues?.getOrNull(1)
+        return Regex("(?:尾号为?|账户为?|卡号为?|\\*)(\\d{4})").find(text)?.groupValues?.getOrNull(1)
             ?: Regex("[（(](\\d{4})[）)]").find(text)?.groupValues?.getOrNull(1)
     }
 

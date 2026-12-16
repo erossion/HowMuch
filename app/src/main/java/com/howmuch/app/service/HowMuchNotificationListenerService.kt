@@ -3,6 +3,7 @@ package com.howmuch.app.service
 import android.app.Notification
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -12,6 +13,7 @@ import com.howmuch.app.domain.interfaces.AccountingStore
 import com.howmuch.app.domain.model.DataSource
 import com.howmuch.app.domain.model.RawEventInput
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,7 +28,11 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
     @Inject lateinit var preferencesRepository: AppPreferencesRepository
     @Inject lateinit var diagnostics: ListenerDiagnostics
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        diagnostics.recordError("Listener协程异常: ${throwable.message ?: throwable.javaClass.simpleName}")
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
     companion object {
         private val BUILT_IN_SMS_PACKAGES = setOf(
@@ -40,12 +46,30 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
         )
 
         private val FINANCIAL_ANCHORS = listOf(
-            "工商银行", "招商银行", "招行", "云闪付", "微信支付", "支付宝", "95588", "95555"
+            "工商银行", "工银", "招商银行", "招行", "掌上生活", "云闪付", "微信支付", "支付宝", "95588", "95555"
         )
 
         fun requestRebindSafe(context: Context) {
             runCatching {
                 requestRebind(ComponentName(context, HowMuchNotificationListenerService::class.java))
+            }
+        }
+
+        fun forceRestartListener(context: Context) {
+            runCatching {
+                val pm = context.packageManager
+                val cn = ComponentName(context, HowMuchNotificationListenerService::class.java)
+                pm.setComponentEnabledSetting(
+                    cn,
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP
+                )
+                pm.setComponentEnabledSetting(
+                    cn,
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP
+                )
+                requestRebindSafe(context)
             }
         }
     }
@@ -58,6 +82,7 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         diagnostics.setNotificationConnected(false)
+        requestRebindSafe(this)
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -103,7 +128,20 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
                     Telephony.Sms.getDefaultSmsPackage(this@HowMuchNotificationListenerService)
                 }.getOrNull()
                 val isSmsPkg = pkg in BUILT_IN_SMS_PACKAGES || pkg == defaultSmsPkg
-                val customRulePkgs = store.getEnabledParseRules().map { it.packageName }.toSet()
+                val customRulePkgs = store.getEnabledParseRules()
+                    .map { it.packageName }
+                    .filter { it.isNotBlank() && it != "*" }
+                    .toSet()
+
+                val isBuiltInFinancialPkg = pkg == "com.icbc" || pkg.startsWith("com.icbc.") ||
+                    pkg == "cmb.pb" || pkg.startsWith("cmb.") || pkg.contains("cmbchina") ||
+                    pkg == "com.tencent.mm" ||
+                    pkg == "com.eg.android.AlipayGphone" ||
+                    pkg == "com.unionpay" || pkg.startsWith("com.unionpay.") ||
+                    isSmsPkg
+
+                val isCustomPkg = pkg in customRulePkgs || pkg in settings.customMonitoredPackages
+                val hasFinancialAnchor = FINANCIAL_ANCHORS.any { combined.contains(it) }
 
                 val source = when {
                     pkg == "com.icbc" || pkg.startsWith("com.icbc.") -> DataSource.ICBC_APP
@@ -112,8 +150,8 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
                     pkg == "com.eg.android.AlipayGphone" -> DataSource.ALIPAY_NOTIFY
                     pkg == "com.unionpay" || pkg.startsWith("com.unionpay.") -> DataSource.UNIONPAY_NOTIFY
                     isSmsPkg -> detectSmsSource(title, content)
-                    pkg in customRulePkgs -> DataSource.GENERIC_BANK_NOTIFY
-                    FINANCIAL_ANCHORS.any { combined.contains(it) } -> detectAnchorSource(combined)
+                    isCustomPkg -> DataSource.GENERIC_BANK_NOTIFY
+                    hasFinancialAnchor -> detectAnchorSource(combined)
                     else -> {
                         if (settings.debugCaptureAllNotifications) {
                             store.upsertRawEvent(
@@ -121,14 +159,15 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
                                     source = DataSource.GENERIC_BANK_NOTIFY,
                                     packageName = pkg,
                                     rawTitle = title,
-                                    rawContent = content.take(500),
+                                    rawContent = content.take(600),
                                     confidence = 0,
                                     fingerprint = "diag_${pkg}_$postTime",
                                     occurredAt = postTime,
                                     isMerged = false,
-                                    ignoreReason = "抓包诊断记录 (包名: $pkg)"
+                                    ignoreReason = "全量抓包记录 (包名: $pkg)"
                                 )
                             )
+                            store.trimOldRawEvents(300)
                         }
                         return@launch
                     }
@@ -136,13 +175,14 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
 
                 // Persist & parse BEFORE attempting any notification cancellation
                 val result = coordinator.processIncomingEvent(
-                    RawEventInput(
+                    input = RawEventInput(
                         source = source,
                         packageName = pkg,
                         rawTitle = title,
                         rawContent = content,
                         occurredAt = postTime
-                    )
+                    ),
+                    isMonitoredPackage = isBuiltInFinancialPkg || isCustomPkg || hasFinancialAnchor
                 )
 
                 if (!result.isFinancialEvent) return@launch
@@ -178,8 +218,8 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
     }
 
     private fun detectAnchorSource(combined: String): DataSource = when {
-        combined.contains("工商银行") || combined.contains("95588") -> DataSource.ICBC_APP
-        combined.contains("招商银行") || combined.contains("招行") || combined.contains("95555") -> DataSource.CMB_APP
+        combined.contains("工商银行") || combined.contains("工银") || combined.contains("95588") -> DataSource.ICBC_APP
+        combined.contains("招商银行") || combined.contains("招行") || combined.contains("掌上生活") || combined.contains("95555") -> DataSource.CMB_APP
         combined.contains("云闪付") -> DataSource.UNIONPAY_NOTIFY
         combined.contains("微信支付") -> DataSource.WECHAT_NOTIFY
         combined.contains("支付宝") -> DataSource.ALIPAY_NOTIFY

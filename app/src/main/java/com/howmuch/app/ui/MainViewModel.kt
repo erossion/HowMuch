@@ -16,10 +16,13 @@ import com.howmuch.app.data.preferences.AppPreferencesRepository
 import com.howmuch.app.data.preferences.AppSettings
 import com.howmuch.app.data.repository.RoomAccountingStore
 import com.howmuch.app.domain.engine.AccountingEngine
+import com.howmuch.app.domain.engine.AndroidPdfExtractor
+import com.howmuch.app.domain.engine.BillDecodeResult
+import com.howmuch.app.domain.engine.BillFileDecoder
 import com.howmuch.app.domain.engine.BillImportReconciler
+import com.howmuch.app.domain.engine.BillParseReport
 import com.howmuch.app.domain.engine.BudgetCycleCalculator
 import com.howmuch.app.domain.engine.BudgetProgress
-import com.howmuch.app.domain.engine.CsvBillParser
 import com.howmuch.app.domain.engine.CycleStats
 import com.howmuch.app.domain.engine.DeduplicationFusionEngine
 import com.howmuch.app.domain.engine.LlmCategoryClassifier
@@ -45,14 +48,35 @@ import com.howmuch.app.service.NotificationHubManager
 import com.howmuch.app.service.SummaryAlarmScheduler
 import com.howmuch.app.service.TransactionIngestionCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import javax.inject.Inject
+
+sealed class BillImportPreviewUiResult {
+    data class Success(
+        val preview: ReconciliationPreview,
+        val report: BillParseReport
+    ) : BillImportPreviewUiResult()
+
+    data class PasswordRequired(
+        val isPdf: Boolean,
+        val isWrongPassword: Boolean,
+        val fileName: String
+    ) : BillImportPreviewUiResult()
+
+    data class Error(
+        val message: String,
+        val diagnostics: List<String> = emptyList()
+    ) : BillImportPreviewUiResult()
+}
 
 data class MainUiState(
     val settings: AppSettings = AppSettings(),
@@ -75,6 +99,7 @@ data class MainUiState(
 
 @HiltViewModel
 class MainViewModel @Inject constructor(
+    @ApplicationContext private val appContext: Context,
     private val store: RoomAccountingStore,
     private val preferencesRepository: AppPreferencesRepository,
     private val accountingEngine: AccountingEngine,
@@ -515,6 +540,12 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun setCustomMonitoredPackages(packages: Set<String>) {
+        viewModelScope.launch {
+            preferencesRepository.setCustomMonitoredPackages(packages)
+        }
+    }
+
     private fun resolveSourceFromPackage(packageName: String): DataSource = when {
         packageName == "com.icbc" || packageName.startsWith("com.icbc.") -> DataSource.ICBC_APP
         packageName == "cmb.pb" || packageName.startsWith("cmb.") || packageName.contains("cmbchina") -> DataSource.CMB_APP
@@ -542,7 +573,8 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             val source = resolveSourceFromPackage(packageName)
             val res = coordinator.processIncomingEvent(
-                RawEventInput(source, packageName, title, content)
+                input = RawEventInput(source, packageName, title, content),
+                isMonitoredPackage = true
             )
             val msg = if (res.isFinancialEvent) {
                 "模拟入账成功！若为单笔合并模式，将在 ${uiState.value.settings.debounceWindowSeconds} 秒防抖后推送汇总通知。"
@@ -553,19 +585,97 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun bookRawEventManually(
+        rawEvent: RawEventEntity,
+        type: TransactionType,
+        title: String,
+        amountCents: Long,
+        accountId: String,
+        onDone: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            if (amountCents <= 0L) return@launch
+            val now = System.currentTimeMillis()
+            val cleanTitle = title.trim().ifBlank { rawEvent.rawTitle.ifBlank { type.label } }
+            val catId = when (type) {
+                TransactionType.TRANSFER -> null
+                TransactionType.REFUND -> SeedData.CAT_EXPENSE_UNCATEGORIZED
+                else -> localClassifier.classify(cleanTitle, rawEvent.rawContent, type, amountCents).categoryId
+            }
+            val txId = UUID.randomUUID().toString()
+            val tx = TransactionEntity(
+                id = txId,
+                type = type,
+                status = TransactionStatus.BOOKED,
+                title = cleanTitle,
+                originalAmountCents = amountCents,
+                originalCurrency = "CNY",
+                exchangeRate = 1.0,
+                baseAmountCents = amountCents,
+                accountId = accountId,
+                categoryId = catId,
+                merchant = cleanTitle,
+                autoNote = "来源: 通知收件箱手动转记 [${rawEvent.packageName}] | 原文: ${rawEvent.rawTitle} ${rawEvent.rawContent}".take(240),
+                confidence = 100,
+                occurredAt = rawEvent.occurredAt,
+                mergedSources = rawEvent.source.name,
+                createdAt = now,
+                updatedAt = now
+            )
+            store.upsertTransaction(tx)
+            accountingEngine.applyBalanceEffect(tx)
+            store.upsertRawEvent(
+                rawEvent.copy(
+                    transactionId = txId,
+                    isMerged = true,
+                    ignoreReason = "已手动转记账",
+                    updatedAt = now,
+                    syncVersion = rawEvent.syncVersion + 1
+                )
+            )
+            onDone()
+        }
+    }
+
     fun upsertParseRule(rule: ParseRuleEntity) {
         viewModelScope.launch {
             store.upsertParseRule(rule.copy(updatedAt = System.currentTimeMillis(), syncVersion = rule.syncVersion + 1))
         }
     }
 
-    suspend fun previewBillImport(bytes: ByteArray, isXlsx: Boolean): ReconciliationPreview {
-        val rows = CsvBillParser.parseRows(bytes, isXlsx)
-        return billImportReconciler.preview(rows)
+    suspend fun previewBillImport(
+        bytes: ByteArray,
+        fileName: String,
+        password: String? = null
+    ): BillImportPreviewUiResult = withContext(Dispatchers.IO) {
+        when (
+            val decoded = BillFileDecoder.decodeBillFile(
+                bytes = bytes,
+                fileName = fileName,
+                password = password,
+                pdfExtractor = { pdfBytes, pwd -> AndroidPdfExtractor.extractText(appContext, pdfBytes, pwd) }
+            )
+        ) {
+            is BillDecodeResult.Success -> {
+                val preview = billImportReconciler.preview(decoded.report.rows)
+                BillImportPreviewUiResult.Success(preview = preview, report = decoded.report)
+            }
+            is BillDecodeResult.PasswordRequired -> BillImportPreviewUiResult.PasswordRequired(
+                isPdf = decoded.isPdf,
+                isWrongPassword = decoded.isWrongPassword,
+                fileName = decoded.fileName
+            )
+            is BillDecodeResult.Error -> BillImportPreviewUiResult.Error(
+                message = decoded.message,
+                diagnostics = decoded.diagnostics
+            )
+        }
     }
 
     suspend fun applyBillImport(preview: ReconciliationPreview): Pair<Int, Int> =
-        billImportReconciler.applyReconciliation(preview, llmClassifier, importMissing = true)
+        withContext(Dispatchers.IO) {
+            billImportReconciler.applyReconciliation(preview, llmClassifier, importMissing = true)
+        }
 
     suspend fun exportEncryptedBackup(password: String?): ByteArray =
         backupProvider.exportSnapshot(password)

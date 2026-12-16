@@ -30,11 +30,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.core.app.NotificationManagerCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.howmuch.app.data.local.entity.TransactionEntity
+import com.howmuch.app.service.HowMuchNotificationListenerService
+import com.howmuch.app.service.ListenerDiagnostics
 import com.howmuch.app.service.NotificationHubManager
 import com.howmuch.app.ui.components.AddTransactionSheet
 import com.howmuch.app.ui.screens.AccountsScreen
@@ -64,6 +67,7 @@ private enum class MainTab(val label: String) {
 class MainActivity : FragmentActivity() {
 
     @Inject lateinit var appLockManager: AppLockManager
+    @Inject lateinit var listenerDiagnostics: ListenerDiagnostics
 
     private var deepLinkTxId = mutableStateOf<String?>(null)
 
@@ -154,6 +158,11 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         lifecycleScope.launch { appLockManager.onResumeForeground() }
+        if (NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName) &&
+            !listenerDiagnostics.state.value.notificationListenerConnected
+        ) {
+            HowMuchNotificationListenerService.requestRebindSafe(this)
+        }
     }
 }
 

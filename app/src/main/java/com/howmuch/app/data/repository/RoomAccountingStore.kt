@@ -139,6 +139,10 @@ class RoomAccountingStore @Inject constructor(
         db.rawEventDao().upsert(event)
     }
 
+    override suspend fun trimOldRawEvents(keepLimit: Int) {
+        db.rawEventDao().trimOldEvents(keepLimit)
+    }
+
     override suspend fun getMerchantRules(): List<MerchantCategoryRuleEntity> =
         db.merchantCategoryRuleDao().getAllActive()
 

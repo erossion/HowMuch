@@ -145,16 +145,18 @@ class BillImportReconciler @Inject constructor(
         accounts: List<com.howmuch.app.data.local.entity.AccountEntity>
     ): String {
         val pm = row.paymentMethod
-        val last4Match = Regex("\\((\\d{4})\\)").find(pm)?.groupValues?.getOrNull(1)
+        val last4Match = row.cardLast4
+            ?: Regex("[（(](\\d{4})[）)]").find(pm)?.groupValues?.getOrNull(1)
         if (last4Match != null) {
             accounts.firstOrNull { it.cardLast4 == last4Match }?.let { return it.id }
         }
         return when {
             pm.contains("花呗") -> SeedData.ACC_HUABEI
-            pm.contains("招商") && pm.contains("信用") -> SeedData.ACC_CMB_CREDIT
-            pm.contains("招商") -> SeedData.ACC_CMB_DEBIT
-            pm.contains("工商") -> SeedData.ACC_ICBC_DEBIT
-            row.sourceLabel.contains("微信") -> SeedData.ACC_WECHAT
+            (pm.contains("招商") || row.sourceLabel.contains("招商")) &&
+                (pm.contains("信用") || row.sourceLabel.contains("信用")) -> SeedData.ACC_CMB_CREDIT
+            pm.contains("招商") || row.sourceLabel.contains("招商") -> SeedData.ACC_CMB_DEBIT
+            pm.contains("工商") || row.sourceLabel.contains("工商") -> SeedData.ACC_ICBC_DEBIT
+            pm.contains("零钱") || row.sourceLabel.contains("微信") -> SeedData.ACC_WECHAT
             else -> SeedData.ACC_ALIPAY
         }
     }

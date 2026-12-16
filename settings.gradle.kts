@@ -7,8 +7,10 @@ pluginManagement {
                 includeGroupByRegex("androidx.*")
             }
         }
-        maven {
-            url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+        if (System.getenv("CI") != "true") {
+            maven {
+                url = uri("https://mirrors.huaweicloud.com/repository/maven/")
+            }
         }
         gradlePluginPortal()
         mavenCentral()
@@ -19,8 +21,10 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
-        maven {
-            url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+        if (System.getenv("CI") != "true") {
+            maven {
+                url = uri("https://mirrors.huaweicloud.com/repository/maven/")
+            }
         }
         mavenCentral()
     }

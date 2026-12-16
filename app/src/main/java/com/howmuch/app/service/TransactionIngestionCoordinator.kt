@@ -35,31 +35,38 @@ class TransactionIngestionCoordinator @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val debounceJobs = ConcurrentHashMap<String, Job>()
 
-    suspend fun processIncomingEvent(input: RawEventInput): CoordinatorProcessResult {
+    suspend fun processIncomingEvent(
+        input: RawEventInput,
+        isMonitoredPackage: Boolean = false
+    ): CoordinatorProcessResult {
         val rules = store.getEnabledParseRules()
         val diag = parserEngine.parseWithDiagnostics(input, rules)
         val parsed = diag.parsed
 
         if (parsed == null) {
-            // Log unmatched notifications from tracked packages (or numeric texts) for Rule Sandbox inspection
-            val isTrackedPkg = input.packageName in setOf(
-                "com.icbc", "cmb.pb", "com.cmbchina.pb", "com.tencent.mm",
+            val isTrackedPkg = isMonitoredPackage || input.packageName in setOf(
+                "com.icbc", "com.icbc.im", "cmb.pb", "com.cmbchina.pb",
+                "com.cmbchina.ccd.pluto.cmbActivity", "com.tencent.mm",
                 "com.eg.android.AlipayGphone", "com.unionpay", "sms"
-            ) || input.packageName.startsWith("cmb.") || input.packageName.startsWith("com.icbc.")
-            if ((isTrackedPkg || input.rawContent.any { it.isDigit() }) && input.rawContent.length <= 500) {
+            ) || input.packageName.startsWith("cmb.") ||
+                input.packageName.startsWith("com.icbc.") ||
+                input.packageName.startsWith("com.unionpay.")
+            val hasDigitCue = input.rawTitle.any { it.isDigit() } || input.rawContent.any { it.isDigit() }
+            if (isTrackedPkg || hasDigitCue) {
                 store.upsertRawEvent(
                     RawEventEntity(
                         source = input.source,
                         packageName = input.packageName,
-                        rawTitle = input.rawTitle,
-                        rawContent = input.rawContent,
+                        rawTitle = input.rawTitle.take(200),
+                        rawContent = input.rawContent.take(600),
                         confidence = 0,
                         fingerprint = "ignored_${input.packageName}_${input.occurredAt}",
                         occurredAt = input.occurredAt,
                         isMerged = false,
-                        ignoreReason = diag.ignoreReason
+                        ignoreReason = diag.ignoreReason ?: "未匹配交易规则"
                     )
                 )
+                store.trimOldRawEvents(300)
             }
             return CoordinatorProcessResult(isFinancialEvent = false)
         }
@@ -72,6 +79,7 @@ class TransactionIngestionCoordinator @Inject constructor(
             delayedBackfillWindowMs = settings.delayedBackfillMinutes * 60_000L,
             autoTagId = settings.activeAutoTagId
         )
+        store.trimOldRawEvents(300)
 
         when (outcome) {
             is IngestionOutcome.Created -> {

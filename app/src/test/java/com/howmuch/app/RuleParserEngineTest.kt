@@ -294,4 +294,115 @@ class RuleParserEngineTest {
         assertEquals("8888", parsed.cardLast4)
         assertEquals(1284567L, parsed.reportedBalanceCents)
     }
+
+    @Test
+    fun parsesAutoResourceUnionPayIcbcFullwidthCmbAndAlipay480() {
+        // Real user-reported Alipay short notice ("4.8元" / "4.80元")
+        val alipay = engine.parse(
+            RawEventInput(
+                source = DataSource.ALIPAY_NOTIFY,
+                packageName = "com.eg.android.AlipayGphone",
+                rawTitle = "交易提醒",
+                rawContent = "您有一笔4.80元的支出"
+            )
+        )
+        assertNotNull(alipay)
+        assertEquals(TransactionType.EXPENSE, alipay!!.direction)
+        assertEquals(480L, alipay.baseAmountCents)
+
+        // Community AutoResource UnionPay format
+        val unionPay = engine.parse(
+            RawEventInput(
+                source = DataSource.UNIONPAY_NOTIFY,
+                packageName = "com.unionpay",
+                rawTitle = "动账提醒",
+                rawContent = "您尾号为5581的银行卡于05月01日12:30消费人民币35.00元"
+            )
+        )
+        assertNotNull(unionPay)
+        assertEquals(TransactionType.EXPENSE, unionPay!!.direction)
+        assertEquals(3500L, unionPay.baseAmountCents)
+        assertEquals("5581", unionPay.cardLast4)
+
+        // Community AutoResource wealth/fund income format
+        val fundIncome = engine.parse(
+            RawEventInput(
+                source = DataSource.UNIONPAY_NOTIFY,
+                packageName = "com.unionpay",
+                rawTitle = "收益到账",
+                rawContent = "活期+昨日收益已到账0.42元"
+            )
+        )
+        assertNotNull(fundIncome)
+        assertEquals(TransactionType.INCOME, fundIncome!!.direction)
+        assertEquals(42L, fundIncome.baseAmountCents)
+
+        // ICBC fullwidth parentheses on com.icbc.im
+        val icbcIncome = engine.parse(
+            RawEventInput(
+                source = DataSource.ICBC_APP,
+                packageName = "com.icbc.im",
+                rawTitle = "工银e生活",
+                rawContent = "您尾号1234卡5月1日10:00收入（工资）8,500.00元，余额25,000.00元"
+            )
+        )
+        assertNotNull(icbcIncome)
+        assertEquals(TransactionType.INCOME, icbcIncome!!.direction)
+        assertEquals(850000L, icbcIncome.baseAmountCents)
+        assertEquals("1234", icbcIncome.cardLast4)
+        assertEquals("工资", icbcIncome.merchant)
+        assertEquals(2500000L, icbcIncome.reportedBalanceCents)
+
+        // CMB bracket merchant + 掌上生活 card marker
+        val cmbExpense = engine.parse(
+            RawEventInput(
+                source = DataSource.CMB_APP,
+                packageName = "cmb.pb",
+                rawTitle = "交易通知",
+                rawContent = "【拼多多支付-拼多多平台商户】您尾号8888卡消费人民币47.99元"
+            )
+        )
+        assertNotNull(cmbExpense)
+        assertEquals(TransactionType.EXPENSE, cmbExpense!!.direction)
+        assertEquals(4799L, cmbExpense.baseAmountCents)
+        assertEquals("8888", cmbExpense.cardLast4)
+        assertEquals("拼多多支付-拼多多平台商户", cmbExpense.merchant)
+
+        val cmbLifeRefund = engine.parse(
+            RawEventInput(
+                source = DataSource.CMB_APP,
+                packageName = "com.cmbchina.ccd.pluto.cmbActivity",
+                rawTitle = "掌上生活",
+                rawContent = "掌上生活：您尾号8888信用卡退款人民币47.99元"
+            )
+        )
+        assertNotNull(cmbLifeRefund)
+        assertEquals(TransactionType.REFUND, cmbLifeRefund!!.direction)
+        assertEquals(4799L, cmbLifeRefund.baseAmountCents)
+    }
+
+    @Test
+    fun parsesUniversalFinancialFallbackAndRejectsCasualWeChatChat() {
+        val customAppEvent = engine.parse(
+            RawEventInput(
+                source = DataSource.GENERIC_BANK_NOTIFY,
+                packageName = "com.jd.jrapp",
+                rawTitle = "京东金融",
+                rawContent = "京东白条消费提醒：本次消费29.90元"
+            )
+        )
+        assertNotNull(customAppEvent)
+        assertEquals(TransactionType.EXPENSE, customAppEvent!!.direction)
+        assertEquals(2990L, customAppEvent.baseAmountCents)
+
+        val casualChat = engine.parse(
+            RawEventInput(
+                source = DataSource.WECHAT_NOTIFY,
+                packageName = "com.tencent.mm",
+                rawTitle = "张三",
+                rawContent = "明天带100块钱来吃火锅"
+            )
+        )
+        assertNull(casualChat)
+    }
 }

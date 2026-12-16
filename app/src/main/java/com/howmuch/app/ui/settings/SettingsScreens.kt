@@ -1,14 +1,18 @@
 package com.howmuch.app.ui.settings
 
 import android.Manifest
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.accessibility.AccessibilityManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,7 +27,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -45,6 +51,8 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -76,7 +85,10 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.howmuch.app.data.local.entity.AccountEntity
 import com.howmuch.app.data.local.entity.ParseRuleEntity
+import com.howmuch.app.data.local.entity.RawEventEntity
+import com.howmuch.app.domain.engine.BillParseReport
 import com.howmuch.app.domain.engine.ReconciliationPreview
 import com.howmuch.app.domain.engine.RuleTestResult
 import com.howmuch.app.domain.model.AmountFormatter
@@ -85,20 +97,23 @@ import com.howmuch.app.domain.model.NotificationMode
 import com.howmuch.app.domain.model.TransactionType
 import com.howmuch.app.service.HowMuchNotificationListenerService
 import com.howmuch.app.service.PaymentAccessibilityService
+import com.howmuch.app.ui.BillImportPreviewUiResult
 import com.howmuch.app.ui.MainUiState
 import com.howmuch.app.ui.MainViewModel
 import com.howmuch.app.ui.security.AppLockManager
 import com.howmuch.app.ui.security.BiometricHelper
 import com.howmuch.app.ui.theme.HowMuchColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToLong
 
 enum class SettingsSubPage(val title: String) {
     HUB("设置与运维中心"),
     NOTIFICATIONS("通知聚合与降噪设置"),
     PERMISSIONS("OriginOS 7 权限与保活体检"),
-    RULE_SANDBOX("规则测试沙盒与原始日志"),
-    BILL_IMPORT("微信/支付宝账单导入对账"),
+    RULE_SANDBOX("通知收件箱与规则沙盒"),
+    BILL_IMPORT("多平台账单导入与对账"),
     CATEGORIES_TAGS("收支分类与自定义标签"),
     SECURITY("生物识别锁与隐私防窥"),
     BACKUP_EXTENSIONS("本地加密备份与 AI/同步扩展接口")
@@ -156,10 +171,14 @@ fun SettingsFlowHost(
 @Composable
 private fun SettingsHubList(state: MainUiState, onNavigate: (SettingsSubPage) -> Unit) {
     val entries = listOf(
-        Triple(SettingsSubPage.NOTIFICATIONS, Icons.Default.Notifications, "当前模式：${state.settings.notificationMode.label}"),
-        Triple(SettingsSubPage.PERMISSIONS, Icons.Default.HealthAndSafety, "通知监听 / 短信 / 白名单无障碍 / 电池白名单"),
-        Triple(SettingsSubPage.RULE_SANDBOX, Icons.Default.Rule, "测试工行/招行文案、添加新银行正则、查看原始日志"),
-        Triple(SettingsSubPage.BILL_IMPORT, Icons.Default.FileUpload, "导入微信(.xlsx/.csv)与支付宝(.csv)账单对账补漏"),
+        Triple(
+            SettingsSubPage.NOTIFICATIONS,
+            Icons.Default.Notifications,
+            "当前模式：${state.settings.notificationMode.label} · 自定义监听 ${state.settings.customMonitoredPackages.size} 个App"
+        ),
+        Triple(SettingsSubPage.PERMISSIONS, Icons.Default.HealthAndSafety, "通知监听实时诊断 / 短信 / 无障碍三态 / 电池白名单"),
+        Triple(SettingsSubPage.RULE_SANDBOX, Icons.Default.Rule, "通知收件箱(${state.rawEvents.size}) · 一键转记账 · 测试与自定义正则"),
+        Triple(SettingsSubPage.BILL_IMPORT, Icons.Default.FileUpload, "微信/支付宝(.xlsx/.csv/.zip) · 工行/招行(.xlsx/.csv/.pdf)"),
         Triple(SettingsSubPage.CATEGORIES_TAGS, Icons.Default.Category, "分别管理支出/收入分类、标签与自动旅行标签"),
         Triple(SettingsSubPage.SECURITY, Icons.Default.Lock, "生物解锁(${if (state.settings.biometricLockEnabled) "开" else "关"}) · 宽限期 ${state.settings.lockGracePeriodSeconds}s · 防截屏"),
         Triple(SettingsSubPage.BACKUP_EXTENSIONS, Icons.Default.Backup, "AES加密备份恢复 · CSV导出 · LLM/云同步扩展接口")
@@ -348,6 +367,49 @@ private fun NotificationSettingsPage(
         }
 
         item {
+            var showAppPicker by remember { mutableStateOf(false) }
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("监听 App 范围与自定义追加", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text(
+                        "内置已覆盖：工商银行 / 融e联 / 招商银行 / 掌上生活 / 云闪付 / 支付宝 / 微信 / 系统短信。如需监控其他银行或钱包 App 通知，可点击下方勾选（系统将自动用通用金融语义解析并留存通知收件箱）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (s.customMonitoredPackages.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            s.customMonitoredPackages.forEach { customPkg ->
+                                FilterChip(
+                                    selected = true,
+                                    onClick = {
+                                        viewModel.setCustomMonitoredPackages(s.customMonitoredPackages - customPkg)
+                                    },
+                                    label = { Text("$customPkg ✕") }
+                                )
+                            }
+                        }
+                    }
+                    OutlinedButton(onClick = { showAppPicker = true }) {
+                        Icon(Icons.Default.Add, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("选择手机上其他已安装 App (${s.customMonitoredPackages.size})")
+                    }
+                }
+            }
+            if (showAppPicker) {
+                InstalledAppPickerDialog(
+                    selectedPackages = s.customMonitoredPackages,
+                    onDismiss = { showAppPicker = false },
+                    onConfirm = { newSet ->
+                        viewModel.setCustomMonitoredPackages(newSet)
+                        showAppPicker = false
+                        Toast.makeText(ctx, "已更新自定义监听列表 (${newSet.size} 个)", Toast.LENGTH_SHORT).show()
+                    }
+                )
+            }
+        }
+
+        item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("跨渠道合并时间窗", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
@@ -380,6 +442,126 @@ private fun NotificationSettingsPage(
     }
 }
 
+private data class InstalledAppItem(
+    val label: String,
+    val packageName: String,
+    val isSystem: Boolean
+)
+
+@Composable
+private fun InstalledAppPickerDialog(
+    selectedPackages: Set<String>,
+    onDismiss: () -> Unit,
+    onConfirm: (Set<String>) -> Unit
+) {
+    val ctx = LocalContext.current
+    var loading by remember { mutableStateOf(true) }
+    var apps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
+    var search by remember { mutableStateOf("") }
+    var currentSelection by remember(selectedPackages) { mutableStateOf(selectedPackages) }
+
+    val builtInFinancialPkgs = remember {
+        setOf(
+            "com.icbc", "com.icbc.im", "com.icbc.elife",
+            "cmb.pb", "com.cmbchina.pb", "com.cmbchina.ccd.pluto.cmbActivity",
+            "com.tencent.mm", "com.eg.android.AlipayGphone", "com.unionpay"
+        )
+    }
+
+    LaunchedEffect(Unit) {
+        apps = withContext(Dispatchers.IO) {
+            val pm = ctx.packageManager
+            val mainIntent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = runCatching {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(mainIntent, 0)
+            }.getOrElse { emptyList() }
+            resolved
+                .mapNotNull { info ->
+                    val ai = info.activityInfo?.applicationInfo ?: return@mapNotNull null
+                    val pkg = ai.packageName
+                    if (pkg == ctx.packageName || pkg in builtInFinancialPkgs) return@mapNotNull null
+                    val label = runCatching { info.loadLabel(pm).toString() }.getOrElse { pkg }
+                    val isSys = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    InstalledAppItem(label = label, packageName = pkg, isSystem = isSys)
+                }
+                .distinctBy { it.packageName }
+                .sortedWith(compareBy({ it.isSystem }, { it.label.lowercase() }))
+        }
+        loading = false
+    }
+
+    val filtered = remember(apps, search, currentSelection) {
+        val q = search.trim()
+        val list = if (q.isBlank()) apps else apps.filter {
+            it.label.contains(q, ignoreCase = true) || it.packageName.contains(q, ignoreCase = true)
+        }
+        list.sortedByDescending { it.packageName in currentSelection }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("选择额外监听的 App") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    label = { Text("搜索 App 名称或包名") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (loading) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        horizontalArrangement = Arrangement.Center
+                    ) { CircularProgressIndicator(modifier = Modifier.size(28.dp)) }
+                } else {
+                    LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+                        items(filtered, key = { it.packageName }) { item ->
+                            val checked = item.packageName in currentSelection
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        currentSelection = if (checked) {
+                                            currentSelection - item.packageName
+                                        } else {
+                                            currentSelection + item.packageName
+                                        }
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        currentSelection = if (isChecked) {
+                                            currentSelection + item.packageName
+                                        } else {
+                                            currentSelection - item.packageName
+                                        }
+                                    }
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                    Text(item.packageName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(currentSelection) }) { Text("确定 (${currentSelection.size})") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PermissionHealthPage(
@@ -402,6 +584,7 @@ private fun PermissionHealthPage(
 
     val notifListenerGranted = remember(resumeTick) { isNotificationListenerEnabled(ctx) }
     val a11yGranted = remember(resumeTick) { isAccessibilityServiceEnabled(ctx) }
+    val a11yManagerRunning = remember(resumeTick) { isAccessibilityActuallyRunning(ctx) }
     val smsGranted = remember(resumeTick) {
         ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
     }
@@ -420,6 +603,7 @@ private fun PermissionHealthPage(
     ) { resumeTick++ }
 
     val diag = state.diagnostics
+    val a11yRunning = diag.accessibilityConnected || a11yManagerRunning
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -429,15 +613,29 @@ private fun PermissionHealthPage(
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("实时服务连接诊断", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    val notifDiagText = when {
+                        !notifListenerGranted -> "未授予系统通知使用权"
+                        diag.notificationListenerConnected -> "已连接 ✓（系统正常投递通知中）"
+                        else -> "系统开关已开启但尚未绑定 ⚠（侧载常见：请点“允许受限设置”后点“强制重启监听组件”）"
+                    }
                     Text(
-                        text = "通知监听实时连接：${if (diag.notificationListenerConnected) "已连接 ✓" else "未连接（若系统已授权请点下方重新绑定）"}",
+                        text = "通知监听真实状态：$notifDiagText",
                         style = MaterialTheme.typography.bodySmall,
                         color = if (diag.notificationListenerConnected) HowMuchColors.IncomeLight else HowMuchColors.WarningAmber
                     )
+                    val a11yDiagText = when {
+                        a11yGranted && a11yRunning -> "运行中 ✓"
+                        a11yGranted && !a11yRunning -> "开关开着但后台被 OriginOS 暂停/回收 ⚠"
+                        else -> "未开启（可选补盲，不影响通知监听记账）"
+                    }
                     Text(
-                        text = "无障碍服务实时连接：${if (diag.accessibilityConnected) "已连接 ✓" else "未连接（可选）"}",
+                        text = "无障碍真实状态：$a11yDiagText",
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (diag.accessibilityConnected) HowMuchColors.IncomeLight else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = when {
+                            a11yGranted && a11yRunning -> HowMuchColors.IncomeLight
+                            a11yGranted && !a11yRunning -> HowMuchColors.WarningAmber
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                     Text(
                         text = "本次启动已收到通知数：${diag.totalNotificationsSeen} 条" +
@@ -450,8 +648,12 @@ private fun PermissionHealthPage(
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = {
                             HowMuchNotificationListenerService.requestRebindSafe(ctx)
-                            Toast.makeText(ctx, "已请求系统重新绑定通知监听服务", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(ctx, "已请求重新绑定通知监听", Toast.LENGTH_SHORT).show()
                         }) { Text("重新绑定通知监听") }
+                        OutlinedButton(onClick = {
+                            HowMuchNotificationListenerService.forceRestartListener(ctx)
+                            Toast.makeText(ctx, "已强制重启通知监听组件", Toast.LENGTH_SHORT).show()
+                        }) { Text("强制重启监听组件") }
                         OutlinedButton(onClick = {
                             appLockManager.setExternalFlowExempt(true)
                             val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
@@ -466,9 +668,9 @@ private fun PermissionHealthPage(
         item {
             PermissionStatusCard(
                 title = "1. 通知使用权（核心必选）",
-                desc = "读取工商银行、招商银行、云闪付、支付宝、微信和短信通知，并支持清理原通知。",
-                granted = notifListenerGranted,
-                buttonText = "前往授权"
+                desc = "系统开关=${if (notifListenerGranted) "开" else "关"} · 实时绑定=${if (diag.notificationListenerConnected) "已连接" else "未绑定"}。读取工行/招行/云闪付/支付宝/微信/短信与自定义 App 通知。",
+                granted = notifListenerGranted && diag.notificationListenerConnected,
+                buttonText = if (notifListenerGranted) "去重新开关一次" else "前往授权"
             ) {
                 appLockManager.setExternalFlowExempt(true)
                 ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
@@ -494,10 +696,10 @@ private fun PermissionHealthPage(
         }
         item {
             PermissionStatusCard(
-                title = "3. 无障碍补盲（严格锁定微信/支付宝/云闪付）",
-                desc = "系统级白名单永不触碰工行/招行界面；仅在支付成功页节点采样一次，极低功耗。",
-                granted = a11yGranted,
-                buttonText = "打开无障碍设置"
+                title = "3. 无障碍补盲（可选 · 仅微信/支付宝/云闪付）",
+                desc = "系统开关=${if (a11yGranted) "开" else "关"} · 服务存活=${if (a11yRunning) "运行中" else "未运行"}。注：Android 微信 8.0.81 部分账号已被微信服务端屏蔽无障碍读取，建议主要依靠通知与账单对账。",
+                granted = a11yGranted && a11yRunning,
+                buttonText = if (a11yGranted) "系统无障碍页" else "打开无障碍设置"
             ) {
                 appLockManager.setExternalFlowExempt(true)
                 ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -531,14 +733,12 @@ private fun PermissionHealthPage(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("iQOO 15 / OriginOS 7 排查与保活提示", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        "· 若侧载安装后授权开关变灰或已授权仍“未连接”：点上方「应用信息 → 右上角⋮ → 允许受限设置」，再重新开关一次通知使用权\n" +
-                            "· 当前通知模式为「${state.settings.notificationMode.label}」：智能混合模式下默认单笔支出 ≥ ¥${state.settings.hybridExpenseThresholdCents / 100} 才即时提醒，小额会先静默记账（建议先切为「单笔合并」测试即时弹窗）\n" +
-                            "· 在「i管家 → 应用管理 → 权限管理 → 自启动」中允许 HowMuch 自启动\n" +
-                            "· 在「设置 → 电池 → 后台耗电管理」中设为「允许后台高耗电」\n" +
-                            "· 请确认工商银行、招商银行 App 内已开启“动账推送”，微信通知设置需开启“通知显示消息详情”",
+                        "· 侧载 APK（尤其启用“应用信息 → 右上角⋮ → 允许受限设置”前）：系统虽允许打开通知开关，但可能拒绝绑定服务，开启受限设置后点上方「强制重启监听组件」即可接通。\n" +
+                            "· OriginOS 切到后台若仍清理无障碍服务，属系统节能机制；已在无障碍服务加入异常保护与多态运行检测。\n" +
+                            "· 当前通知模式为「${state.settings.notificationMode.label}」：智能混合模式下默认单笔支出 ≥ ¥${state.settings.hybridExpenseThresholdCents / 100} 才即时提醒，小额会静默进入「流水」页。",
                         style = MaterialTheme.typography.bodySmall
                     )
-                    ToggleRow("启用轻量常驻保活前台通知（可选）", state.settings.keepAliveServiceEnabled) {
+                    ToggleRow("启用轻量常驻保活前台通知（推荐在 OriginOS 开启）", state.settings.keepAliveServiceEnabled) {
                         viewModel.toggleKeepAlive(ctx, it)
                     }
                 }
@@ -584,15 +784,87 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
     val ctx = LocalContext.current
     var pkg by remember { mutableStateOf("cmb.pb") }
     var title by remember { mutableStateOf("招商银行动账提醒") }
-    var content by remember { mutableStateOf("您账户8888于12月16日消费人民币18.00元，商户：财付通-瑞幸咖啡，当前余额12345.67元。") }
+    var content by remember { mutableStateOf("您账户0565于12月10日16:37在【拼多多支付-拼多多平台商户】发生快捷支付扣款，人民币47.99") }
     var testResult by remember { mutableStateOf<RuleTestResult?>(null) }
     var simStatus by remember { mutableStateOf<String?>(null) }
     var showAddRule by remember { mutableStateOf(false) }
+    var bookingRawEvent by remember { mutableStateOf<RawEventEntity?>(null) }
+
+    val diag = state.diagnostics
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "通知监听：${if (diag.notificationListenerConnected) "已实时接通 ✓" else "未接通 ⚠"} · 已见 ${diag.totalNotificationsSeen} 条通知",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (diag.notificationListenerConnected) HowMuchColors.IncomeLight else HowMuchColors.WarningAmber
+                    )
+                    ToggleRow("全量抓包排查模式（记录手机收到的每一条通知）", state.settings.debugCaptureAllNotifications) {
+                        viewModel.setDebugCaptureAllNotifications(it)
+                    }
+                    Text(
+                        "开启后让手机收到任意通知，下方收件箱会立刻显示真实包名和完整原文，支持一键「转记账」；排查完毕随时关闭。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        item {
+            Text("通知收件箱与原始审计日志 (${state.rawEvents.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        }
+        if (state.rawEvents.isEmpty()) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "当前还没有收到过来自监听 App 的通知。请打开上方「全量抓包排查模式」或前往「权限体检」检查系统绑定与受限设置。",
+                        modifier = Modifier.padding(14.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else {
+            items(state.rawEvents.take(50), key = { it.id }) { ev ->
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "${ev.source.displayName} [${ev.packageName}] · ${AmountFormatter.formatDateTimeShort(ev.occurredAt)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                ev.ignoreReason ?: (ev.parsedDirection?.label ?: "已记录"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (ev.transactionId != null) HowMuchColors.IncomeLight else HowMuchColors.WarningAmber
+                            )
+                        }
+                        Text("${ev.rawTitle}  ${ev.rawContent}".trim(), style = MaterialTheme.typography.bodySmall, maxLines = 4)
+                        if (ev.transactionId == null || !ev.isMerged) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                OutlinedButton(onClick = { bookingRawEvent = ev }) {
+                                    Text("手动转记账")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -669,37 +941,6 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
                 }
             }
         }
-
-        item {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ToggleRow("全量抓包诊断模式（临时记录所有 App 通知用于排查）", state.settings.debugCaptureAllNotifications) {
-                        viewModel.setDebugCaptureAllNotifications(it)
-                    }
-                    Text(
-                        "开启后可短暂接收一条银行/微信通知，下方日志会直接显示它的真实包名和完整原文，排查完可关闭。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-
-        item {
-            Text("最近原始事件审计日志 (${state.rawEvents.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-        }
-        items(state.rawEvents.take(30), key = { it.id }) { ev ->
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(10.dp)) {
-                    Text(
-                        "${ev.source.displayName} [${ev.packageName}] · ${AmountFormatter.formatDateTimeShort(ev.occurredAt)} · ${ev.ignoreReason ?: (ev.parsedDirection?.label ?: "已记录")}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text("${ev.rawTitle} ${ev.rawContent}".trim(), style = MaterialTheme.typography.bodySmall, maxLines = 3)
-                }
-            }
-        }
     }
 
     if (showAddRule) {
@@ -711,6 +952,88 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
             }
         )
     }
+
+    bookingRawEvent?.let { ev ->
+        QuickBookRawEventDialog(
+            event = ev,
+            accounts = state.accounts,
+            onDismiss = { bookingRawEvent = null },
+            onConfirm = { type, txTitle, cents, accId ->
+                viewModel.bookRawEventManually(ev, type, txTitle, cents, accId) {
+                    Toast.makeText(ctx, "已成功转入账本", Toast.LENGTH_SHORT).show()
+                }
+                bookingRawEvent = null
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun QuickBookRawEventDialog(
+    event: RawEventEntity,
+    accounts: List<AccountEntity>,
+    onDismiss: () -> Unit,
+    onConfirm: (TransactionType, String, Long, String) -> Unit
+) {
+    val guessedAmt = remember(event.id) {
+        Regex("([0-9]+(?:\\.\\d{1,2})?)").find("${event.rawTitle} ${event.rawContent}")
+            ?.groupValues?.getOrNull(1)
+            .orEmpty()
+    }
+    var txType by remember { mutableStateOf(TransactionType.EXPENSE) }
+    var txTitle by remember { mutableStateOf(event.rawTitle.ifBlank { "通知转记" }) }
+    var amountText by remember { mutableStateOf(guessedAmt) }
+    var selectedAccId by remember { mutableStateOf(accounts.firstOrNull()?.id.orEmpty()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("通知转记为账单") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${event.rawTitle} ${event.rawContent}".trim(), style = MaterialTheme.typography.bodySmall, maxLines = 3)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(TransactionType.EXPENSE, TransactionType.INCOME, TransactionType.REFUND).forEach { t ->
+                        FilterChip(selected = txType == t, onClick = { txType = t }, label = { Text(t.label) })
+                    }
+                }
+                OutlinedTextField(
+                    value = txTitle,
+                    onValueChange = { txTitle = it },
+                    label = { Text("商户 / 标题") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = { amountText = it },
+                    label = { Text("金额 (元)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    accounts.take(6).forEach { acc ->
+                        FilterChip(
+                            selected = selectedAccId == acc.id,
+                            onClick = { selectedAccId = acc.id },
+                            label = { Text(acc.name) }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            val cents = ((amountText.toDoubleOrNull() ?: 0.0) * 100.0).roundToLong()
+            TextButton(
+                enabled = cents > 0L && selectedAccId.isNotBlank(),
+                onClick = { onConfirm(txType, txTitle, cents, selectedAccId) }
+            ) { Text("记一笔") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -779,23 +1102,66 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var preview by remember { mutableStateOf<ReconciliationPreview?>(null) }
-    var statusMsg by remember { mutableStateOf("支持微信导出的 .xlsx / .csv 账单，以及支付宝导出的 .csv 账单（自动识别 UTF-8 与 GBK 编码）") }
+    var lastReport by remember { mutableStateOf<BillParseReport?>(null) }
+    var errorDiagnostics by remember { mutableStateOf<List<String>>(emptyList()) }
+    var isParsing by remember { mutableStateOf(false) }
+    var cachedBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var cachedFileName by remember { mutableStateOf("") }
+    var passwordPrompt by remember { mutableStateOf<BillImportPreviewUiResult.PasswordRequired?>(null) }
+    var passwordInput by remember { mutableStateOf("") }
+    var statusMsg by remember {
+        mutableStateOf("支持直接导入：\n· 微信账单（.xlsx / .csv / 加密 .zip）\n· 支付宝账单（App版 / 网页版 .csv / 加密 .zip）\n· 工商银行 / 招商银行流水（.csv / .xlsx / 加密或明文 .pdf）")
+    }
+
+    fun handleDecodeResult(fileName: String, result: BillImportPreviewUiResult) {
+        when (result) {
+            is BillImportPreviewUiResult.PasswordRequired -> {
+                passwordPrompt = result
+                statusMsg = "检测到加密文件（${fileName}），请输入密码后继续解析"
+            }
+            is BillImportPreviewUiResult.Error -> {
+                preview = null
+                lastReport = null
+                errorDiagnostics = result.diagnostics
+                statusMsg = result.message
+            }
+            is BillImportPreviewUiResult.Success -> {
+                lastReport = result.report
+                errorDiagnostics = emptyList()
+                preview = if (result.report.rows.isNotEmpty()) result.preview else null
+                statusMsg = if (result.report.rows.isEmpty()) {
+                    "已读取文件（${result.report.detectedFormat}），但未能提取到有效交易行，请查看下方解析诊断预览。"
+                } else {
+                    "解析完成 [${result.report.detectedFormat}]：已核对匹配 ${result.preview.matched.size} 笔，发现漏记 ${result.preview.missing.size} 笔"
+                }
+            }
+        }
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         appLockManager.setExternalFlowExempt(false)
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
+            isParsing = true
             runCatching {
-                val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: error("无法读取文件")
-                val name = uri.lastPathSegment.orEmpty().lowercase()
-                val isXlsx = name.endsWith(".xlsx") || (bytes.size >= 2 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte())
-                val res = viewModel.previewBillImport(bytes, isXlsx)
-                preview = res
-                statusMsg = "解析完成：已核对匹配 ${res.matched.size} 笔，发现漏记 ${res.missing.size} 笔"
+                val (bytes, displayName) = withContext(Dispatchers.IO) {
+                    val b = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: error("无法读取文件流")
+                    val name = resolveDisplayName(ctx, uri)
+                    b to name
+                }
+                cachedBytes = bytes
+                cachedFileName = displayName
+                passwordInput = ""
+                val res = viewModel.previewBillImport(bytes, displayName, null)
+                handleDecodeResult(displayName, res)
             }.onFailure {
+                preview = null
+                lastReport = null
+                errorDiagnostics = listOf("异常: ${it.message}")
                 statusMsg = "导入失败：${it.message}"
             }
+            isParsing = false
         }
     }
 
@@ -807,13 +1173,64 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(statusMsg, style = MaterialTheme.typography.bodyMedium)
-                    Button(onClick = {
-                        appLockManager.setExternalFlowExempt(true)
-                        picker.launch(arrayOf("*/*"))
-                    }) {
-                        Icon(Icons.Default.FileUpload, null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("选择账单文件 (.csv / .xlsx)")
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(
+                            enabled = !isParsing,
+                            onClick = {
+                                appLockManager.setExternalFlowExempt(true)
+                                picker.launch(arrayOf("*/*"))
+                            }
+                        ) {
+                            Icon(Icons.Default.FileUpload, null)
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isParsing) "解析中..." else "选择账单文件 (.xlsx / .csv / .zip / .pdf)")
+                        }
+                        if (isParsing) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        lastReport?.let { rep ->
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("解析诊断报告", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text("文件：$cachedFileName", style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            "识别类型：${rep.detectedFormat} · 编码/工作表：${rep.detectedEncodingOrSheet} · 总行数：${rep.totalRawRows} · 表头行：${if (rep.headerRowIndex >= 0) "第 ${rep.headerRowIndex + 1} 行" else "未找到"}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text("成功提取有效交易：${rep.rows.size} 笔", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        if (rep.skippedReasons.isNotEmpty()) {
+                            Text(
+                                "跳过明细：${rep.skippedReasons.entries.joinToString("，") { "${it.key}(${it.value})" }}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (rep.rows.isEmpty() && rep.sampleLines.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text("文件前几行读取预览（排查表头用）：", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            rep.sampleLines.forEach { sample ->
+                                Text(sample, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (errorDiagnostics.isNotEmpty()) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("错误诊断明细", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = HowMuchColors.ExpenseLight)
+                        errorDiagnostics.forEach { d ->
+                            Text("· $d", style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                 }
             }
@@ -828,18 +1245,20 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
                 ) {
                     Text("差异对账预览（漏记 ${p.missing.size} 笔）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     Button(
-                        enabled = p.matched.isNotEmpty() || p.missing.isNotEmpty(),
+                        enabled = !isParsing && (p.matched.isNotEmpty() || p.missing.isNotEmpty()),
                         onClick = {
                             scope.launch {
+                                isParsing = true
                                 val (rec, imp) = viewModel.applyBillImport(p)
                                 statusMsg = "对账完成：核对更新 $rec 笔，一键补录 $imp 笔漏记流水！"
                                 preview = null
+                                isParsing = false
                             }
                         }
                     ) { Text("确认核对并补录") }
                 }
             }
-            items(p.missing.take(50)) { row ->
+            items(p.missing.take(80)) { row ->
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -847,7 +1266,7 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("[${row.type.label}] ${row.merchant}", fontWeight = FontWeight.SemiBold)
-                            Text("${AmountFormatter.formatDateTimeShort(row.occurredAt)} · ${row.paymentMethod}", style = MaterialTheme.typography.bodySmall)
+                            Text("${AmountFormatter.formatDateTimeShort(row.occurredAt)} · ${row.paymentMethod.ifBlank { row.sourceLabel }}", style = MaterialTheme.typography.bodySmall)
                         }
                         Text(AmountFormatter.formatSigned(row.amountCents, row.type), fontWeight = FontWeight.Bold)
                     }
@@ -855,6 +1274,67 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
             }
         }
     }
+
+    passwordPrompt?.let { prompt ->
+        AlertDialog(
+            onDismissRequest = { passwordPrompt = null },
+            title = { Text(if (prompt.isPdf) "请输入 PDF 解密密码" else "请输入压缩包解压密码") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (prompt.isPdf) "银行导出的 PDF 流水通常带打开密码，密码仅在本地内存中用于即时解密。"
+                        else "微信/支付宝官方邮件下载的 .zip 账单通常配有 6 位数字解压密码。",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (prompt.isWrongPassword) {
+                        Text("密码不正确，请重新核对后输入", style = MaterialTheme.typography.bodySmall, color = HowMuchColors.ExpenseLight)
+                    }
+                    OutlinedTextField(
+                        value = passwordInput,
+                        onValueChange = { passwordInput = it },
+                        label = { Text("解压/打开密码") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = passwordInput.isNotBlank() && cachedBytes != null,
+                    onClick = {
+                        val bytes = cachedBytes ?: return@TextButton
+                        val fname = cachedFileName
+                        val pwd = passwordInput
+                        passwordPrompt = null
+                        scope.launch {
+                            isParsing = true
+                            val res = viewModel.previewBillImport(bytes, fname, pwd)
+                            handleDecodeResult(fname, res)
+                            isParsing = false
+                        }
+                    }
+                ) { Text("确定解压并解析") }
+            },
+            dismissButton = {
+                TextButton(onClick = { passwordPrompt = null }) { Text("取消") }
+            }
+        )
+    }
+}
+
+private fun resolveDisplayName(context: Context, uri: Uri): String {
+    runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val name = c.getString(idx)
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        }
+    }
+    return uri.lastPathSegment?.substringAfterLast('/') ?: "bill_file"
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1207,3 +1687,15 @@ private fun isAccessibilityServiceEnabled(context: Context): Boolean {
     val cn = ComponentName(context, PaymentAccessibilityService::class.java)
     return enabled.contains(cn.flattenToString()) || enabled.contains(cn.flattenToShortString())
 }
+
+private fun isAccessibilityActuallyRunning(context: Context): Boolean {
+    return runCatching {
+        val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val running = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+        running.any { info ->
+            val si = info.resolveInfo?.serviceInfo ?: return@any false
+            si.packageName == context.packageName && si.name == PaymentAccessibilityService::class.java.name
+        }
+    }.getOrDefault(false)
+}
+

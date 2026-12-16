@@ -157,6 +157,9 @@ interface RawEventDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(events: List<RawEventEntity>)
+
+    @Query("DELETE FROM raw_events WHERE id NOT IN (SELECT id FROM raw_events ORDER BY occurredAt DESC LIMIT :keepLimit)")
+    suspend fun trimOldEvents(keepLimit: Int = 300)
 }
 
 @Dao

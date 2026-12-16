@@ -15,6 +15,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.charset.Charset
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.TimeZone
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -27,7 +28,9 @@ class BillImportReconcilerTest {
         val classifier = LocalRuleCategoryClassifier(store)
         val reconciler = BillImportReconciler(store, accounting)
 
-        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).apply {
+            timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+        }
         val existingTime = fmt.parse("2026-12-16 10:05:00")!!.time
 
         // Pre-book one transaction that already came from auto-notification

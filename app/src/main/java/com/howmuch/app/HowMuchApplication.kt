@@ -1,11 +1,14 @@
 package com.howmuch.app
 
 import android.app.Application
+import androidx.core.app.NotificationManagerCompat
 import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
 import com.howmuch.app.data.local.DatabaseSeeder
+import com.howmuch.app.service.HowMuchNotificationListenerService
 import com.howmuch.app.service.NotificationHubManager
 import com.howmuch.app.service.SummaryAlarmScheduler
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +33,11 @@ class HowMuchApplication : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+        runCatching { PDFBoxResourceLoader.init(applicationContext) }
         notificationHubManager.ensureChannels()
+        if (NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)) {
+            HowMuchNotificationListenerService.requestRebindSafe(this)
+        }
         appScope.launch {
             seeder.ensureSeeded()
             summaryAlarmScheduler.scheduleNext()

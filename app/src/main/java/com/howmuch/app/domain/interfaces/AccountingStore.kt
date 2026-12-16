@@ -39,6 +39,7 @@ interface AccountingStore {
     suspend fun findRecentRawEventByFingerprint(fingerprint: String, sinceMs: Long): RawEventEntity?
     suspend fun getRawEventsForTransaction(txId: String): List<RawEventEntity>
     suspend fun upsertRawEvent(event: RawEventEntity)
+    suspend fun trimOldRawEvents(keepLimit: Int = 300)
 
     suspend fun getMerchantRules(): List<MerchantCategoryRuleEntity>
     suspend fun findMerchantRule(keyword: String, type: TransactionType): MerchantCategoryRuleEntity?

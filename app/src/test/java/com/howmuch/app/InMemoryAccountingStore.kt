@@ -116,6 +116,12 @@ class InMemoryAccountingStore(seedDefaults: Boolean = true) : AccountingStore {
         rawEvents[event.id] = event
     }
 
+    override suspend fun trimOldRawEvents(keepLimit: Int) {
+        if (rawEvents.size <= keepLimit) return
+        val keepIds = rawEvents.values.sortedByDescending { it.occurredAt }.take(keepLimit).map { it.id }.toSet()
+        rawEvents.keys.retainAll(keepIds)
+    }
+
     override suspend fun getMerchantRules(): List<MerchantCategoryRuleEntity> =
         merchantRules.values.filter { it.deletedAt == null }.sortedByDescending { it.hitCount }
 
