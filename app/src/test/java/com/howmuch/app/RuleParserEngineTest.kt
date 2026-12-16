@@ -405,4 +405,57 @@ class RuleParserEngineTest {
         )
         assertNull(casualChat)
     }
+
+    @Test
+    fun parsesBankIncomeMentioningAlipayOrWeChatPayAndCmbSeedRule() {
+        val icbcFromAlipay = engine.parse(
+            RawEventInput(
+                source = DataSource.ICBC_APP,
+                packageName = "com.icbc.im",
+                rawTitle = "动账通知",
+                rawContent = "您尾号1234卡收入(支付宝转账)100.00元，余额5,100.00元"
+            )
+        )
+        assertNotNull(icbcFromAlipay)
+        assertEquals(TransactionType.INCOME, icbcFromAlipay!!.direction)
+        assertEquals(10000L, icbcFromAlipay.baseAmountCents)
+        assertEquals("1234", icbcFromAlipay.cardLast4)
+        assertEquals(510000L, icbcFromAlipay.reportedBalanceCents)
+
+        val cmbFromWeChat = engine.parse(
+            RawEventInput(
+                source = DataSource.CMB_APP,
+                packageName = "cmb.pb",
+                rawTitle = "招商银行",
+                rawContent = "您账户: 8888入账人民币200.00元（微信支付零钱提现）"
+            )
+        )
+        assertNotNull(cmbFromWeChat)
+        assertEquals(TransactionType.INCOME, cmbFromWeChat!!.direction)
+        assertEquals(20000L, cmbFromWeChat.baseAmountCents)
+        assertEquals("8888", cmbFromWeChat.cardLast4)
+
+        val cmbExpenseRule = com.howmuch.app.data.local.SeedData.defaultParseRules()
+            .first { it.id == "rule_cmb_expense_builtin" }
+        val sampleCmbMsg = "您账户8888消费人民币66.50元，余额1000.00元"
+        val regexMatch = Regex(cmbExpenseRule.contentRegex).find(sampleCmbMsg)
+        assertNotNull(regexMatch)
+        assertEquals("8888", regexMatch!!.groupValues[cmbExpenseRule.cardLast4Group])
+        assertEquals("66.50", regexMatch.groupValues[cmbExpenseRule.amountGroup])
+        assertEquals("1000.00", regexMatch.groupValues[cmbExpenseRule.balanceGroup])
+
+        val ruleMatched = engine.parse(
+            RawEventInput(
+                source = DataSource.CMB_APP,
+                packageName = "cmb.pb",
+                rawTitle = "招商银行",
+                rawContent = sampleCmbMsg
+            ),
+            customRules = listOf(cmbExpenseRule.copy(isBuiltIn = false))
+        )
+        assertNotNull(ruleMatched)
+        assertEquals(6650L, ruleMatched!!.baseAmountCents)
+        assertEquals("8888", ruleMatched.cardLast4)
+        assertEquals(100000L, ruleMatched.reportedBalanceCents)
+    }
 }

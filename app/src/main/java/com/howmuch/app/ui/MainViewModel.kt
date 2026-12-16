@@ -653,7 +653,8 @@ class MainViewModel @Inject constructor(
                 bytes = bytes,
                 fileName = fileName,
                 password = password,
-                pdfExtractor = { pdfBytes, pwd -> AndroidPdfExtractor.extractText(appContext, pdfBytes, pwd) }
+                pdfExtractor = { pdfBytes, pwd -> AndroidPdfExtractor.extractText(appContext, pdfBytes, pwd) },
+                cacheDir = appContext.cacheDir
             )
         ) {
             is BillDecodeResult.Success -> {

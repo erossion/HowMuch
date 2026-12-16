@@ -35,24 +35,34 @@ class BillImportReconciler @Inject constructor(
 
         val matched = mutableListOf<ReconciledMatchedItem>()
         val missing = mutableListOf<ImportedBillRow>()
+        val usedTxIds = mutableSetOf<String>()
         val twoHoursMs = 2 * 60 * 60_000L
 
         for (row in rows) {
-            val found = existingAll.firstOrNull { tx ->
-                if (!row.externalOrderNo.isNullOrBlank() && tx.externalOrderNo == row.externalOrderNo) {
-                    return@firstOrNull true
+            val foundByOrder = if (!row.externalOrderNo.isNullOrBlank()) {
+                existingAll.firstOrNull { tx ->
+                    tx.id !in usedTxIds && tx.externalOrderNo == row.externalOrderNo
                 }
-                val sameAmount = tx.baseAmountCents == row.amountCents
-                val nearTime = abs(tx.occurredAt - row.occurredAt) <= twoHoursMs
-                val compatibleType = tx.type == row.type ||
-                    (tx.type == TransactionType.TRANSFER && row.type == TransactionType.TRANSFER)
-                val merchantHintMatch = tx.title.contains(row.merchant, true) ||
-                    row.merchant.contains(tx.title, true) ||
-                    tx.merchant?.contains(row.merchant, true) == true ||
-                    tx.sourceCount >= 1
-                sameAmount && nearTime && compatibleType && merchantHintMatch
+            } else {
+                null
+            }
+            val found = foundByOrder ?: run {
+                val candidates = existingAll.filter { tx ->
+                    if (tx.id in usedTxIds) return@filter false
+                    val sameAmount = tx.baseAmountCents == row.amountCents
+                    val nearTime = abs(tx.occurredAt - row.occurredAt) <= twoHoursMs
+                    val compatibleType = tx.type == row.type ||
+                        (tx.type == TransactionType.TRANSFER && row.type == TransactionType.TRANSFER)
+                    sameAmount && nearTime && compatibleType
+                }
+                candidates.firstOrNull { tx ->
+                    tx.title.contains(row.merchant, true) ||
+                        row.merchant.contains(tx.title, true) ||
+                        tx.merchant?.contains(row.merchant, true) == true
+                } ?: candidates.firstOrNull { tx -> tx.sourceCount >= 1 } ?: candidates.firstOrNull()
             }
             if (found != null) {
+                usedTxIds += found.id
                 matched += ReconciledMatchedItem(row, found.id)
             } else {
                 missing += row

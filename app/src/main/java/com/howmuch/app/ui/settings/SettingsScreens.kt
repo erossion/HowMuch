@@ -968,6 +968,20 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
     }
 }
 
+private fun extractGuessedAmountYuan(text: String): String {
+    val sanitized = text
+        .replace(Regex("(?:当前)?(?:余额|可用余额|可用额度)(?:为)?(?:人民币|RMB|CNY|¥|￥)?\\s*[0-9,]+(?:\\.\\d{1,2})?\\s*元?"), " ")
+        .replace(Regex("(?:尾号为?|账户为?|卡号为?)[^0-9\\n]{0,4}\\d{4}"), " ")
+        .replace(Regex("\\d{4}[-/.年]\\d{1,2}[-/.月]\\d{1,2}日?"), " ")
+        .replace(Regex("\\d{1,2}月\\d{1,2}日"), " ")
+        .replace(Regex("\\d{1,2}:\\d{2}(?::\\d{2})?"), " ")
+    val raw = Regex("(?:¥|￥|人民币|RMB|CNY)\\s*([0-9,]+(?:\\.\\d{1,2})?)").find(sanitized)?.groupValues?.getOrNull(1)
+        ?: Regex("([0-9,]+(?:\\.\\d{1,2})?)\\s*元").find(sanitized)?.groupValues?.getOrNull(1)
+        ?: Regex("([0-9,]+\\.\\d{2})").find(sanitized)?.groupValues?.getOrNull(1)
+        ?: return ""
+    return raw.replace(",", "")
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QuickBookRawEventDialog(
@@ -977,9 +991,7 @@ private fun QuickBookRawEventDialog(
     onConfirm: (TransactionType, String, Long, String) -> Unit
 ) {
     val guessedAmt = remember(event.id) {
-        Regex("([0-9]+(?:\\.\\d{1,2})?)").find("${event.rawTitle} ${event.rawContent}")
-            ?.groupValues?.getOrNull(1)
-            .orEmpty()
+        extractGuessedAmountYuan("${event.rawTitle} ${event.rawContent}")
     }
     var txType by remember { mutableStateOf(TransactionType.EXPENSE) }
     var txTitle by remember { mutableStateOf(event.rawTitle.ifBlank { "通知转记" }) }

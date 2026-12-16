@@ -354,4 +354,64 @@ class RealBillImportTest {
         assertTrue(unlockedResult is BillDecodeResult.Success)
         assertEquals(2, (unlockedResult as BillDecodeResult.Success).report.rows.size)
     }
+
+    @Test
+    fun decryptsStandardZipCryptoWithGbkChineseFilenameAndCustomCacheDir() {
+        val wechatCsv = loadFixture("example-wechat-records.csv")
+        val directReport = (BillFileDecoder.decodeBillFile(
+            bytes = wechatCsv,
+            fileName = "wechat.csv",
+            password = null,
+            pdfExtractor = ::noPdfExtractor
+        ) as BillDecodeResult.Success).report
+
+        val workDir = Files.createTempDirectory("howmuch-gbk-zip-test").toFile()
+        val cacheDir = java.io.File(workDir, "app_cache").apply { mkdirs() }
+        try {
+            val gbk = Charset.forName("GB18030")
+            val innerFile = java.io.File(workDir, "微信支付账单.csv").apply { writeBytes(wechatCsv) }
+            val zipOut = java.io.File(workDir, "wechat_gbk.zip")
+            val zip = ZipFile(zipOut, "112233".toCharArray()).apply {
+                charset = gbk
+            }
+            val params = ZipParameters().apply {
+                isEncryptFiles = true
+                encryptionMethod = EncryptionMethod.ZIP_STANDARD
+            }
+            zip.addFile(innerFile, params)
+            val zipBytes = zipOut.readBytes()
+
+            val needPwd = BillFileDecoder.decodeBillFile(
+                bytes = zipBytes,
+                fileName = "微信账单.zip",
+                password = null,
+                pdfExtractor = ::noPdfExtractor,
+                cacheDir = cacheDir
+            )
+            assertTrue(needPwd is BillDecodeResult.PasswordRequired)
+            assertEquals(false, (needPwd as BillDecodeResult.PasswordRequired).isWrongPassword)
+
+            val wrongPwd = BillFileDecoder.decodeBillFile(
+                bytes = zipBytes,
+                fileName = "微信账单.zip",
+                password = "999999",
+                pdfExtractor = ::noPdfExtractor,
+                cacheDir = cacheDir
+            )
+            assertTrue("Expected PasswordRequired for wrong ZipCrypto pwd, got $wrongPwd", wrongPwd is BillDecodeResult.PasswordRequired)
+            assertEquals(true, (wrongPwd as BillDecodeResult.PasswordRequired).isWrongPassword)
+
+            val unlocked = BillFileDecoder.decodeBillFile(
+                bytes = zipBytes,
+                fileName = "微信账单.zip",
+                password = "112233",
+                pdfExtractor = ::noPdfExtractor,
+                cacheDir = cacheDir
+            )
+            assertTrue("Expected Success for valid ZipCrypto pwd, got $unlocked", unlocked is BillDecodeResult.Success)
+            assertEquals(directReport.rows.size, (unlocked as BillDecodeResult.Success).report.rows.size)
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
 }

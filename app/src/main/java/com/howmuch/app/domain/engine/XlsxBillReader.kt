@@ -33,9 +33,13 @@ object XlsxBillReader {
         return readAllSheets(bytes).firstOrNull { it.rows.isNotEmpty() }?.rows.orEmpty()
     }
 
-    fun readAllSheets(bytes: ByteArray): List<XlsxSheetData> {
+    fun readAllSheets(bytes: ByteArray, cacheDir: File? = null): List<XlsxSheetData> {
         if (bytes.isEmpty()) return emptyList()
-        val tmpFile = File.createTempFile("howmuch_xlsx_", ".xlsx")
+        val tmpFile = if (cacheDir != null && cacheDir.isDirectory) {
+            File.createTempFile("howmuch_xlsx_", ".xlsx", cacheDir)
+        } else {
+            File.createTempFile("howmuch_xlsx_", ".xlsx")
+        }
         try {
             tmpFile.writeBytes(bytes)
             ZipFile(tmpFile).use { zip ->

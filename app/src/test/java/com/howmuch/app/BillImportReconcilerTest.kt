@@ -87,6 +87,62 @@ class BillImportReconcilerTest {
         assertEquals("WX123", rows.first().externalOrderNo)
     }
 
+    @Test
+    fun reconcilesSameAmountTransactionsOneToOne() = runTest {
+        val store = InMemoryAccountingStore()
+        val accounting = AccountingEngine(store)
+        val reconciler = BillImportReconciler(store, accounting)
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).apply {
+            timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+        }
+        val t1005 = fmt.parse("2026-12-16 10:05:00")!!.time
+        val t1006 = fmt.parse("2026-12-16 10:06:00")!!.time
+        val t1015 = fmt.parse("2026-12-16 10:15:00")!!.time
+
+        store.upsertTransaction(
+            TransactionEntity(
+                id = "tx_single_18",
+                type = TransactionType.EXPENSE,
+                status = TransactionStatus.BOOKED,
+                title = "瑞幸咖啡",
+                originalAmountCents = 1800L,
+                baseAmountCents = 1800L,
+                accountId = SeedData.ACC_ALIPAY,
+                categoryId = "cat_exp_food",
+                merchant = "瑞幸咖啡",
+                occurredAt = t1005
+            )
+        )
+
+        val billRows = listOf(
+            com.howmuch.app.domain.engine.ImportedBillRow(
+                sourceLabel = "支付宝账单",
+                occurredAt = t1006,
+                type = TransactionType.EXPENSE,
+                amountCents = 1800L,
+                merchant = "瑞幸咖啡",
+                description = "第一杯",
+                paymentMethod = "支付宝余额",
+                externalOrderNo = "ORD_001"
+            ),
+            com.howmuch.app.domain.engine.ImportedBillRow(
+                sourceLabel = "支付宝账单",
+                occurredAt = t1015,
+                type = TransactionType.EXPENSE,
+                amountCents = 1800L,
+                merchant = "瑞幸咖啡",
+                description = "第二杯",
+                paymentMethod = "支付宝余额",
+                externalOrderNo = "ORD_002"
+            )
+        )
+
+        val preview = reconciler.preview(billRows)
+        assertEquals(1, preview.matched.size)
+        assertEquals(1, preview.missing.size)
+        assertEquals("ORD_002", preview.missing.first().externalOrderNo)
+    }
+
     private fun createMinimalXlsx(rows: List<List<String>>): ByteArray {
         val baos = ByteArrayOutputStream()
         ZipOutputStream(baos).use { zos ->

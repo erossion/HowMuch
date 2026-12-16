@@ -3,6 +3,7 @@ package com.howmuch.app.domain.engine
 import net.lingala.zip4j.ZipFile
 import net.lingala.zip4j.exception.ZipException
 import java.io.File
+import java.nio.charset.Charset
 import java.util.Locale
 
 sealed class BillDecodeResult {
@@ -26,7 +27,8 @@ object BillFileDecoder {
         fileName: String,
         password: String? = null,
         pdfExtractor: (ByteArray, String?) -> PdfExtractResult,
-        depth: Int = 0
+        depth: Int = 0,
+        cacheDir: File? = null
     ): BillDecodeResult {
         if (bytes.isEmpty()) {
             return BillDecodeResult.Error("选中的文件为空 (0 字节)")
@@ -77,7 +79,7 @@ object BillFileDecoder {
         }
 
         if (isZipMagic || lowerName.endsWith(".xlsx") || lowerName.endsWith(".zip")) {
-            return decodePkContainer(bytes, fileName, password, pdfExtractor, depth)
+            return decodePkContainer(bytes, fileName, password, pdfExtractor, depth, cacheDir)
         }
 
         val csvReport = CsvBillParser.parseCsvWithDiagnostics(bytes)
@@ -89,13 +91,23 @@ object BillFileDecoder {
         fileName: String,
         password: String?,
         pdfExtractor: (ByteArray, String?) -> PdfExtractResult,
-        depth: Int
+        depth: Int,
+        cacheDir: File?
     ): BillDecodeResult {
-        val tmpZip = File.createTempFile("howmuch_pkg_", ".zip")
-        val extractDir = createTempDirCompat("howmuch_unzip_")
+        val validCacheDir = cacheDir?.takeIf { it.isDirectory }
+        val tmpZip = if (validCacheDir != null) {
+            File.createTempFile("howmuch_pkg_", ".zip", validCacheDir)
+        } else {
+            File.createTempFile("howmuch_pkg_", ".zip")
+        }
+        val extractDir = createTempDirCompat("howmuch_unzip_", validCacheDir)
         try {
             tmpZip.writeBytes(bytes)
-            val zipFile = ZipFile(tmpZip)
+            val zipFile = ZipFile(tmpZip).apply {
+                // Decode legacy GBK/GB18030 entry names (common in WeChat/Alipay Windows exports);
+                // ZIP entries with UTF-8 flag bit still use UTF-8 automatically in zip4j.
+                charset = Charset.forName("GB18030")
+            }
             val entryNames = runCatching {
                 zipFile.fileHeaders.map { it.fileName.replace('\\', '/').lowercase(Locale.ROOT) }
             }.getOrElse { emptyList() }
@@ -106,7 +118,7 @@ object BillFileDecoder {
 
             if (looksLikeXlsx) {
                 return runCatching {
-                    val sheets = XlsxBillReader.readAllSheets(bytes)
+                    val sheets = XlsxBillReader.readAllSheets(bytes, validCacheDir)
                     if (sheets.isEmpty()) {
                         BillDecodeResult.Error(
                             message = "未能从 .xlsx 中读取到任何工作表",
@@ -148,9 +160,12 @@ object BillFileDecoder {
             try {
                 zipFile.extractAll(extractDir.absolutePath)
             } catch (e: ZipException) {
-                if (e.type == ZipException.Type.WRONG_PASSWORD ||
-                    e.message?.contains("password", ignoreCase = true) == true
-                ) {
+                val wrongPwdHint = e.type == ZipException.Type.WRONG_PASSWORD ||
+                    e.type == ZipException.Type.CHECKSUM_MISMATCH ||
+                    e.message?.contains("password", ignoreCase = true) == true ||
+                    e.message?.contains("crc", ignoreCase = true) == true ||
+                    e.message?.contains("wrong", ignoreCase = true) == true
+                if (zipFile.isEncrypted && wrongPwdHint) {
                     return BillDecodeResult.PasswordRequired(
                         isPdf = false,
                         isWrongPassword = !password.isNullOrBlank(),
@@ -191,7 +206,8 @@ object BillFileDecoder {
                     fileName = candidate.name,
                     password = password,
                     pdfExtractor = pdfExtractor,
-                    depth = depth + 1
+                    depth = depth + 1,
+                    cacheDir = validCacheDir
                 )
                 if (res is BillDecodeResult.Success && res.report.rows.isNotEmpty()) {
                     return res
@@ -205,8 +221,9 @@ object BillFileDecoder {
         }
     }
 
-    private fun createTempDirCompat(prefix: String): File {
-        val parent = File(System.getProperty("java.io.tmpdir") ?: "/tmp")
+    private fun createTempDirCompat(prefix: String, cacheDir: File? = null): File {
+        val parent = cacheDir?.takeIf { it.isDirectory }
+            ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
         val dir = File(parent, "$prefix${System.nanoTime()}")
         dir.mkdirs()
         return dir

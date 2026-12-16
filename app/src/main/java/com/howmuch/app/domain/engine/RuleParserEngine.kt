@@ -534,16 +534,24 @@ class RuleParserEngine @Inject constructor() {
     }
 
     private fun detectDirection(text: String): TransactionType? {
+        val withoutPayBrands = text
+            .replace("支付宝", "")
+            .replace("微信支付", "")
+            .replace("支付科技", "")
+            .replace("支付平台", "")
         return when {
             text.contains("退款") || text.contains("退货") || text.contains("退回") -> TransactionType.REFUND
             text.contains("已收到还款") || text.contains("信用卡还款") || text.contains("还信用卡") -> TransactionType.TRANSFER
             text.contains("提现") && (text.contains("零钱") || text.contains("微信")) &&
                 !text.contains("他行转入") && !text.contains("入账") -> TransactionType.TRANSFER
             text.contains("支出") || text.contains("消费") || text.contains("扣款") ||
-                text.contains("转出") || text.contains("付款") || text.contains("支付") -> TransactionType.EXPENSE
+                text.contains("转出") || text.contains("已支付") || text.contains("支付成功") ||
+                text.contains("付款成功") -> TransactionType.EXPENSE
             text.contains("收入") || text.contains("入账") || text.contains("到账") ||
                 text.contains("转入") || text.contains("收款") || text.contains("收到") ||
-                text.contains("代发") || text.contains("昨日收益") || text.contains("今日收益") -> TransactionType.INCOME
+                text.contains("代发") || text.contains("昨日收益") || text.contains("今日收益") ||
+                text.contains("收益") -> TransactionType.INCOME
+            withoutPayBrands.contains("付款") || withoutPayBrands.contains("支付") -> TransactionType.EXPENSE
             else -> null
         }
     }
@@ -634,7 +642,7 @@ class RuleParserEngine @Inject constructor() {
     }
 
     private fun extractCardLast4(text: String): String? {
-        return Regex("(?:尾号为?|账户为?|卡号为?|\\*)(\\d{4})").find(text)?.groupValues?.getOrNull(1)
+        return Regex("(?:尾号为?|账户为?|卡号为?|\\*)\\s*[：:]?\\s*(\\d{4})").find(text)?.groupValues?.getOrNull(1)
             ?: Regex("[（(](\\d{4})[）)]").find(text)?.groupValues?.getOrNull(1)
     }
 
