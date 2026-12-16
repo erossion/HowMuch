@@ -1,0 +1,582 @@
+package com.howmuch.app.ui
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.howmuch.app.data.local.SeedData
+import com.howmuch.app.data.local.entity.AccountEntity
+import com.howmuch.app.data.local.entity.BalanceCalibrationLogEntity
+import com.howmuch.app.data.local.entity.BudgetEntity
+import com.howmuch.app.data.local.entity.CategoryEntity
+import com.howmuch.app.data.local.entity.ParseRuleEntity
+import com.howmuch.app.data.local.entity.RawEventEntity
+import com.howmuch.app.data.local.entity.TagEntity
+import com.howmuch.app.data.local.entity.TransactionEntity
+import com.howmuch.app.data.preferences.AppPreferencesRepository
+import com.howmuch.app.data.preferences.AppSettings
+import com.howmuch.app.data.repository.RoomAccountingStore
+import com.howmuch.app.domain.engine.AccountingEngine
+import com.howmuch.app.domain.engine.BillImportReconciler
+import com.howmuch.app.domain.engine.BudgetCycleCalculator
+import com.howmuch.app.domain.engine.BudgetProgress
+import com.howmuch.app.domain.engine.CsvBillParser
+import com.howmuch.app.domain.engine.CycleStats
+import com.howmuch.app.domain.engine.DeduplicationFusionEngine
+import com.howmuch.app.domain.engine.LlmCategoryClassifier
+import com.howmuch.app.domain.engine.LocalEncryptedBackupProvider
+import com.howmuch.app.domain.engine.LocalRuleCategoryClassifier
+import com.howmuch.app.domain.engine.ReconciliationPreview
+import com.howmuch.app.domain.engine.RuleParserEngine
+import com.howmuch.app.domain.engine.RuleTestResult
+import com.howmuch.app.domain.interfaces.SyncResult
+import com.howmuch.app.domain.model.AccountType
+import com.howmuch.app.domain.model.AmountFormatter
+import com.howmuch.app.domain.model.DashboardCardType
+import com.howmuch.app.domain.model.DataSource
+import com.howmuch.app.domain.model.NotificationMode
+import com.howmuch.app.domain.model.RawEventInput
+import com.howmuch.app.domain.model.TransactionStatus
+import com.howmuch.app.domain.model.TransactionType
+import com.howmuch.app.domain.model.TransferSubType
+import com.howmuch.app.service.KeepAliveForegroundService
+import com.howmuch.app.service.NotificationHubManager
+import com.howmuch.app.service.SummaryAlarmScheduler
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.util.UUID
+import javax.inject.Inject
+
+data class MainUiState(
+    val settings: AppSettings = AppSettings(),
+    val accounts: List<AccountEntity> = emptyList(),
+    val categories: List<CategoryEntity> = emptyList(),
+    val tags: List<TagEntity> = emptyList(),
+    val txTagMap: Map<String, List<String>> = emptyMap(),
+    val transactions: List<TransactionEntity> = emptyList(),
+    val rawEvents: List<RawEventEntity> = emptyList(),
+    val budgets: List<BudgetEntity> = emptyList(),
+    val parseRules: List<ParseRuleEntity> = emptyList(),
+    val calibrationLogs: List<BalanceCalibrationLogEntity> = emptyList(),
+    val cycleOffset: Int = 0,
+    val cycleStats: CycleStats? = null,
+    val budgetProgresses: List<BudgetProgress> = emptyList(),
+    val pendingUncategorizedCount: Int = 0,
+    val pendingReviewCount: Int = 0
+)
+
+@HiltViewModel
+class MainViewModel @Inject constructor(
+    private val store: RoomAccountingStore,
+    private val preferencesRepository: AppPreferencesRepository,
+    private val accountingEngine: AccountingEngine,
+    private val fusionEngine: DeduplicationFusionEngine,
+    private val localClassifier: LocalRuleCategoryClassifier,
+    private val llmClassifier: LlmCategoryClassifier,
+    private val parserEngine: RuleParserEngine,
+    private val billImportReconciler: BillImportReconciler,
+    private val backupProvider: LocalEncryptedBackupProvider,
+    private val notificationHubManager: NotificationHubManager,
+    private val summaryAlarmScheduler: SummaryAlarmScheduler
+) : ViewModel() {
+
+    private val cycleOffsetFlow = MutableStateFlow(0)
+
+    private val coreCollectionsFlow = combine(
+        preferencesRepository.settings,
+        store.observeAccounts(),
+        store.observeCategories(),
+        store.observeTags(),
+        store.observeTagCrossRefs()
+    ) { settings, accounts, categories, tags, tagRefs ->
+        CoreTuple(settings, accounts, categories, tags, tagRefs)
+    }
+
+    private val ledgerCollectionsFlow = combine(
+        store.observeTransactions(),
+        store.observeRawEvents(),
+        store.observeBudgets(),
+        store.observeParseRules(),
+        store.observeCalibrationLogs()
+    ) { transactions, rawEvents, budgets, rules, logs ->
+        LedgerTuple(transactions, rawEvents, budgets, rules, logs)
+    }
+
+    val uiState: StateFlow<MainUiState> = combine(
+        coreCollectionsFlow,
+        ledgerCollectionsFlow,
+        cycleOffsetFlow
+    ) { core, ledger, offset ->
+        val cycle = BudgetCycleCalculator.cycleForOffset(core.settings.budgetCycleStartDay, offset)
+        val stats = accountingEngine.computeCycleStats(cycle)
+        val progresses = accountingEngine.computeBudgetProgress(cycle)
+        val txTagMap = ledger.tagRefsOrEmpty(core.tagRefs)
+        val uncatCount = ledger.transactions.count {
+            it.status == TransactionStatus.BOOKED &&
+                (it.categoryId == SeedData.CAT_EXPENSE_UNCATEGORIZED ||
+                    it.categoryId == SeedData.CAT_INCOME_UNCATEGORIZED)
+        }
+        val reviewCount = ledger.transactions.count { it.status == TransactionStatus.PENDING_REVIEW }
+
+        MainUiState(
+            settings = core.settings,
+            accounts = core.accounts,
+            categories = core.categories,
+            tags = core.tags,
+            txTagMap = txTagMap,
+            transactions = ledger.transactions,
+            rawEvents = ledger.rawEvents,
+            budgets = ledger.budgets,
+            parseRules = ledger.rules,
+            calibrationLogs = ledger.logs,
+            cycleOffset = offset,
+            cycleStats = stats,
+            budgetProgresses = progresses,
+            pendingUncategorizedCount = uncatCount,
+            pendingReviewCount = reviewCount
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = MainUiState()
+    )
+
+    private data class CoreTuple(
+        val settings: AppSettings,
+        val accounts: List<AccountEntity>,
+        val categories: List<CategoryEntity>,
+        val tags: List<TagEntity>,
+        val tagRefs: List<com.howmuch.app.data.local.entity.TransactionTagCrossRef>
+    )
+
+    private data class LedgerTuple(
+        val transactions: List<TransactionEntity>,
+        val rawEvents: List<RawEventEntity>,
+        val budgets: List<BudgetEntity>,
+        val rules: List<ParseRuleEntity>,
+        val logs: List<BalanceCalibrationLogEntity>
+    ) {
+        fun tagRefsOrEmpty(refs: List<com.howmuch.app.data.local.entity.TransactionTagCrossRef>): Map<String, List<String>> =
+            refs.groupBy({ it.transactionId }, { it.tagId })
+    }
+
+    fun setCycleOffset(offset: Int) {
+        cycleOffsetFlow.value = offset
+    }
+
+    fun addManualTransaction(
+        type: TransactionType,
+        title: String,
+        originalAmountCents: Long,
+        originalCurrency: String,
+        exchangeRate: Double,
+        accountId: String,
+        targetAccountId: String?,
+        categoryId: String?,
+        tagIds: List<String>,
+        userNote: String,
+        occurredAt: Long = System.currentTimeMillis()
+    ) {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val baseCents = if (originalCurrency.equals("CNY", true)) {
+                originalAmountCents
+            } else {
+                kotlin.math.round(originalAmountCents * exchangeRate).toLong().coerceAtLeast(1L)
+            }
+            val cleanTitle = title.trim().ifBlank {
+                when (type) {
+                    TransactionType.TRANSFER -> "内部转账"
+                    TransactionType.REFUND -> "手动退款"
+                    else -> store.getCategoryById(categoryId ?: "")?.name ?: type.label
+                }
+            }
+            val acc = store.getAccountById(accountId)
+            val targetAcc = targetAccountId?.let { store.getAccountById(it) }
+            val autoNote = buildString {
+                append("来源: 手动记账")
+                if (type == TransactionType.TRANSFER && acc != null && targetAcc != null) {
+                    append(" | ${acc.name} → ${targetAcc.name}")
+                }
+                if (!originalCurrency.equals("CNY", true)) {
+                    append(" | 原币种: ${AmountFormatter.formatCentsPlain(originalAmountCents, originalCurrency)}")
+                }
+            }
+            val tx = TransactionEntity(
+                id = UUID.randomUUID().toString(),
+                type = type,
+                transferSubType = if (type == TransactionType.TRANSFER) {
+                    if (targetAcc?.type == AccountType.CREDIT_CARD) TransferSubType.CREDIT_CARD_REPAY else TransferSubType.GENERAL_TRANSFER
+                } else null,
+                status = TransactionStatus.BOOKED,
+                title = cleanTitle,
+                originalAmountCents = originalAmountCents,
+                originalCurrency = originalCurrency.uppercase(),
+                exchangeRate = exchangeRate,
+                baseAmountCents = baseCents,
+                accountId = accountId,
+                targetAccountId = if (type == TransactionType.TRANSFER) targetAccountId else null,
+                categoryId = if (type == TransactionType.TRANSFER) null else categoryId,
+                merchant = cleanTitle,
+                userNote = userNote.trim(),
+                autoNote = autoNote,
+                confidence = 100,
+                occurredAt = occurredAt,
+                mergedSources = DataSource.MANUAL.name,
+                createdAt = now,
+                updatedAt = now
+            )
+            store.upsertTransaction(tx)
+            accountingEngine.applyBalanceEffect(tx)
+            if (tx.type == TransactionType.REFUND) {
+                accountingEngine.findAndLinkRefundTarget(tx)
+            }
+            val settings = preferencesRepository.current()
+            val finalTags = (tagIds + listOfNotNull(settings.activeAutoTagId)).distinct()
+            store.setTransactionTags(tx.id, finalTags)
+        }
+    }
+
+    fun updateTransactionDetails(
+        txId: String,
+        newType: TransactionType,
+        newTitle: String,
+        newCategoryId: String?,
+        newAccountId: String,
+        newTargetAccountId: String?,
+        newUserNote: String,
+        newTagIds: List<String>,
+        learnMerchant: Boolean
+    ) {
+        viewModelScope.launch {
+            val old = store.getTransactionById(txId) ?: return@launch
+            if (old.status == TransactionStatus.BOOKED) {
+                accountingEngine.applyBalanceEffect(old, reverse = true)
+            }
+            val updated = old.copy(
+                type = newType,
+                transferSubType = if (newType == TransactionType.TRANSFER) {
+                    old.transferSubType ?: TransferSubType.GENERAL_TRANSFER
+                } else null,
+                status = TransactionStatus.BOOKED,
+                title = newTitle.trim().ifBlank { old.title },
+                accountId = newAccountId,
+                targetAccountId = if (newType == TransactionType.TRANSFER) newTargetAccountId else null,
+                categoryId = if (newType == TransactionType.TRANSFER) null else newCategoryId,
+                userNote = newUserNote.trim(),
+                updatedAt = System.currentTimeMillis(),
+                syncVersion = old.syncVersion + 1
+            )
+            store.upsertTransaction(updated)
+            accountingEngine.applyBalanceEffect(updated, reverse = false)
+            store.setTransactionTags(updated.id, newTagIds)
+            if (learnMerchant && !updated.merchant.isNullOrBlank() && newCategoryId != null && newType != TransactionType.TRANSFER) {
+                localClassifier.learnMerchantMapping(updated.merchant, newType, newCategoryId)
+            }
+        }
+    }
+
+    fun batchCategorize(txIds: List<String>, categoryId: String, learnMerchants: Boolean = true) {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            for (id in txIds) {
+                val tx = store.getTransactionById(id) ?: continue
+                store.upsertTransaction(
+                    tx.copy(
+                        categoryId = categoryId,
+                        status = TransactionStatus.BOOKED,
+                        updatedAt = now,
+                        syncVersion = tx.syncVersion + 1
+                    )
+                )
+                if (learnMerchants && !tx.merchant.isNullOrBlank()) {
+                    localClassifier.learnMerchantMapping(tx.merchant, tx.type, categoryId)
+                }
+            }
+        }
+    }
+
+    fun confirmPendingTransaction(txId: String) {
+        viewModelScope.launch {
+            accountingEngine.changeTransactionStatus(txId, TransactionStatus.BOOKED)
+        }
+    }
+
+    fun ignoreTransaction(txId: String) {
+        viewModelScope.launch {
+            accountingEngine.changeTransactionStatus(txId, TransactionStatus.IGNORED)
+        }
+    }
+
+    fun deleteTransaction(txId: String) {
+        viewModelScope.launch {
+            accountingEngine.softDeleteTransaction(txId)
+        }
+    }
+
+    fun splitMergedTransaction(txId: String) {
+        viewModelScope.launch {
+            fusionEngine.splitMergedTransaction(txId)
+        }
+    }
+
+    fun mergeTransactionsManually(primaryId: String, secondaryId: String) {
+        viewModelScope.launch {
+            fusionEngine.mergeTransactionsManually(primaryId, secondaryId)
+        }
+    }
+
+    suspend fun getRawEventsForTransaction(txId: String): List<RawEventEntity> =
+        store.getRawEventsForTransaction(txId)
+
+    fun upsertAccount(account: AccountEntity) {
+        viewModelScope.launch {
+            store.upsertAccount(account.copy(updatedAt = System.currentTimeMillis(), syncVersion = account.syncVersion + 1))
+        }
+    }
+
+    fun repayCreditCard(fromAccountId: String, creditCardId: String, amountCents: Long, note: String) {
+        addManualTransaction(
+            type = TransactionType.TRANSFER,
+            title = "信用卡还款",
+            originalAmountCents = amountCents,
+            originalCurrency = "CNY",
+            exchangeRate = 1.0,
+            accountId = fromAccountId,
+            targetAccountId = creditCardId,
+            categoryId = null,
+            tagIds = emptyList(),
+            userNote = note
+        )
+    }
+
+    fun resolveCalibrationLog(log: BalanceCalibrationLogEntity) {
+        viewModelScope.launch {
+            store.upsertCalibrationLog(log.copy(resolved = true, updatedAt = System.currentTimeMillis()))
+        }
+    }
+
+    fun upsertCategory(name: String, type: TransactionType, colorHex: String) {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            store.upsertCategory(
+                CategoryEntity(
+                    id = UUID.randomUUID().toString(),
+                    name = name.trim(),
+                    type = type,
+                    colorHex = colorHex,
+                    sortOrder = 50,
+                    createdAt = now,
+                    updatedAt = now
+                )
+            )
+        }
+    }
+
+    fun deleteCategory(category: CategoryEntity) {
+        if (category.isSystem) return
+        viewModelScope.launch {
+            store.upsertCategory(category.copy(deletedAt = System.currentTimeMillis()))
+        }
+    }
+
+    fun addTag(name: String) {
+        val clean = name.trim().removePrefix("#")
+        if (clean.isBlank()) return
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            store.upsertTag(
+                TagEntity(
+                    id = UUID.randomUUID().toString(),
+                    name = clean,
+                    createdAt = now,
+                    updatedAt = now
+                )
+            )
+        }
+    }
+
+    fun setActiveAutoTag(tagId: String?) {
+        viewModelScope.launch {
+            preferencesRepository.setActiveAutoTagId(tagId)
+        }
+    }
+
+    fun upsertBudget(budget: BudgetEntity) {
+        viewModelScope.launch {
+            store.upsertBudget(budget.copy(updatedAt = System.currentTimeMillis(), syncVersion = budget.syncVersion + 1))
+        }
+    }
+
+    fun deleteBudget(budget: BudgetEntity) {
+        viewModelScope.launch {
+            store.upsertBudget(budget.copy(deletedAt = System.currentTimeMillis()))
+        }
+    }
+
+    fun setBudgetCycleStartDay(day: Int) {
+        viewModelScope.launch {
+            preferencesRepository.setBudgetCycleStartDay(day)
+        }
+    }
+
+    fun setNotificationMode(mode: NotificationMode) {
+        viewModelScope.launch {
+            preferencesRepository.setNotificationMode(mode)
+            summaryAlarmScheduler.scheduleNext()
+        }
+    }
+
+    fun updateHybridSettings(
+        thresholdCents: Long? = null,
+        notifyLarge: Boolean? = null,
+        notifyIncome: Boolean? = null,
+        notifyLowConf: Boolean? = null,
+        notifyBudget: Boolean? = null
+    ) {
+        viewModelScope.launch {
+            preferencesRepository.updateHybridSettings(
+                thresholdCents = thresholdCents,
+                notifyLarge = notifyLarge,
+                notifyIncome = notifyIncome,
+                notifyLowConf = notifyLowConf,
+                notifyBudget = notifyBudget
+            )
+        }
+    }
+
+    fun updatePeriodicSettings(
+        timeEnabled: Boolean? = null,
+        times: List<String>? = null,
+        countEnabled: Boolean? = null,
+        countThreshold: Int? = null
+    ) {
+        viewModelScope.launch {
+            preferencesRepository.updatePeriodicSettings(timeEnabled, times, countEnabled, countThreshold)
+            summaryAlarmScheduler.scheduleNext()
+        }
+    }
+
+    fun updateMergeWindows(debounceSeconds: Int, backfillMinutes: Int) {
+        viewModelScope.launch {
+            preferencesRepository.updateMergeWindows(debounceSeconds, backfillMinutes)
+        }
+    }
+
+    fun updateCancelNotify(
+        icbc: Boolean? = null,
+        cmb: Boolean? = null,
+        unionPay: Boolean? = null,
+        alipay: Boolean? = null,
+        sms: Boolean? = null,
+        wechat: Boolean? = null
+    ) {
+        viewModelScope.launch {
+            preferencesRepository.updateCancelNotify(icbc, cmb, unionPay, alipay, sms, wechat)
+        }
+    }
+
+    fun triggerSummaryNow(onDone: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val sent = notificationHubManager.sendPeriodicSummaryNow()
+            onDone(sent)
+        }
+    }
+
+    fun setAccessibilityEnabledByUser(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setAccessibilityEnabledByUser(enabled)
+        }
+    }
+
+    fun toggleKeepAlive(context: Context, enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setKeepAliveServiceEnabled(enabled)
+            if (enabled) KeepAliveForegroundService.start(context)
+            else KeepAliveForegroundService.stop(context)
+        }
+    }
+
+    fun testParseInSandbox(packageName: String, title: String, content: String): RuleTestResult {
+        val source = when {
+            packageName == "com.icbc" -> DataSource.ICBC_APP
+            packageName.contains("cmb") -> DataSource.CMB_APP
+            packageName == "com.tencent.mm" -> DataSource.WECHAT_NOTIFY
+            packageName == "com.eg.android.AlipayGphone" -> DataSource.ALIPAY_NOTIFY
+            packageName == "com.unionpay" -> DataSource.UNIONPAY_NOTIFY
+            packageName == "sms" -> DataSource.GENERIC_BANK_SMS
+            else -> DataSource.GENERIC_BANK_NOTIFY
+        }
+        return parserEngine.parseWithDiagnostics(
+            RawEventInput(source, packageName, title, content),
+            uiState.value.parseRules
+        )
+    }
+
+    fun upsertParseRule(rule: ParseRuleEntity) {
+        viewModelScope.launch {
+            store.upsertParseRule(rule.copy(updatedAt = System.currentTimeMillis(), syncVersion = rule.syncVersion + 1))
+        }
+    }
+
+    suspend fun previewBillImport(bytes: ByteArray, isXlsx: Boolean): ReconciliationPreview {
+        val rows = CsvBillParser.parseRows(bytes, isXlsx)
+        return billImportReconciler.preview(rows)
+    }
+
+    suspend fun applyBillImport(preview: ReconciliationPreview): Pair<Int, Int> =
+        billImportReconciler.applyReconciliation(preview, llmClassifier, importMissing = true)
+
+    suspend fun exportEncryptedBackup(password: String?): ByteArray =
+        backupProvider.exportSnapshot(password)
+
+    suspend fun importEncryptedBackup(bytes: ByteArray, password: String?): SyncResult =
+        backupProvider.importSnapshot(bytes, password)
+
+    suspend fun exportCsvText(): String =
+        backupProvider.exportCsv()
+
+    fun updateSecuritySettings(
+        biometricEnabled: Boolean? = null,
+        graceSeconds: Long? = null,
+        quickSheetRequireAuth: Boolean? = null,
+        flagSecureEnabled: Boolean? = null
+    ) {
+        viewModelScope.launch {
+            preferencesRepository.updateSecuritySettings(
+                biometricEnabled = biometricEnabled,
+                graceSeconds = graceSeconds,
+                quickSheetRequireAuth = quickSheetRequireAuth,
+                flagSecureEnabled = flagSecureEnabled
+            )
+        }
+    }
+
+    fun setDashboardCards(cards: List<DashboardCardType>) {
+        viewModelScope.launch {
+            preferencesRepository.setDashboardCards(cards)
+        }
+    }
+
+    fun updateLlmSettings(
+        enabled: Boolean,
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        onlyForUnknown: Boolean
+    ) {
+        viewModelScope.launch {
+            preferencesRepository.updateLlmSettings(enabled, baseUrl, apiKey, model, onlyForUnknown)
+        }
+    }
+
+    fun setCloudSyncEndpoint(endpoint: String) {
+        viewModelScope.launch {
+            preferencesRepository.setCloudSyncEndpoint(endpoint)
+        }
+    }
+}

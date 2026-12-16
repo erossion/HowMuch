@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">HowMuch</string>
+    <string name="accessibility_service_description">仅用于识别微信、支付宝、云闪付的支付成功界面以补全无系统通知的自动记账（严格白名单、低功耗节流）。</string>
+    <string name="notification_listener_label">HowMuch 自动记账通知监听</string>
+</resources>

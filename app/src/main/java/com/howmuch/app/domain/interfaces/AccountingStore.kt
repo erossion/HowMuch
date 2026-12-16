@@ -1,0 +1,69 @@
+package com.howmuch.app.domain.interfaces
+
+import com.howmuch.app.data.local.entity.AccountEntity
+import com.howmuch.app.data.local.entity.BalanceCalibrationLogEntity
+import com.howmuch.app.data.local.entity.BudgetEntity
+import com.howmuch.app.data.local.entity.CategoryEntity
+import com.howmuch.app.data.local.entity.MerchantCategoryRuleEntity
+import com.howmuch.app.data.local.entity.ParseRuleEntity
+import com.howmuch.app.data.local.entity.RawEventEntity
+import com.howmuch.app.data.local.entity.TagEntity
+import com.howmuch.app.data.local.entity.TransactionEntity
+import com.howmuch.app.data.local.entity.TransactionTagCrossRef
+import com.howmuch.app.domain.model.TransactionType
+
+interface AccountingStore {
+    suspend fun getAccounts(): List<AccountEntity>
+    suspend fun getAccountById(id: String): AccountEntity?
+    suspend fun findAccountByLast4(last4: String): AccountEntity?
+    suspend fun upsertAccount(account: AccountEntity)
+
+    suspend fun getCategories(): List<CategoryEntity>
+    suspend fun getCategoriesByType(type: TransactionType): List<CategoryEntity>
+    suspend fun getCategoryById(id: String): CategoryEntity?
+    suspend fun upsertCategory(category: CategoryEntity)
+
+    suspend fun getTags(): List<TagEntity>
+    suspend fun upsertTag(tag: TagEntity)
+    suspend fun getTagIdsForTransaction(txId: String): List<String>
+    suspend fun addTagToTransaction(txId: String, tagId: String)
+    suspend fun setTransactionTags(txId: String, tagIds: List<String>)
+    suspend fun getAllTagCrossRefs(): List<TransactionTagCrossRef>
+
+    suspend fun getAllTransactions(): List<TransactionEntity>
+    suspend fun getTransactionById(id: String): TransactionEntity?
+    suspend fun getTransactionsInRange(startMs: Long, endMs: Long): List<TransactionEntity>
+    suspend fun getRelatedTransactions(relatedId: String): List<TransactionEntity>
+    suspend fun upsertTransaction(transaction: TransactionEntity)
+
+    suspend fun findRecentRawEventByFingerprint(fingerprint: String, sinceMs: Long): RawEventEntity?
+    suspend fun getRawEventsForTransaction(txId: String): List<RawEventEntity>
+    suspend fun upsertRawEvent(event: RawEventEntity)
+
+    suspend fun getMerchantRules(): List<MerchantCategoryRuleEntity>
+    suspend fun findMerchantRule(keyword: String, type: TransactionType): MerchantCategoryRuleEntity?
+    suspend fun upsertMerchantRule(rule: MerchantCategoryRuleEntity)
+
+    suspend fun getBudgets(): List<BudgetEntity>
+    suspend fun upsertBudget(budget: BudgetEntity)
+
+    suspend fun getEnabledParseRules(): List<ParseRuleEntity>
+    suspend fun getAllParseRules(): List<ParseRuleEntity>
+    suspend fun upsertParseRule(rule: ParseRuleEntity)
+
+    suspend fun getCalibrationLogs(): List<BalanceCalibrationLogEntity>
+    suspend fun upsertCalibrationLog(log: BalanceCalibrationLogEntity)
+
+    suspend fun restoreSnapshot(
+        accounts: List<AccountEntity>,
+        categories: List<CategoryEntity>,
+        tags: List<TagEntity>,
+        tagRefs: List<TransactionTagCrossRef>,
+        transactions: List<TransactionEntity>,
+        rawEvents: List<RawEventEntity>,
+        budgets: List<BudgetEntity>,
+        parseRules: List<ParseRuleEntity>,
+        merchantRules: List<MerchantCategoryRuleEntity>,
+        calibrationLogs: List<BalanceCalibrationLogEntity>
+    )
+}

@@ -1,0 +1,211 @@
+package com.howmuch.app.data.repository
+
+import androidx.room.withTransaction
+import com.howmuch.app.data.local.DatabaseSeeder
+import com.howmuch.app.data.local.HowMuchDatabase
+import com.howmuch.app.data.local.entity.AccountEntity
+import com.howmuch.app.data.local.entity.BalanceCalibrationLogEntity
+import com.howmuch.app.data.local.entity.BudgetEntity
+import com.howmuch.app.data.local.entity.CategoryEntity
+import com.howmuch.app.data.local.entity.MerchantCategoryRuleEntity
+import com.howmuch.app.data.local.entity.ParseRuleEntity
+import com.howmuch.app.data.local.entity.RawEventEntity
+import com.howmuch.app.data.local.entity.TagEntity
+import com.howmuch.app.data.local.entity.TransactionEntity
+import com.howmuch.app.data.local.entity.TransactionTagCrossRef
+import com.howmuch.app.domain.interfaces.AccountingStore
+import com.howmuch.app.domain.model.TransactionType
+import kotlinx.coroutines.flow.Flow
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class RoomAccountingStore @Inject constructor(
+    private val db: HowMuchDatabase,
+    private val seeder: DatabaseSeeder
+) : AccountingStore {
+
+    fun observeAccounts(): Flow<List<AccountEntity>> = db.accountDao().observeActive()
+    fun observeCategories(): Flow<List<CategoryEntity>> = db.categoryDao().observeAll()
+    fun observeTags(): Flow<List<TagEntity>> = db.tagDao().observeAll()
+    fun observeTagCrossRefs(): Flow<List<TransactionTagCrossRef>> = db.tagDao().observeAllCrossRefs()
+    fun observeTransactions(): Flow<List<TransactionEntity>> = db.transactionDao().observeAll()
+    fun observeRawEvents(): Flow<List<RawEventEntity>> = db.rawEventDao().observeRecent(200)
+    fun observeBudgets(): Flow<List<BudgetEntity>> = db.budgetDao().observeAll()
+    fun observeParseRules(): Flow<List<ParseRuleEntity>> = db.parseRuleDao().observeAll()
+    fun observeCalibrationLogs(): Flow<List<BalanceCalibrationLogEntity>> = db.balanceCalibrationDao().observeAll()
+
+    override suspend fun getAccounts(): List<AccountEntity> {
+        seeder.ensureSeeded()
+        return db.accountDao().getAllActive()
+    }
+
+    override suspend fun getAccountById(id: String): AccountEntity? {
+        seeder.ensureSeeded()
+        return db.accountDao().getById(id)
+    }
+
+    override suspend fun findAccountByLast4(last4: String): AccountEntity? {
+        seeder.ensureSeeded()
+        return db.accountDao().findByLast4(last4)
+    }
+
+    override suspend fun upsertAccount(account: AccountEntity) {
+        seeder.ensureSeeded()
+        db.accountDao().upsert(account)
+    }
+
+    override suspend fun getCategories(): List<CategoryEntity> {
+        seeder.ensureSeeded()
+        return db.categoryDao().getAllActive()
+    }
+
+    override suspend fun getCategoriesByType(type: TransactionType): List<CategoryEntity> {
+        seeder.ensureSeeded()
+        return db.categoryDao().getByType(type)
+    }
+
+    override suspend fun getCategoryById(id: String): CategoryEntity? {
+        seeder.ensureSeeded()
+        return db.categoryDao().getById(id)
+    }
+
+    override suspend fun upsertCategory(category: CategoryEntity) {
+        seeder.ensureSeeded()
+        db.categoryDao().upsert(category)
+    }
+
+    override suspend fun getTags(): List<TagEntity> {
+        seeder.ensureSeeded()
+        return db.tagDao().getAllActive()
+    }
+
+    override suspend fun upsertTag(tag: TagEntity) {
+        seeder.ensureSeeded()
+        db.tagDao().upsertTag(tag)
+    }
+
+    override suspend fun getTagIdsForTransaction(txId: String): List<String> =
+        db.tagDao().getTagIdsForTransaction(txId)
+
+    override suspend fun addTagToTransaction(txId: String, tagId: String) {
+        db.tagDao().addTagToTransaction(TransactionTagCrossRef(txId, tagId))
+    }
+
+    override suspend fun setTransactionTags(txId: String, tagIds: List<String>) {
+        db.withTransaction {
+            db.tagDao().clearTagsForTransaction(txId)
+            tagIds.distinct().forEach { tagId ->
+                db.tagDao().addTagToTransaction(TransactionTagCrossRef(txId, tagId))
+            }
+        }
+    }
+
+    override suspend fun getAllTagCrossRefs(): List<TransactionTagCrossRef> =
+        db.tagDao().getAllCrossRefs()
+
+    override suspend fun getAllTransactions(): List<TransactionEntity> {
+        seeder.ensureSeeded()
+        return db.transactionDao().getAllActive()
+    }
+
+    override suspend fun getTransactionById(id: String): TransactionEntity? {
+        seeder.ensureSeeded()
+        return db.transactionDao().getById(id)
+    }
+
+    override suspend fun getTransactionsInRange(startMs: Long, endMs: Long): List<TransactionEntity> {
+        seeder.ensureSeeded()
+        return db.transactionDao().getInRange(startMs, endMs)
+    }
+
+    override suspend fun getRelatedTransactions(relatedId: String): List<TransactionEntity> =
+        db.transactionDao().getByRelatedId(relatedId)
+
+    override suspend fun upsertTransaction(transaction: TransactionEntity) {
+        seeder.ensureSeeded()
+        db.transactionDao().upsert(transaction)
+    }
+
+    override suspend fun findRecentRawEventByFingerprint(
+        fingerprint: String,
+        sinceMs: Long
+    ): RawEventEntity? = db.rawEventDao().findRecentByFingerprint(fingerprint, sinceMs)
+
+    override suspend fun getRawEventsForTransaction(txId: String): List<RawEventEntity> =
+        db.rawEventDao().getForTransaction(txId)
+
+    override suspend fun upsertRawEvent(event: RawEventEntity) {
+        db.rawEventDao().upsert(event)
+    }
+
+    override suspend fun getMerchantRules(): List<MerchantCategoryRuleEntity> =
+        db.merchantCategoryRuleDao().getAllActive()
+
+    override suspend fun findMerchantRule(
+        keyword: String,
+        type: TransactionType
+    ): MerchantCategoryRuleEntity? = db.merchantCategoryRuleDao().find(keyword, type)
+
+    override suspend fun upsertMerchantRule(rule: MerchantCategoryRuleEntity) {
+        db.merchantCategoryRuleDao().upsert(rule)
+    }
+
+    override suspend fun getBudgets(): List<BudgetEntity> {
+        seeder.ensureSeeded()
+        return db.budgetDao().getAllActive()
+    }
+
+    override suspend fun upsertBudget(budget: BudgetEntity) {
+        seeder.ensureSeeded()
+        db.budgetDao().upsert(budget)
+    }
+
+    override suspend fun getEnabledParseRules(): List<ParseRuleEntity> {
+        seeder.ensureSeeded()
+        return db.parseRuleDao().getEnabledRules()
+    }
+
+    override suspend fun getAllParseRules(): List<ParseRuleEntity> {
+        seeder.ensureSeeded()
+        return db.parseRuleDao().getAllRaw().filter { it.deletedAt == null }
+    }
+
+    override suspend fun upsertParseRule(rule: ParseRuleEntity) {
+        seeder.ensureSeeded()
+        db.parseRuleDao().upsert(rule)
+    }
+
+    override suspend fun getCalibrationLogs(): List<BalanceCalibrationLogEntity> =
+        db.balanceCalibrationDao().getAllRaw().filter { it.deletedAt == null }
+
+    override suspend fun upsertCalibrationLog(log: BalanceCalibrationLogEntity) {
+        db.balanceCalibrationDao().upsert(log)
+    }
+
+    override suspend fun restoreSnapshot(
+        accounts: List<AccountEntity>,
+        categories: List<CategoryEntity>,
+        tags: List<TagEntity>,
+        tagRefs: List<TransactionTagCrossRef>,
+        transactions: List<TransactionEntity>,
+        rawEvents: List<RawEventEntity>,
+        budgets: List<BudgetEntity>,
+        parseRules: List<ParseRuleEntity>,
+        merchantRules: List<MerchantCategoryRuleEntity>,
+        calibrationLogs: List<BalanceCalibrationLogEntity>
+    ) {
+        db.withTransaction {
+            db.accountDao().upsertAll(accounts)
+            db.categoryDao().upsertAll(categories)
+            db.tagDao().upsertAllTags(tags)
+            db.tagDao().upsertAllCrossRefs(tagRefs)
+            db.transactionDao().upsertAll(transactions)
+            db.rawEventDao().upsertAll(rawEvents)
+            db.budgetDao().upsertAll(budgets)
+            db.parseRuleDao().upsertAll(parseRules)
+            db.merchantCategoryRuleDao().upsertAll(merchantRules)
+            db.balanceCalibrationDao().upsertAll(calibrationLogs)
+        }
+    }
+}

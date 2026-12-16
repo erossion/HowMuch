@@ -1,0 +1,332 @@
+package com.howmuch.app.ui
+
+import android.content.Intent
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.fragment.app.FragmentActivity
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import com.howmuch.app.data.local.entity.TransactionEntity
+import com.howmuch.app.service.NotificationHubManager
+import com.howmuch.app.ui.components.AddTransactionSheet
+import com.howmuch.app.ui.screens.AccountsScreen
+import com.howmuch.app.ui.screens.HomeScreen
+import com.howmuch.app.ui.screens.LedgerFilter
+import com.howmuch.app.ui.screens.LedgerScreen
+import com.howmuch.app.ui.screens.StatsScreen
+import com.howmuch.app.ui.screens.TransactionDetailSheet
+import com.howmuch.app.ui.security.AppLockManager
+import com.howmuch.app.ui.security.BackgroundPrivacyShield
+import com.howmuch.app.ui.security.BiometricHelper
+import com.howmuch.app.ui.security.LockScreenGate
+import com.howmuch.app.ui.settings.SettingsFlowHost
+import com.howmuch.app.ui.theme.HowMuchTheme
+import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+private enum class MainTab(val label: String) {
+    HOME("首页"),
+    LEDGER("流水"),
+    STATS("统计"),
+    ACCOUNTS("账户")
+}
+
+@AndroidEntryPoint
+class MainActivity : FragmentActivity() {
+
+    @Inject lateinit var appLockManager: AppLockManager
+
+    private var deepLinkTxId = mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handleIntent(intent)
+        lifecycleScope.launch {
+            appLockManager.evaluateInitialLaunch()
+        }
+
+        setContent {
+            HowMuchTheme {
+                val viewModel: MainViewModel = hiltViewModel()
+                val state by viewModel.uiState.collectAsStateWithLifecycle()
+                val isLocked by appLockManager.isLocked.collectAsStateWithLifecycle()
+                val showBackgroundShield by appLockManager.showBackgroundShield.collectAsStateWithLifecycle()
+
+                LaunchedEffect(state.settings.flagSecureEnabled) {
+                    if (state.settings.flagSecureEnabled) {
+                        window.setFlags(
+                            WindowManager.LayoutParams.FLAG_SECURE,
+                            WindowManager.LayoutParams.FLAG_SECURE
+                        )
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                }
+
+                LaunchedEffect(isLocked, state.settings.biometricLockEnabled) {
+                    if (isLocked && state.settings.biometricLockEnabled && BiometricHelper.canAuthenticate(this@MainActivity)) {
+                        BiometricHelper.prompt(
+                            activity = this@MainActivity,
+                            lockManager = appLockManager,
+                            onSuccess = {}
+                        )
+                    }
+                }
+
+                Box(modifier = Modifier.fillMaxSize()) {
+                    HowMuchMainShell(
+                        state = state,
+                        viewModel = viewModel,
+                        appLockManager = appLockManager,
+                        activity = this@MainActivity,
+                        deepLinkTxId = deepLinkTxId.value,
+                        onClearDeepLink = { deepLinkTxId.value = null }
+                    )
+
+                    if (isLocked) {
+                        LockScreenGate(
+                            onRequestUnlock = {
+                                if (BiometricHelper.canAuthenticate(this@MainActivity)) {
+                                    BiometricHelper.prompt(
+                                        activity = this@MainActivity,
+                                        lockManager = appLockManager,
+                                        onSuccess = {}
+                                    )
+                                } else {
+                                    appLockManager.unlock()
+                                }
+                            }
+                        )
+                    } else if (showBackgroundShield && !state.settings.flagSecureEnabled) {
+                        BackgroundPrivacyShield()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        val txId = intent?.getStringExtra(NotificationHubManager.EXTRA_TX_ID)
+        if (!txId.isNullOrBlank()) {
+            deepLinkTxId.value = txId
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        lifecycleScope.launch { appLockManager.onPauseOrBackground() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        lifecycleScope.launch { appLockManager.onResumeForeground() }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HowMuchMainShell(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    appLockManager: AppLockManager,
+    activity: FragmentActivity,
+    deepLinkTxId: String?,
+    onClearDeepLink: () -> Unit
+) {
+    var activeTab by remember { mutableStateOf(MainTab.HOME) }
+    var showSettings by remember { mutableStateOf(false) }
+    var showAddSheet by remember { mutableStateOf(false) }
+    var selectedTx by remember { mutableStateOf<TransactionEntity?>(null) }
+    var ledgerInitialFilter by remember { mutableStateOf(LedgerFilter.ALL) }
+
+    LaunchedEffect(deepLinkTxId, state.transactions) {
+        if (!deepLinkTxId.isNullOrBlank()) {
+            val found = state.transactions.firstOrNull { it.id == deepLinkTxId }
+            if (found != null) {
+                selectedTx = found
+                onClearDeepLink()
+            }
+        }
+    }
+
+    if (showSettings) {
+        SettingsFlowHost(
+            state = state,
+            viewModel = viewModel,
+            appLockManager = appLockManager,
+            activity = activity,
+            onCloseSettings = { showSettings = false }
+        )
+        return
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("HowMuch") },
+                actions = {
+                    IconButton(onClick = { showSettings = true }) {
+                        Icon(Icons.Default.Settings, contentDescription = "设置与运维")
+                    }
+                }
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(onClick = { showAddSheet = true }) {
+                Icon(Icons.Default.Add, contentDescription = "手动记一笔")
+            }
+        },
+        bottomBar = {
+            NavigationBar {
+                MainTab.entries.forEach { tab ->
+                    val icon = when (tab) {
+                        MainTab.HOME -> Icons.Default.Home
+                        MainTab.LEDGER -> Icons.Default.ReceiptLong
+                        MainTab.STATS -> Icons.Default.BarChart
+                        MainTab.ACCOUNTS -> Icons.Default.AccountBalanceWallet
+                    }
+                    NavigationBarItem(
+                        selected = activeTab == tab,
+                        onClick = {
+                            if (tab == MainTab.LEDGER) ledgerInitialFilter = LedgerFilter.ALL
+                            activeTab = tab
+                        },
+                        icon = { Icon(icon, contentDescription = tab.label) },
+                        label = { Text(tab.label) }
+                    )
+                }
+            }
+        }
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            when (activeTab) {
+                MainTab.HOME -> HomeScreen(
+                    state = state,
+                    onOpenPendingFilter = {
+                        ledgerInitialFilter = LedgerFilter.PENDING
+                        activeTab = MainTab.LEDGER
+                    },
+                    onOpenTransaction = { selectedTx = it },
+                    onSetNotificationMode = { viewModel.setNotificationMode(it) },
+                    onSaveDashboardCards = { viewModel.setDashboardCards(it) },
+                    onClearAutoTag = { viewModel.setActiveAutoTag(null) },
+                    onOpenStats = { activeTab = MainTab.STATS },
+                    onOpenAccounts = { activeTab = MainTab.ACCOUNTS }
+                )
+
+                MainTab.LEDGER -> LedgerScreen(
+                    state = state,
+                    initialFilter = ledgerInitialFilter,
+                    onOpenTransaction = { selectedTx = it },
+                    onBatchCategorize = { ids, catId -> viewModel.batchCategorize(ids, catId) },
+                    onManualMerge = { p, s -> viewModel.mergeTransactionsManually(p, s) }
+                )
+
+                MainTab.STATS -> StatsScreen(
+                    state = state,
+                    onChangeCycleOffset = { viewModel.setCycleOffset(it) },
+                    onSetCycleStartDay = { viewModel.setBudgetCycleStartDay(it) },
+                    onUpsertBudget = { viewModel.upsertBudget(it) },
+                    onDeleteBudget = { viewModel.deleteBudget(it) }
+                )
+
+                MainTab.ACCOUNTS -> AccountsScreen(
+                    state = state,
+                    onUpsertAccount = { viewModel.upsertAccount(it) },
+                    onRepayCreditCard = { fromId, cardId, amt, note ->
+                        viewModel.repayCreditCard(fromId, cardId, amt, note)
+                    },
+                    onResolveCalibrationLog = { viewModel.resolveCalibrationLog(it) }
+                )
+            }
+        }
+    }
+
+    if (showAddSheet) {
+        AddTransactionSheet(
+            accounts = state.accounts,
+            categories = state.categories,
+            tags = state.tags,
+            activeAutoTagId = state.settings.activeAutoTagId,
+            onDismiss = { showAddSheet = false },
+            onSave = { type, title, origCents, cur, rate, accId, targetId, catId, tagIds, note ->
+                viewModel.addManualTransaction(
+                    type = type,
+                    title = title,
+                    originalAmountCents = origCents,
+                    originalCurrency = cur,
+                    exchangeRate = rate,
+                    accountId = accId,
+                    targetAccountId = targetId,
+                    categoryId = catId,
+                    tagIds = tagIds,
+                    userNote = note
+                )
+                showAddSheet = false
+            }
+        )
+    }
+
+    selectedTx?.let { tx ->
+        TransactionDetailSheet(
+            tx = tx,
+            state = state,
+            loadRawEvents = { viewModel.getRawEventsForTransaction(it) },
+            onDismiss = { selectedTx = null },
+            onSave = { newType, newTitle, newCatId, newAccId, newTargetId, newNote, newTagIds, learn ->
+                viewModel.updateTransactionDetails(
+                    txId = tx.id,
+                    newType = newType,
+                    newTitle = newTitle,
+                    newCategoryId = newCatId,
+                    newAccountId = newAccId,
+                    newTargetAccountId = newTargetId,
+                    newUserNote = newNote,
+                    newTagIds = newTagIds,
+                    learnMerchant = learn
+                )
+            },
+            onConfirmPending = { viewModel.confirmPendingTransaction(tx.id) },
+            onSplit = { viewModel.splitMergedTransaction(tx.id) },
+            onDelete = { viewModel.deleteTransaction(tx.id) }
+        )
+    }
+}

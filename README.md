@@ -1,0 +1,67 @@
+# HowMuch 自动记账 App (Android)
+
+专为个人自用打造的全自动离线优先记账 App，针对 **vivo iQOO 15 / OriginOS 7** 深度适配，覆盖 **中国工商银行、招商银行、微信支付、支付宝、云闪付及银行短信**。
+
+## 核心特性
+
+1. **三保险低功耗采集（方案 C）**
+   - **通知监听 (`NotificationListenerService`)**：近 0 耗电事件驱动，读取工行、招行、云闪付、支付宝、微信及短信通知；先完整落库再按 App 独立开关清理冗余通知（群聊通知保护）。
+   - **短信直读 (`SmsBroadcastReceiver`)**：防止 OriginOS 锁屏脱敏或长短信截断。
+   - **白名单无障碍 (`PaymentAccessibilityService`)**：系统级锁死仅 `微信 / 支付宝 / 云闪付` 3 个 App（绝不触碰银行 App 界面），节流抓取支付成功页，补全零钱/花呗无通知场景。
+   - **账单导入对账**：内置纯本地微信（`.xlsx`/`.csv`）与支付宝（`.csv`，自动识别 GB18030/UTF-8）账单解析与去重对账，查漏补缺。
+
+2. **四维跨渠道智能合并与可读性账务**
+   - **防误合原则**：同数据源永不互合（连续买两杯 ¥9.9 咖啡稳稳记两笔）。
+   - **两阶段融合**：实时防抖合并（默认 15 秒）+ 延迟回溯补全（默认 5 分钟内不重复扣款、不二次弹通知）。
+   - **微信提现手续费自动拆账**：提现 ¥1,000 到账 ¥999 自动拆分为「微信零钱提现 ¥999（内部转账）」+ 关联「微信提现手续费 ¥1（支出）」。
+   - **严格区分收支**：支出（红 `-¥`）与收入（绿 `+¥`）在数据模型、分类体系、流水日汇总、统计图表、预算核算与通知规则中完全分离；每笔均生成清晰易读的系统审计 `autoNote`，绝不覆盖手写 `userNote`。
+   - **余额自动校准 / 信用卡周期 / 退款自动冲销**：自动提取银行余额并记录差异日志；支持账单日/还款日与还款合并；30 天内退款自动关联原支出并在报表/预算按净支出扣除。
+
+3. **三模式通知聚合与降噪**
+   - 随时一键切换：**单笔合并** / **周期汇总（支持定时 + 满 N 笔双触发）** / **智能混合（4 个独立触发开关 + 可调支出阈值）**。
+   - 通知栏自带 `改分类/备注` 轻量半屏浮窗、`标为转账`、`忽略` 快捷操作。
+
+4. **安全隐私与扩展接口**
+   - `BiometricPrompt` 原生指纹/面容解锁 + 可配置 `LockGracePeriodPolicy` 切回前台宽限期。
+   - 默认方案 A 切后台隐私遮罩（前台可自由截屏）+ 独立 `FLAG_SECURE` 禁截屏开关。
+   - 预留 **LLM API 分类器 (`CategoryClassifier`)** 与 **云端同步 (`SyncProvider`)** 接口。
+
+---
+
+## iQOO 15 / OriginOS 7 首次配置指南
+
+1. 打开 `HowMuch → 右上角设置 → OriginOS 7 权限与保活体检`：
+   - 开启 **通知使用权**、**短信权限**、**发送通知权限**。
+   - 如需微信零钱/花呗付款全自动识别，开启 **无障碍服务**。
+   - 点击加入 **电池优化白名单**，并在手机「i管家 → 自启动」中允许 HowMuch 自启动。
+2. 在 `通知聚合与降噪设置` 中点击一键跳转 **工行 / 招行 / 云闪付通知设置**，将原 App 动账通知渠道设为“静默/无声”，把提示音交给 HowMuch 统一提醒。
+3. 如开启了 OriginOS 自带「系统应用锁」，建议关闭 HowMuch 内部的生物识别锁以避免重复弹出指纹。
+
+---
+
+## GitHub Actions 自动构建与固定签名（强烈建议配置）
+
+仓库已内置 [`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml)，推送代码或打 Tag（如 `v1.0.0`）会自动生成 Debug 与 Release APK。
+
+为保证以后在 iQOO 15 上每次都能**直接覆盖安装新版而不丢失本地账本数据**，建议在本机生成一次固定签名密钥并添加到 GitHub 仓库的 **Settings → Secrets and variables → Actions**：
+
+```bash
+keytool -genkey -v -keystore howmuch-release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias howmuch
+base64 -w0 howmuch-release.jks
+```
+
+添加以下 4 个 Secrets 后即可自动用固定密钥签名发布：
+- `KEYSTORE_BASE64`
+- `KEYSTORE_PASSWORD`
+- `KEY_ALIAS`
+- `KEY_PASSWORD`
+
+---
+
+## 本地构建与测试
+
+```bash
+./gradlew testDebugUnitTest
+./gradlew assembleDebug
+./gradlew assembleRelease
+```
