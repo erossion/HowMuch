@@ -37,6 +37,21 @@ class LedgerSearchTest {
         assertTrue(result(query.copy(max="19.99")).rows.isEmpty())
         assertNull(cents("0.001"))
     }
+    @Test fun repeatedSearchKeepsExactIdsAndCaseInsensitiveFreeTextSeparate() {
+        val evidence = SourceEvidence("CMB_APP", "CMB", "Bank-7", a.occurredAt, 2000, "Cafe虹", "5678", "支付宝")
+        val enriched = a.copy(evidence = listOf(evidence))
+        val ledger = LedgerIndex(listOf(enriched,b),listOf(card),emptyList(),emptyList(),emptyMap(),emptySet())
+        fun find(text: String) = ledger.search(LedgerQuery(text = text), today, 15).rows.map { it.id }
+        repeat(2) {
+            assertEquals(listOf("A"),find("支付宝 商户甲 cafe虹 bank-7"))
+            assertEquals(listOf("A"),find("单号=Bank-7 尾号=5678 金额=20.00"))
+            assertTrue(find("单号=bank-7").isEmpty())
+            assertTrue(find("单号=").isEmpty())
+            assertTrue(find("尾号=").isEmpty())
+            assertTrue(find("金额=0.001").isEmpty())
+            assertTrue(find("商户甲商户甲").isEmpty())
+        }
+    }
     @Test fun minutePrecisionAndCsvSafety() {
         val q=LedgerQuery(LedgerPeriod.CUSTOM,from="2026-12-01 00:00",to="2026-12-01 00:00")
         assertEquals("B",result(q).rows.single().id)

@@ -114,11 +114,55 @@ class LedgerIndex(
     private val sourceNames = DataSource.entries.associate { it.name to it.displayName }
     private val textById = java.util.concurrent.ConcurrentHashMap<String,String>()
 
+    // Only materialise text for a free-text query. The index belongs to one immutable UI snapshot.
+    private fun searchableText(tx: TransactionEntity) = textById.getOrPut(tx.id) {
+        buildString {
+            fun field(value: String?) {
+                if (!value.isNullOrEmpty()) append(value).append('\u0000')
+            }
+            fun account(id: String?) {
+                val item = accountMap[id] ?: return
+                field(item.name)
+                field(item.institution)
+                field(item.cardLast4)
+            }
+            field(tx.title)
+            field(tx.merchant)
+            field(tx.userNote)
+            field(tx.autoNote)
+            field(tx.channel)
+            field(categoryMap[tx.categoryId]?.name)
+            field(tx.externalOrderNo)
+            account(tx.accountId)
+            account(tx.targetAccountId)
+            refs[tx.id]?.forEach { field(tagMap[it]?.name) }
+            tx.evidence.forEach {
+                field(it.order)
+                field(it.last4)
+                field(it.merchant)
+            }
+            tx.mergedSources.split(",").forEach { field(sourceNames[it.trim()]) }
+        }
+    }
+
     fun search(query: LedgerQuery, today: LocalDate, budgetDay: Int): LedgerResult {
         val all = query.text.isNotBlank() && query.searchAll
         val range = if (all) LedgerQuery(LedgerPeriod.ALL).range(today,budgetDay) else query.range(today,budgetDay)
         val minute = !all && query.period == LedgerPeriod.CUSTOM && maxOf(query.from.length, query.to.length) > 10
-        val tokens = query.text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        val amounts = mutableListOf<Long?>()
+        val cards = mutableListOf<String>()
+        val orders = mutableListOf<String>()
+        val words = mutableListOf<Pair<String, Boolean>>()
+        for (token in query.text.trim().split(Regex("\\s+"))) {
+            when {
+                token.isBlank() -> continue
+                token.startsWith("金额=") -> amounts += cents(token.drop(3))
+                token.startsWith("尾号=") -> cards += token.drop(3)
+                token.startsWith("单号=") -> orders += token.drop(3)
+                // Chinese text and digits can use String.indexOf without Unicode case conversion.
+                else -> words += token to token.any { it.uppercaseChar() != it.lowercaseChar() || it.isSurrogate() }
+            }
+        }
         val min = cents(query.min) ?: 0L
         val max = cents(query.max) ?: Long.MAX_VALUE
         var excluded = 0
@@ -129,9 +173,13 @@ class LedgerIndex(
                 if (tx.occurredAt.ledgerDate() !in range.startMs.ledgerDate()..range.endMs.ledgerDate()) return@filter false
             } else if (tx.occurredAt !in range.startMs..range.endMs) return@filter false
             if ("状态" !in query.groups && tx.status == TransactionStatus.IGNORED) return@filter false
-            val tags = refs[tx.id].orEmpty()
-            val sources = tx.mergedSources.split(",").map { it.trim() }
-            val accounts = listOfNotNull(accountMap[tx.accountId], accountMap[tx.targetAccountId])
+            if (amounts.any { it != tx.baseAmountCents }) return@filter false
+            if (cards.any { card -> card.isEmpty() || (accountMap[tx.accountId]?.cardLast4 != card &&
+                accountMap[tx.targetAccountId]?.cardLast4 != card && tx.evidence.none { it.last4 == card })
+            }) return@filter false
+            if (orders.any { order -> order.isEmpty() || (tx.externalOrderNo != order &&
+                tx.evidence.none { it.order == order })
+            }) return@filter false
             if (!query.groups.all { (key, selected) ->
                 when (key) {
                     "类型" -> tx.type.name in selected
@@ -139,8 +187,8 @@ class LedgerIndex(
                     "账户" -> tx.accountId in selected || tx.targetAccountId in selected
                     "渠道" -> tx.channel in selected
                     "分类" -> tx.categoryId in selected
-                    "标签" -> tags.any { it in selected }
-                    "来源" -> sources.any { it in selected }
+                    "标签" -> refs[tx.id].orEmpty().any { it in selected }
+                    "来源" -> tx.mergedSources.split(",").any { it.trim() in selected }
                     "对账" -> (if (tx.reconciled) "已对账" else "未对账") in selected
                     "退款关联" -> (if (tx.id in allocation) "已关联" else "未关联") in selected
                     "待分类" -> tx.status == TransactionStatus.BOOKED && tx.categoryId in setOf(SeedData.CAT_EXPENSE_UNCATEGORIZED,SeedData.CAT_INCOME_UNCATEGORIZED)
@@ -150,22 +198,9 @@ class LedgerIndex(
                     else -> false
                 }
             }) return@filter false
-            if (tokens.isNotEmpty()) {
-                val orders = listOfNotNull(tx.externalOrderNo) + tx.evidence.mapNotNull { it.order }
-                val cards = accounts.mapNotNull { it.cardLast4 } + tx.evidence.mapNotNull { it.last4 }
-                val fields = textById.getOrPut(tx.id) {
-                    (listOfNotNull(tx.title, tx.merchant, tx.userNote, tx.autoNote, tx.channel, categoryMap[tx.categoryId]?.name) +
-                    accounts.flatMap { listOf(it.name,it.institution) } + tags.mapNotNull { tagMap[it]?.name } + orders + cards +
-                    tx.evidence.mapNotNull { it.merchant } + sources.mapNotNull { sourceNames[it] }).joinToString("\u0000")
-                }
-                if (!tokens.all { token ->
-                    when {
-                        token.startsWith("金额=") -> cents(token.drop(3)) == tx.baseAmountCents
-                        token.startsWith("尾号=") -> token.drop(3) in cards
-                        token.startsWith("单号=") -> token.drop(3) in orders
-                        else -> fields.contains(token,true)
-                    }
-                }) return@filter false
+            if (words.isNotEmpty()) {
+                val fields = searchableText(tx)
+                if (!words.all { (word, ignoreCase) -> fields.contains(word, ignoreCase) }) return@filter false
             }
             if (dateException) excluded++
             !dateException || query.includeUndatedTimes
