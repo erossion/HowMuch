@@ -247,7 +247,8 @@ class NotificationHubManager @Inject constructor(
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setContentIntent(contentPi)
             .setAutoCancel(true)
-            .addAction(0, "改分类/备注", quickCatPi)
+            .setOnlyAlertOnce(true)
+            .addAction(0, "改分类/备注", if (tx.reviewReason != null || tx.type == TransactionType.TRANSFER) contentPi else quickCatPi)
             .addAction(0, "核对账户", contentPi)
             .addAction(0, "忽略", ignorePi)
 

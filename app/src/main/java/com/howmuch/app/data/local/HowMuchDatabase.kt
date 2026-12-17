@@ -26,6 +26,8 @@ import com.howmuch.app.data.local.entity.TransactionTagCrossRef
 @Database(
     entities = [
         AccountEntity::class,
+        com.howmuch.app.data.local.entity.UndoPart::class,
+        com.howmuch.app.data.local.entity.QueuedNotice::class,
         com.howmuch.app.data.local.entity.LedgerEntry::class,
         CategoryEntity::class,
         TagEntity::class,
@@ -37,11 +39,12 @@ import com.howmuch.app.data.local.entity.TransactionTagCrossRef
         MerchantCategoryRuleEntity::class,
         BalanceCalibrationLogEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 @TypeConverters(RoomConverters::class)
 abstract class HowMuchDatabase : RoomDatabase() {
+    abstract fun historyDao(): com.howmuch.app.data.local.dao.HistoryDao
     abstract fun accountDao(): AccountDao
     abstract fun categoryDao(): CategoryDao
     abstract fun tagDao(): TagDao

@@ -20,6 +20,7 @@ import javax.inject.Inject
 @HiltAndroidApp
 class HowMuchApplication : Application(), Configuration.Provider {
 
+    @Inject lateinit var ingestion: com.howmuch.app.service.TransactionIngestionCoordinator
     @Inject lateinit var workerFactory: HiltWorkerFactory
     @Inject lateinit var seeder: DatabaseSeeder
     @Inject lateinit var notificationHubManager: NotificationHubManager
@@ -42,6 +43,7 @@ class HowMuchApplication : Application(), Configuration.Provider {
         }
         appScope.launch {
             seeder.ensureSeeded()
+            ingestion.recoverNotifications()
             summaryAlarmScheduler.scheduleNext()
             listenerHealthScheduler.syncSchedule()
         }

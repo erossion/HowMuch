@@ -25,3 +25,10 @@ val ledgerMigration = object : Migration(1, 2) {
             AND targetAccountId IS NOT NULL AND targetAccountId <> accountId""")
     }
 }
+
+val historyMigration = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE undo_parts (rowKey TEXT NOT NULL PRIMARY KEY, token TEXT NOT NULL, payload TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE notification_queue (transactionId TEXT NOT NULL PRIMARY KEY, version INTEGER NOT NULL, fresh INTEGER NOT NULL)")
+    }
+}

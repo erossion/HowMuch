@@ -34,6 +34,8 @@ data class CoordinatorProcessResult(
 @Singleton
 class TransactionIngestionCoordinator @Inject constructor(
     private val store: AccountingStore,
+    private val database: com.howmuch.app.data.local.HowMuchDatabase,
+    private val optionalClassifier: com.howmuch.app.domain.engine.LlmCategoryClassifier,
     private val parserEngine: RuleParserEngine,
     private val fusionEngine: DeduplicationFusionEngine,
     private val classifier: LocalRuleCategoryClassifier,
@@ -57,7 +59,7 @@ class TransactionIngestionCoordinator @Inject constructor(
         if (parsed == null) {
             val noAmountCue = parserEngine.detectWeChatNoAmountEvent(input)
             if (noAmountCue != null) {
-                val createdPlaceholder = placeholderMutex.withLock {
+                val createdPlaceholder = placeholderMutex.withLock { store.atomic {
                     val recentZeroPending = store.getTransactionsInRange(
                         input.occurredAt - 60_000L,
                         input.occurredAt + 60_000L
@@ -111,7 +113,7 @@ class TransactionIngestionCoordinator @Inject constructor(
                         store.trimOldRawEvents(200)
                         tx
                     }
-                }
+                } }
                 if (createdPlaceholder != null) {
                     notificationHubManager.postWeChatAmountFillPrompt(createdPlaceholder)
                 }
@@ -122,21 +124,47 @@ class TransactionIngestionCoordinator @Inject constructor(
         }
 
         val settings = preferencesRepository.current()
-        val outcome = fusionEngine.ingestParsedEvent(
+        val outcome = store.atomic {
+            val result = fusionEngine.ingestParsedEvent(
             parsed = parsed,
             classifier = classifier,
             realtimeDebounceWindowMs = settings.debounceWindowSeconds * 1000L,
             delayedBackfillWindowMs = settings.delayedBackfillMinutes * 60_000L,
             autoTagId = settings.activeAutoTagId
         )
+            val new = result is IngestionOutcome.Created
+            val tx = when (result) {
+                is IngestionOutcome.Created -> result.transaction
+                is IngestionOutcome.Merged -> result.transaction.takeUnless { result.isDelayedBackfill }
+                else -> null
+            }
+            if (tx != null) {
+                val queue = database.historyDao()
+                queue.enqueue(com.howmuch.app.data.local.entity.QueuedNotice(tx.id,tx.syncVersion,
+                    new || queue.pending(tx.id)?.fresh == true))
+            }
+            result
+        }
         store.trimOldRawEvents(200)
+        if (settings.llmEnabled && outcome is IngestionOutcome.Created) {
+            val tx = outcome.transaction
+            if (tx.status == TransactionStatus.BOOKED && tx.categoryId in setOf(
+                    SeedData.CAT_EXPENSE_UNCATEGORIZED,SeedData.CAT_INCOME_UNCATEGORIZED)) {
+                scope.launch {
+                    val suggestion = optionalClassifier.classify(tx.merchant,"",tx.type,tx.baseAmountCents)
+                    if (suggestion.categoryId != tx.categoryId) store.atomic {
+                        val latest = store.getTransactionById(tx.id)
+                        if (latest == tx) store.upsertTransaction(tx.copy(categoryId=suggestion.categoryId,
+                            syncVersion=tx.syncVersion + 1,updatedAt=System.currentTimeMillis()))
+                    }
+                }
+            }
+        }
 
         when (outcome) {
             is IngestionOutcome.Created -> {
                 scheduleDebouncedNotify(
                     txId = outcome.transaction.id,
-                    isNewTransaction = true,
-                    isDelayedBackfill = false,
                     debounceMs = settings.debounceWindowSeconds * 1000L
                 )
             }
@@ -144,8 +172,6 @@ class TransactionIngestionCoordinator @Inject constructor(
                 if (!outcome.isDelayedBackfill) {
                     scheduleDebouncedNotify(
                         txId = outcome.transaction.id,
-                        isNewTransaction = false,
-                        isDelayedBackfill = false,
                         debounceMs = settings.debounceWindowSeconds * 1000L
                     )
                 }
@@ -156,23 +182,25 @@ class TransactionIngestionCoordinator @Inject constructor(
         return CoordinatorProcessResult(isFinancialEvent = true, outcome = outcome)
     }
 
-    private fun scheduleDebouncedNotify(
-        txId: String,
-        isNewTransaction: Boolean,
-        isDelayedBackfill: Boolean,
-        debounceMs: Long
-    ) {
-        val existingJob = debounceJobs[txId]
-        val preserveNewFlag = isNewTransaction || existingJob != null
-        existingJob?.cancel()
+    suspend fun recoverNotifications() {
+        database.historyDao().pending().forEach { scheduleDebouncedNotify(it.transactionId,1000L) }
+    }
+
+    @Synchronized
+    private fun scheduleDebouncedNotify(txId: String, debounceMs: Long) {
+        debounceJobs.remove(txId)?.cancel()
         val job = scope.launch {
-            delay(debounceMs.coerceAtLeast(1_000L))
-            debounceJobs.remove(txId)
-            notificationHubManager.dispatchAfterDebounce(
-                txId = txId,
-                isNewTransaction = preserveNewFlag,
-                isDelayedBackfill = isDelayedBackfill
-            )
+            delay(debounceMs.coerceAtLeast(1000L))
+            val queue = database.historyDao()
+            val pending = queue.pending(txId) ?: return@launch
+            try {
+                notificationHubManager.dispatchAfterDebounce(txId, pending.fresh, false)
+                queue.delivered(txId, pending.version)
+            } catch (e: SecurityException) {
+                // Keep the pending item for the next application launch after permission recovery.
+            } finally {
+                kotlin.coroutines.coroutineContext[Job]?.let { debounceJobs.remove(txId, it) }
+            }
         }
         debounceJobs[txId] = job
     }

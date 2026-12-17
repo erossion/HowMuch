@@ -9,6 +9,7 @@ import com.howmuch.app.domain.engine.*
 import com.howmuch.app.domain.interfaces.AccountingStore
 import com.howmuch.app.domain.model.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.UUID
@@ -17,7 +18,11 @@ class RoomLedgerTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val name = "room-check-" + UUID.randomUUID() + ".db"
     private fun open() = Room.databaseBuilder(context, HowMuchDatabase::class.java, name)
-        .addMigrations(ledgerMigration).build()
+        .addMigrations(ledgerMigration, historyMigration).build()
+    private suspend fun withDatabase(block: suspend (HowMuchDatabase) -> Unit) {
+        val database = open()
+        try { block(database) } finally { database.close() }
+    }
     private fun store(db: HowMuchDatabase) = RoomAccountingStore(db,DatabaseSeeder(db))
     private val event = ParsedEvent(DataSource.ALIPAY_NOTIFY,"synthetic",TransactionType.EXPENSE,
         originalAmountCents=2000,merchant="商户甲",cardLast4="4321",occurredAt=1768874400000L,
@@ -25,7 +30,7 @@ class RoomLedgerTest {
 
     @Test fun rollbackAndConcurrentRetryAcrossReopen() = runBlocking {
         try {
-            open().use { db ->
+            withDatabase { db ->
                 val s = store(db)
                 val id = SeedData.ACC_CMB_DEBIT
                 s.upsertAccount(s.getAccountById(id)!!.copy(balanceCents=100000,cardLast4="4321"))
@@ -46,7 +51,7 @@ class RoomLedgerTest {
                     DeduplicationFusionEngine(s,AccountingEngine(s)).ingestParsedEvent(event,local)
                 } }.awaitAll()
             }
-            open().use { db ->
+            withDatabase { db ->
                 val s = store(db)
                 val outcome = DeduplicationFusionEngine(s,AccountingEngine(s)).ingestParsedEvent(event,LocalRuleCategoryClassifier(s))
                 assertEquals(IngestionOutcome.DuplicateIgnored,outcome)
@@ -54,6 +59,13 @@ class RoomLedgerTest {
                 assertEquals("A1",tx.evidence.single().order)
                 assertEquals(-2000L,s.entries(tx.id).single().deltaCents)
                 assertEquals(98000L,s.getAccountById(tx.accountId)!!.balanceCents)
+                val token = requireNotNull(s.undoToken().first())
+                AccountingEngine(s).softDeleteTransaction(tx.id)
+                assertTrue(runCatching { s.undo(token) }.isFailure)
+                assertEquals(100000L,s.getAccountById(tx.accountId)!!.balanceCents)
+                s.undo(requireNotNull(s.undoToken().first()))
+                assertEquals(98000L,s.getAccountById(tx.accountId)!!.balanceCents)
+                assertEquals(tx,s.getAllTransactions().single())
             }
         } finally { context.deleteDatabase(name) }
     }
@@ -78,7 +90,7 @@ class RoomLedgerTest {
                     VALUES ('A','default','EXPENSE','BOOKED','A',2000,'CNY',1,2000,'D','','',100,1,0,1,'MANUAL','A',1,1,1)""")
                 db.version = 1
             }
-            open().use { db ->
+            withDatabase { db ->
                 val s = store(db)
                 assertEquals(98000L,s.getAccountById("D")!!.balanceCents)
                 assertEquals(-2000L,s.entries("A").single().deltaCents)

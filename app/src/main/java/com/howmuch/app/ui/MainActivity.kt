@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.ReceiptLong
@@ -189,6 +190,17 @@ private fun HowMuchMainShell(
     deepLinkSettingsPage: SettingsSubPage?,
     onClearDeepLinkSettings: () -> Unit
 ) {
+    val latest by viewModel.lastOperation.collectAsStateWithLifecycle()
+    var undoing by remember { mutableStateOf<String?>(null) }
+    undoing?.let { token ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { undoing = null },
+            title = { Text("撤销最近一次账务操作？") },
+            text = { Text("这会恢复该次操作影响的流水、账户、标签和对账差额。批量操作将整批撤销。仅保留最近一次，若有新记账，本次确认失效。") },
+            confirmButton = { androidx.compose.material3.TextButton(onClick = { viewModel.undo(token); undoing = null }) { Text("确认撤销") } },
+            dismissButton = { androidx.compose.material3.TextButton(onClick = { undoing = null }) { Text("取消") } }
+        )
+    }
     var activeTab by remember { mutableStateOf(MainTab.HOME) }
     var showSettings by remember { mutableStateOf(false) }
     var initialSettingsSubPage by remember { mutableStateOf<SettingsSubPage?>(null) }
@@ -234,6 +246,7 @@ private fun HowMuchMainShell(
             TopAppBar(
                 title = { Text("HowMuch") },
                 actions = {
+                    if (latest != null) IconButton(onClick = { undoing = latest }) { Icon(Icons.Default.Undo, "撤销最近一次账务操作") }
                     IconButton(onClick = {
                         initialSettingsSubPage = null
                         showSettings = true

@@ -119,6 +119,17 @@ class MainViewModel @Inject constructor(
     private val listenerDiagnostics: ListenerDiagnostics
 ) : ViewModel() {
 
+    val lastOperation = store.undoToken().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    fun undo(token: String) {
+        viewModelScope.launch {
+            val message = runCatching {
+                store.undo(token).forEach { notificationHubManager.cancelTransactionNotification(it) }
+                "已撤销最近一次账务操作"
+            }.getOrElse { it.message ?: "未撤销，请核对账本" }
+            android.widget.Toast.makeText(appContext, message, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
     private val cycleOffsetFlow = MutableStateFlow(0)
 
     private val coreCollectionsFlow = combine(

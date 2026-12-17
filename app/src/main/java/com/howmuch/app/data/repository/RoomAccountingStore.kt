@@ -1,6 +1,9 @@
 package com.howmuch.app.data.repository
 
 import androidx.room.withTransaction
+import com.howmuch.app.data.local.entity.PreviousValues
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import com.howmuch.app.data.local.DatabaseSeeder
 import com.howmuch.app.data.local.HowMuchDatabase
 import com.howmuch.app.data.local.entity.AccountEntity
@@ -34,7 +37,22 @@ class RoomAccountingStore @Inject constructor(
     }
     override suspend fun <T> atomic(block: suspend () -> T): T {
         seeder.ensureSeeded()
-        return db.withTransaction { block() }
+        if (coroutineContext[UndoFrame] != null) return block()
+        return db.withTransaction {
+            val frame = UndoFrame(db)
+            val result = withContext(frame) { block() }
+            frame.commit()
+            result
+        }
+    }
+
+    fun undoToken() = db.historyDao().observeToken()
+    suspend fun undo(token: String) = db.withTransaction { db.revertLatest(token) }
+
+    private suspend fun captureTransaction(id: String) {
+        coroutineContext[UndoFrame]?.capture("tx",id) {
+            PreviousValues(id, transaction = getTransactionById(id), tags = getTagIdsForTransaction(id))
+        }
     }
 
     fun observeAccounts(): Flow<List<AccountEntity>> = db.accountDao().observeActive()
@@ -64,6 +82,9 @@ class RoomAccountingStore @Inject constructor(
 
     override suspend fun upsertAccount(account: AccountEntity) {
         seeder.ensureSeeded()
+        coroutineContext[UndoFrame]?.capture("account",account.id) {
+            PreviousValues(account.id, account = getAccountById(account.id))
+        }
         db.accountDao().upsert(account)
     }
 
@@ -101,10 +122,12 @@ class RoomAccountingStore @Inject constructor(
         db.tagDao().getTagIdsForTransaction(txId)
 
     override suspend fun addTagToTransaction(txId: String, tagId: String) {
+        captureTransaction(txId)
         db.tagDao().addTagToTransaction(TransactionTagCrossRef(txId, tagId))
     }
 
     override suspend fun setTransactionTags(txId: String, tagIds: List<String>) {
+        captureTransaction(txId)
         db.withTransaction {
             db.tagDao().clearTagsForTransaction(txId)
             tagIds.distinct().forEach { tagId ->
@@ -136,6 +159,7 @@ class RoomAccountingStore @Inject constructor(
 
     override suspend fun upsertTransaction(transaction: TransactionEntity) {
         seeder.ensureSeeded()
+        captureTransaction(transaction.id)
         db.transactionDao().upsert(transaction)
     }
 
@@ -148,6 +172,10 @@ class RoomAccountingStore @Inject constructor(
         db.rawEventDao().getForTransaction(txId)
 
     override suspend fun upsertRawEvent(event: RawEventEntity) {
+        coroutineContext[UndoFrame]?.capture("raw",event.id) {
+            val raw = db.historyDao().raw(event.id)
+            PreviousValues(event.id,rawOwner=raw?.transactionId,rawExisted=raw != null)
+        }
         db.rawEventDao().upsert(event)
     }
 
@@ -178,6 +206,9 @@ class RoomAccountingStore @Inject constructor(
     ): MerchantCategoryRuleEntity? = db.merchantCategoryRuleDao().find(keyword, type)
 
     override suspend fun upsertMerchantRule(rule: MerchantCategoryRuleEntity) {
+        coroutineContext[UndoFrame]?.capture("rule",rule.id) {
+            PreviousValues(rule.id, rule = findMerchantRule(rule.merchantKeyword,rule.transactionType))
+        }
         db.merchantCategoryRuleDao().upsert(rule)
     }
 
@@ -210,6 +241,9 @@ class RoomAccountingStore @Inject constructor(
         db.balanceCalibrationDao().getAllRaw().filter { it.deletedAt == null }
 
     override suspend fun upsertCalibrationLog(log: BalanceCalibrationLogEntity) {
+        coroutineContext[UndoFrame]?.capture("log",log.id) {
+            PreviousValues(log.id, calibration = getCalibrationLogs().find { it.id == log.id })
+        }
         db.balanceCalibrationDao().upsert(log)
     }
 
@@ -227,6 +261,8 @@ class RoomAccountingStore @Inject constructor(
     ) {
         atomic {
             // Delete and reinsert in ONE transaction. A restore is a full replacement.
+            db.historyDao().clearUndo()
+            db.historyDao().clearQueue()
             db.transactionDao().clearEntries()
             db.transactionDao().clearRefs()
             db.rawEventDao().deleteAllEvents()
