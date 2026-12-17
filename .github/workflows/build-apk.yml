@@ -46,6 +46,33 @@ jobs:
           name: HowMuch-Beta-${{ github.run_number }}
           path: app/build/outputs/apk/beta/*.apk
           if-no-files-found: error
+  room:
+    if: github.ref == 'refs/heads/feat/howmuch-2.0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Allow this runner to use its emulator device
+        run: sudo setfacl -m u:"$(id -un)":rw /dev/kvm
+      - run: ./gradlew assembleBeta assembleBetaAndroidTest
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          arch: x86_64
+          disable-animations: true
+          script: ./gradlew connectedBetaAndroidTest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Room-instrumentation-${{ github.run_number }}
+          path: app/build/reports/androidTests/connected/
   build:
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:

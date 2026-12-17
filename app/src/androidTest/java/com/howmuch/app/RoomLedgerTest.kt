@@ -1,0 +1,90 @@
+package com.howmuch.app
+
+import androidx.room.Room
+import androidx.test.platform.app.InstrumentationRegistry
+import com.howmuch.app.data.local.*
+import com.howmuch.app.data.local.entity.*
+import com.howmuch.app.data.repository.RoomAccountingStore
+import com.howmuch.app.domain.engine.*
+import com.howmuch.app.domain.interfaces.AccountingStore
+import com.howmuch.app.domain.model.*
+import kotlinx.coroutines.*
+import org.junit.Assert.*
+import org.junit.Test
+import java.util.UUID
+
+class RoomLedgerTest {
+    private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val name = "room-check-" + UUID.randomUUID() + ".db"
+    private fun open() = Room.databaseBuilder(context, HowMuchDatabase::class.java, name)
+        .addMigrations(ledgerMigration).build()
+    private fun store(db: HowMuchDatabase) = RoomAccountingStore(db,DatabaseSeeder(db))
+    private val event = ParsedEvent(DataSource.ALIPAY_NOTIFY,"synthetic",TransactionType.EXPENSE,
+        originalAmountCents=2000,merchant="商户甲",cardLast4="4321",occurredAt=1768874400000L,
+        confidence=100,rawTitle="",rawContent="",fingerprint="A",externalOrderNo="A1")
+
+    @Test fun rollbackAndConcurrentRetryAcrossReopen() = runBlocking {
+        try {
+            open().use { db ->
+                val s = store(db)
+                val id = SeedData.ACC_CMB_DEBIT
+                s.upsertAccount(s.getAccountById(id)!!.copy(balanceCents=100000,cardLast4="4321"))
+                val broken = object : AccountingStore by s {
+                    override suspend fun upsertRawEvent(event: RawEventEntity) {
+                        error("fault after posting")
+                    }
+                }
+                val local = LocalRuleCategoryClassifier(s)
+                val failure = runCatching {
+                    DeduplicationFusionEngine(broken,AccountingEngine(broken)).ingestParsedEvent(event,local)
+                }
+                assertEquals("fault after posting",failure.exceptionOrNull()?.message)
+                assertTrue(s.getAllTransactions().isEmpty())
+                assertTrue(s.entriesAfter(id,0).isEmpty())
+                assertEquals(100000L,s.getAccountById(id)!!.balanceCents)
+                (1..4).map { async(Dispatchers.IO) {
+                    DeduplicationFusionEngine(s,AccountingEngine(s)).ingestParsedEvent(event,local)
+                } }.awaitAll()
+            }
+            open().use { db ->
+                val s = store(db)
+                val outcome = DeduplicationFusionEngine(s,AccountingEngine(s)).ingestParsedEvent(event,LocalRuleCategoryClassifier(s))
+                assertEquals(IngestionOutcome.DuplicateIgnored,outcome)
+                val tx = s.getAllTransactions().single()
+                assertEquals("A1",tx.evidence.single().order)
+                assertEquals(-2000L,s.entries(tx.id).single().deltaCents)
+                assertEquals(98000L,s.getAccountById(tx.accountId)!!.balanceCents)
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
+    @Test fun v1UpgradePreservesBalancesAndRebuildsEntries() = runBlocking {
+        try {
+            val input = InstrumentationRegistry.getInstrumentation().context.assets
+                .open("com.howmuch.app.data.local.HowMuchDatabase/1.json").bufferedReader().use { it.readText() }
+            val schema = org.json.JSONObject(input).getJSONObject("database").getJSONArray("entities")
+            context.openOrCreateDatabase(name,0,null).use { db ->
+                for (i in 0 until schema.length()) {
+                    val entity = schema.getJSONObject(i)
+                    val table = entity.getString("tableName")
+                    fun sql(text: String) = db.execSQL(text.replace("\${TABLE_NAME}",table))
+                    sql(entity.getString("createSql"))
+                    val indexes = entity.optJSONArray("indices") ?: continue
+                    for (j in 0 until indexes.length()) sql(indexes.getJSONObject(j).getString("createSql"))
+                }
+                db.execSQL("""INSERT INTO accounts(id,name,type,institution,balanceCents,creditLimitCents,creditUsedCents,currency,isArchived,syncId,createdAt,updatedAt,syncVersion)
+                    VALUES ('D','Test','DEBIT_CARD','Test',98000,0,0,'CNY',0,'D',1,1,1)""")
+                db.execSQL("""INSERT INTO transactions(id,ledgerId,type,status,title,originalAmountCents,originalCurrency,exchangeRate,baseAmountCents,accountId,userNote,autoNote,confidence,occurredAt,reconciled,sourceCount,mergedSources,syncId,createdAt,updatedAt,syncVersion)
+                    VALUES ('A','default','EXPENSE','BOOKED','A',2000,'CNY',1,2000,'D','','',100,1,0,1,'MANUAL','A',1,1,1)""")
+                db.version = 1
+            }
+            open().use { db ->
+                val s = store(db)
+                assertEquals(98000L,s.getAccountById("D")!!.balanceCents)
+                assertEquals(-2000L,s.entries("A").single().deltaCents)
+                AccountingEngine(s).softDeleteTransaction("A")
+                assertEquals(100000L,s.getAccountById("D")!!.balanceCents)
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+}

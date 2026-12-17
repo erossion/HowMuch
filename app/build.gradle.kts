@@ -91,6 +91,9 @@ android {
         }
     }
 
+    testBuildType = "beta"
+    sourceSets.getByName("androidTest").assets.srcDir("schemas")
+
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
@@ -141,6 +144,8 @@ dependencies {
     implementation(libs.pdfbox.android)
     implementation(libs.zip4j)
 
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
 }
