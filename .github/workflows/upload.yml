@@ -1,0 +1,50 @@
+name: Verify and stage signed Beta
+on:
+  push:
+    branches: [dist/howmuch-beta]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify public identity and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$(find . -maxdepth 1 -name 'HowMuch-*.apk' -printf '%f\n')"
+          [[ "$apk" =~ ^HowMuch-[0-9]+\.[0-9]+\.[0-9]+-beta(\.[0-9]+)?\.apk$ ]]
+          test "$(sha256sum "$apk")" = "$(cat SHA256SUMS.txt)"
+          sdk="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          "$sdk/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/cert"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 3245c91a26ab9db2593c33e71f3e6e6e1fe51edb8ed6c7ce1e6c71afb3a1dfb6' "$RUNNER_TEMP/cert"
+          "$sdk/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -F "package: name='com.howmuch.app.beta'" "$RUNNER_TEMP/badging"
+          grep -Fx "application-label:'HowMuch Beta'" "$RUNNER_TEMP/badging"
+          ! grep -q application-debuggable "$RUNNER_TEMP/badging"
+          echo "::notice::Verified fixed Beta signer and $(cat SHA256SUMS.txt)"
+  upload:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Attach verified files only to the matching Beta draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(cat tag.txt)"
+          [[ "$tag" =~ ^beta-[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]
+          gh release view "$tag" --json isDraft,isPrerelease,targetCommitish > "$RUNNER_TEMP/draft"
+          jq -e --arg target "$(cat target.txt)" '.isDraft and .isPrerelease and .targetCommitish == $target' "$RUNNER_TEMP/draft"
+          gh release upload "$tag" HowMuch-*.apk SHA256SUMS.txt
+          echo "::notice::Attached APK and SHA256SUMS.txt to $tag"
