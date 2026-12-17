@@ -16,6 +16,9 @@ import com.howmuch.app.domain.interfaces.SyncResult
 import com.howmuch.app.domain.model.AmountFormatter
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToStream
+import kotlinx.serialization.json.decodeFromStream
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -42,11 +45,19 @@ data class HowMuchBackupSnapshot(
     val calibrationLogs: List<BalanceCalibrationLogEntity>
 )
 
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Singleton
 class LocalEncryptedBackupProvider @Inject constructor(
     private val store: AccountingStore,
-    private val json: Json
+    json: Json
 ) : SyncProvider {
+
+    // Keep the HME1 envelope, schema and required nullable fields readable by older clients.
+    private val portableJson = Json(json) {
+        prettyPrint = false
+        encodeDefaults = false
+        explicitNulls = true
+    }
 
     override val providerName: String = "本地离线加密备份"
     override val isConfigured: Boolean = true
@@ -56,6 +67,8 @@ class LocalEncryptedBackupProvider @Inject constructor(
         private const val SALT_LEN = 16
         private const val IV_LEN = 12
         private const val PBKDF2_ITERATIONS = 65536
+        private const val MAX_BYTES = 32 * 1024 * 1024
+        private const val GCM_TAG_BYTES = 16
     }
 
     private suspend fun currentLedger() = store.atomic {
@@ -85,10 +98,12 @@ class LocalEncryptedBackupProvider @Inject constructor(
     private fun encryptSnapshot(ledger: HowMuchBackupSnapshot, password: String): ByteArray {
         val snapshot = ledger.copy(exportedAt = System.currentTimeMillis())
         validate(snapshot)
-        val plainBytes = json.encodeToString(HowMuchBackupSnapshot.serializer(), snapshot)
-            .toByteArray(Charsets.UTF_8)
-        return encryptAesGcm(plainBytes, password).also {
-            require(it.size <= 32 * 1024 * 1024) { "备份超过此版恢复上限，尚未写入文件" }
+        val plain = BoundedBackupBuffer(MAX_BYTES - MAGIC.size - SALT_LEN - IV_LEN - GCM_TAG_BYTES)
+        try {
+            portableJson.encodeToStream(HowMuchBackupSnapshot.serializer(), snapshot, plain)
+            return encryptAesGcm(plain, password)
+        } finally {
+            plain.erase()
         }
     }
 
@@ -101,7 +116,7 @@ class LocalEncryptedBackupProvider @Inject constructor(
         savePrevious: (suspend (ByteArray) -> Unit)?
     ): SyncResult {
         return runCatching {
-            require(data.size <= 32 * 1024 * 1024)
+            if (data.size > MAX_BYTES) throw BackupTooLarge()
             val isEncrypted = data.size > MAGIC.size + SALT_LEN + IV_LEN &&
                 data.sliceArray(0 until MAGIC.size).contentEquals(MAGIC)
             require(isEncrypted) { "仅支持加密备份。请使用原版先导出加密文件" }
@@ -109,10 +124,11 @@ class LocalEncryptedBackupProvider @Inject constructor(
             // Compare every exported table, including changes without an undo token.
             val before = currentLedger()
             val plainBytes = decryptAesGcm(data, password)
-            val snapshot = json.decodeFromString(
-                HowMuchBackupSnapshot.serializer(),
-                plainBytes.toString(Charsets.UTF_8)
-            )
+            val snapshot = try {
+                portableJson.decodeFromStream(HowMuchBackupSnapshot.serializer(), plainBytes.inputStream())
+            } finally {
+                plainBytes.fill(0)
+            }
             validate(snapshot)
             preflight(snapshot)
             store.atomic {
@@ -129,8 +145,11 @@ class LocalEncryptedBackupProvider @Inject constructor(
             if (err is kotlinx.coroutines.CancellationException) throw err
             SyncResult(
                 success = false,
-                message = if (err is LedgerChangedDuringRestore) "预检期间账本已更新。已保留新流水，请核对后再恢复。"
-                    else "恢复失败，请检查密码、备份内容和剩余空间。当前账本未替换。"
+                message = when (err) {
+                    is LedgerChangedDuringRestore -> "预检期间账本已更新。已保留新流水，请核对后再恢复。"
+                    is BackupTooLarge -> "备份或回退副本超过 32 MiB。当前账本未替换。"
+                    else -> "恢复失败，请检查密码、备份内容和剩余空间。当前账本未替换。"
+                }
             )
         }
     }
@@ -170,20 +189,18 @@ class LocalEncryptedBackupProvider @Inject constructor(
         ledgerCsv(store.getAllTransactions(), store.getAccounts(), store.getCategories())
     }
 
-    private fun encryptAesGcm(plain: ByteArray, password: String): ByteArray {
+    private fun encryptAesGcm(plain: BoundedBackupBuffer, password: String): ByteArray {
         val random = SecureRandom()
         val salt = ByteArray(SALT_LEN).also { random.nextBytes(it) }
         val iv = ByteArray(IV_LEN).also { random.nextBytes(it) }
         val key = deriveKey(password, salt)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
-        val cipherText = cipher.doFinal(plain)
-        return ByteBuffer.allocate(MAGIC.size + SALT_LEN + IV_LEN + cipherText.size)
-            .put(MAGIC)
-            .put(salt)
-            .put(iv)
-            .put(cipherText)
-            .array()
+        val prefix = MAGIC.size + SALT_LEN + IV_LEN
+        val payload = ByteBuffer.allocate(prefix + plain.size() + GCM_TAG_BYTES)
+            .put(MAGIC).put(salt).put(iv).array()
+        check(plain.encryptInto(cipher, payload, prefix) == payload.size - prefix)
+        return payload
     }
 
     private fun decryptAesGcm(payload: ByteArray, password: String): ByteArray {
@@ -193,11 +210,10 @@ class LocalEncryptedBackupProvider @Inject constructor(
         require(magic.contentEquals(MAGIC)) { "无效的加密备份格式" }
         val salt = ByteArray(SALT_LEN).also { buf.get(it) }
         val iv = ByteArray(IV_LEN).also { buf.get(it) }
-        val cipherText = ByteArray(buf.remaining()).also { buf.get(it) }
         val key = deriveKey(password, salt)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-        return cipher.doFinal(cipherText)
+        return cipher.doFinal(payload, buf.position(), buf.remaining())
     }
 
     private fun deriveKey(password: String, salt: ByteArray): SecretKeySpec {
@@ -205,6 +221,28 @@ class LocalEncryptedBackupProvider @Inject constructor(
         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
         val bytes = factory.generateSecret(spec).encoded
         return SecretKeySpec(bytes, "AES")
+    }
+}
+
+internal class BackupTooLarge : IllegalArgumentException("备份超过 32 MiB 上限，未生成新副本")
+
+internal class BoundedBackupBuffer(private val limit: Int) : ByteArrayOutputStream() {
+    override fun write(b: Int) {
+        if (count >= limit) throw BackupTooLarge()
+        super.write(b)
+    }
+
+    override fun write(bytes: ByteArray, off: Int, len: Int) {
+        if (len > limit - count) throw BackupTooLarge()
+        super.write(bytes, off, len)
+    }
+
+    fun encryptInto(cipher: Cipher, destination: ByteArray, offset: Int): Int =
+        cipher.doFinal(buf, 0, count, destination, offset)
+
+    fun erase() {
+        buf.fill(0)
+        reset()
     }
 }
 

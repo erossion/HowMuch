@@ -74,6 +74,37 @@ class BackupArchiveTest {
         assertEquals(concurrent,db.getAccountById(changed.id))
     }
 
+    @Test fun compactSnapshotPreservesDefaultFieldsAndNullableEvidence() = runTest {
+        val appJson = Json { prettyPrint = true; encodeDefaults = true; ignoreUnknownKeys = true }
+        val store = InMemoryAccountingStore()
+        val provider = LocalEncryptedBackupProvider(store, appJson)
+        val tx = com.howmuch.app.data.local.entity.TransactionEntity(
+            id = "portable", title = "商户甲", type = com.howmuch.app.domain.model.TransactionType.EXPENSE,
+            baseAmountCents = 2000, originalAmountCents = 2000, occurredAt = epoch,
+            accountId = store.accounts.keys.first(), createdAt = epoch, updatedAt = epoch + 100,
+            evidence = listOf(com.howmuch.app.data.local.entity.SourceEvidence(
+                "CMB_APP", "CMB", null, epoch, 2000, null, null, null))
+        )
+        store.upsertTransaction(tx)
+        val snapshot = provider.exportSnapshot("synthetic")
+        val fresh = InMemoryAccountingStore()
+        assertTrue(LocalEncryptedBackupProvider(fresh, appJson).importSnapshot(snapshot, "synthetic").success)
+        assertEquals(tx, fresh.transactions.getValue(tx.id))
+        assertEquals(store.accounts, fresh.accounts)
+        assertEquals(store.categories, fresh.categories)
+    }
+
+    @Test fun boundedEncodingRejectsOverflowBeforeAppending() {
+        val out = BoundedBackupBuffer(4)
+        out.write(original, 0, 3)
+        assertThrows(BackupTooLarge::class.java) { out.write(original, 0, 2) }
+        out.write(4)
+        assertThrows(BackupTooLarge::class.java) { out.write(5) }
+        assertArrayEquals(original, out.toByteArray())
+        out.erase()
+        assertEquals(0, out.size())
+    }
+
     private class FakeFolder : BackupDirectory {
         val files = mutableMapOf<String, ByteArray>()
         var lostGrant = false

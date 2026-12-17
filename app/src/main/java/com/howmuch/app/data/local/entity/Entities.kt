@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+
 package com.howmuch.app.data.local.entity
 
 import androidx.room.Entity
@@ -8,13 +10,15 @@ import com.howmuch.app.domain.model.DataSource
 import com.howmuch.app.domain.model.TransactionStatus
 import com.howmuch.app.domain.model.TransactionType
 import com.howmuch.app.domain.model.TransferSubType
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
 import java.util.UUID
 
+// Portable backups may omit static defaults. Never recompute IDs or timestamps on import.
 @Serializable
 @Entity(tableName = "accounts")
 data class AccountEntity(
-    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    @PrimaryKey @EncodeDefault val id: String = UUID.randomUUID().toString(),
     val name: String,
     val type: AccountType,
     val institution: String = "",
@@ -26,9 +30,9 @@ data class AccountEntity(
     val repaymentDay: Int? = null,
     val currency: String = "CNY",
     val isArchived: Boolean = false,
-    val syncId: String = UUID.randomUUID().toString(),
-    val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val syncId: String = UUID.randomUUID().toString(),
+    @EncodeDefault val createdAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val updatedAt: Long = System.currentTimeMillis(),
     val deletedAt: Long? = null,
     val syncVersion: Long = 1L
 )
@@ -36,7 +40,7 @@ data class AccountEntity(
 @Serializable
 @Entity(tableName = "categories")
 data class CategoryEntity(
-    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    @PrimaryKey @EncodeDefault val id: String = UUID.randomUUID().toString(),
     val name: String,
     val type: TransactionType,
     val iconKey: String = "category",
@@ -44,9 +48,9 @@ data class CategoryEntity(
     val sortOrder: Int = 0,
     val isSystem: Boolean = false,
     val isUncategorized: Boolean = false,
-    val syncId: String = UUID.randomUUID().toString(),
-    val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val syncId: String = UUID.randomUUID().toString(),
+    @EncodeDefault val createdAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val updatedAt: Long = System.currentTimeMillis(),
     val deletedAt: Long? = null,
     val syncVersion: Long = 1L
 )
@@ -54,12 +58,12 @@ data class CategoryEntity(
 @Serializable
 @Entity(tableName = "tags")
 data class TagEntity(
-    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    @PrimaryKey @EncodeDefault val id: String = UUID.randomUUID().toString(),
     val name: String,
     val colorHex: String = "#2196F3",
-    val syncId: String = UUID.randomUUID().toString(),
-    val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val syncId: String = UUID.randomUUID().toString(),
+    @EncodeDefault val createdAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val updatedAt: Long = System.currentTimeMillis(),
     val deletedAt: Long? = null,
     val syncVersion: Long = 1L
 )
@@ -87,7 +91,7 @@ data class TransactionTagCrossRef(
     ]
 )
 data class TransactionEntity(
-    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    @PrimaryKey @EncodeDefault val id: String = UUID.randomUUID().toString(),
     val ledgerId: String = "default",
     val channel: String? = null,
     val reviewReason: String? = null,
@@ -117,9 +121,9 @@ data class TransactionEntity(
     val reconciled: Boolean = false,
     val sourceCount: Int = 1,
     val mergedSources: String = "",
-    val syncId: String = UUID.randomUUID().toString(),
-    val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val syncId: String = UUID.randomUUID().toString(),
+    @EncodeDefault val createdAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val updatedAt: Long = System.currentTimeMillis(),
     val deletedAt: Long? = null,
     val syncVersion: Long = 1L
 ) {
@@ -142,7 +146,7 @@ data class TransactionEntity(
     indices = [Index("transactionId"), Index("fingerprint"), Index("occurredAt")]
 )
 data class RawEventEntity(
-    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    @PrimaryKey @EncodeDefault val id: String = UUID.randomUUID().toString(),
     val transactionId: String? = null,
     val source: DataSource,
     val packageName: String,
@@ -158,9 +162,9 @@ data class RawEventEntity(
     val occurredAt: Long,
     val isMerged: Boolean = false,
     val ignoreReason: String? = null,
-    val syncId: String = UUID.randomUUID().toString(),
-    val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val syncId: String = UUID.randomUUID().toString(),
+    @EncodeDefault val createdAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val updatedAt: Long = System.currentTimeMillis(),
     val deletedAt: Long? = null,
     val syncVersion: Long = 1L
 )
@@ -168,16 +172,16 @@ data class RawEventEntity(
 @Serializable
 @Entity(tableName = "budgets")
 data class BudgetEntity(
-    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    @PrimaryKey @EncodeDefault val id: String = UUID.randomUUID().toString(),
     val name: String,
     val categoryId: String? = null,
     val limitCents: Long,
     val alertPercent1: Int = 80,
     val alertPercent2: Int = 100,
     val enabled: Boolean = true,
-    val syncId: String = UUID.randomUUID().toString(),
-    val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val syncId: String = UUID.randomUUID().toString(),
+    @EncodeDefault val createdAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val updatedAt: Long = System.currentTimeMillis(),
     val deletedAt: Long? = null,
     val syncVersion: Long = 1L
 )
@@ -185,7 +189,7 @@ data class BudgetEntity(
 @Serializable
 @Entity(tableName = "parse_rules")
 data class ParseRuleEntity(
-    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    @PrimaryKey @EncodeDefault val id: String = UUID.randomUUID().toString(),
     val name: String,
     val packageName: String,
     val source: DataSource,
@@ -201,9 +205,9 @@ data class ParseRuleEntity(
     val priority: Int = 100,
     val isBuiltIn: Boolean = false,
     val enabled: Boolean = true,
-    val syncId: String = UUID.randomUUID().toString(),
-    val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val syncId: String = UUID.randomUUID().toString(),
+    @EncodeDefault val createdAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val updatedAt: Long = System.currentTimeMillis(),
     val deletedAt: Long? = null,
     val syncVersion: Long = 1L
 )
@@ -214,14 +218,14 @@ data class ParseRuleEntity(
     indices = [Index(value = ["merchantKeyword", "transactionType"], unique = true)]
 )
 data class MerchantCategoryRuleEntity(
-    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    @PrimaryKey @EncodeDefault val id: String = UUID.randomUUID().toString(),
     val merchantKeyword: String,
     val transactionType: TransactionType,
     val categoryId: String,
     val hitCount: Int = 1,
-    val syncId: String = UUID.randomUUID().toString(),
-    val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val syncId: String = UUID.randomUUID().toString(),
+    @EncodeDefault val createdAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val updatedAt: Long = System.currentTimeMillis(),
     val deletedAt: Long? = null,
     val syncVersion: Long = 1L
 )
@@ -232,7 +236,7 @@ data class MerchantCategoryRuleEntity(
     indices = [Index("accountId"), Index("occurredAt")]
 )
 data class BalanceCalibrationLogEntity(
-    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    @PrimaryKey @EncodeDefault val id: String = UUID.randomUUID().toString(),
     val accountId: String,
     val transactionId: String? = null,
     val expectedBalanceCents: Long,
@@ -243,9 +247,9 @@ data class BalanceCalibrationLogEntity(
     val note: String,
     val occurredAt: Long,
     val resolved: Boolean = false,
-    val syncId: String = UUID.randomUUID().toString(),
-    val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val syncId: String = UUID.randomUUID().toString(),
+    @EncodeDefault val createdAt: Long = System.currentTimeMillis(),
+    @EncodeDefault val updatedAt: Long = System.currentTimeMillis(),
     val deletedAt: Long? = null,
     val syncVersion: Long = 1L
 )

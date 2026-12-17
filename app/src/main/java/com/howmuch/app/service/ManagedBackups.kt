@@ -141,23 +141,26 @@ class ManagedBackups @Inject constructor(
             val bytes = provider.exportSnapshot(secret)
             val copy = archive.save(bytes)
             localVerified = true
-            prefs.edit().putLong("local", System.currentTimeMillis()).commit()
+            prefs.edit().putLong("local", System.currentTimeMillis()).apply()
             val destination = tree
             if (destination != null) {
                 val rotated = mirror(destination, copy.name, bytes)
-                prefs.edit().putLong("external", System.currentTimeMillis()).commit()
+                prefs.edit().putLong("external", System.currentTimeMillis()).apply()
                 alert = !rotated
                 if (rotated) "本机及所选目录已回读校验。网盘上传状态由文件服务确认。"
                 else "两处新文件已校验。旧文件未能安全轮换，已保留，请检查目录。"
             } else "本机加密备份已回读校验"
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: BackupTooLarge) {
+            alert = true
+            "账本备份超过 32 MiB。新副本未生成，已有副本继续保留。"
         } catch (_: Exception) {
             alert = true
             if (localVerified) "本机副本已校验。所选目录未能写入或回读，请检查授权和可用空间。"
             else "本机备份失败，请检查设备密钥、账本和可用空间。"
         }
-        prefs.edit().putString("status", result).commit()
+        prefs.edit().putString("status", result).apply()
         if (alert) warn() else notifications.cancel(ALERT_ID)
         return result
     }

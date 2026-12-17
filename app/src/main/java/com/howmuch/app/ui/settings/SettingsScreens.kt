@@ -1671,6 +1671,8 @@ private fun BackupExtensionsPage(
         scope.launch {
             try {
                 statusText = withContext(Dispatchers.IO) { action() }
+            } catch (_: com.howmuch.app.domain.engine.BackupTooLarge) {
+                statusText = "备份超过 32 MiB，未生成有效文件。请保留已有备份。"
             } catch (e: Exception) {
                 statusText = "操作未完成，请核对权限、密码与可用空间。请保留原备份。"
             } finally {
