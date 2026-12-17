@@ -89,15 +89,33 @@ def ledger(label, expected):
 
 
 def incoming(number, body):
-    # GSM SMS-DELIVER from a synthetic sender into the emulator modem. No outbound SMS.
-    digits = number + ("F" if len(number) % 2 else "")
-    address = "".join(digits[i+1]+digits[i] for i in range(0, len(digits), 2))
-    message = body.encode("utf-16-be")
-    require(len(message) <= 140, "Only single-part messages are used")
-    pdu = (f"0004{len(number):02X}81{address}0008" + "62100201000000" +
-           f"{len(message):02X}" + message.hex().upper())
-    result = run("adb", "emu", "sms", "pdu", pdu)
+    # Send through the emulator modem, not an intent targeted at the app.
+    # The console decodes escaped Unicode and generates the GSM header and current time.
+    text = "".join(f"\\u{ord(c):04x}" if not c.isascii() else c for c in body)
+    result = run("adb", "emu", "sms", "send", number, text)
     require("OK" in result, "Emulator rejected incoming SMS: " + result)
+
+
+def radio_status(label):
+    # This runs exclusively on a new, throw-away CI emulator. No message bodies are logged.
+    broadcasts = shell("dumpsys", "activity", "broadcasts", "history")
+    crashes = shell("logcat", "-b", "crash", "-d")
+    radio = shell("logcat", "-b", "radio", "-d")
+    ops = shell("cmd", "appops", "get", BETA, "RECEIVE_SMS")
+    states = {
+        "SIM": shell("getprop", "gsm.sim.state"),
+        "service": shell("getprop", "gsm.network.type"),
+        "SMS_DELIVER": broadcasts.count("android.provider.Telephony.SMS_DELIVER"),
+        "SMS_RECEIVED": broadcasts.count("android.provider.Telephony.SMS_RECEIVED"),
+        "radioSMS": sum("sms" in x.lower() for x in radio.splitlines()),
+        "AppOps": ops[:125].replace("\n", " "),
+        "appCrash": BETA in crashes
+    }
+    print("::notice::" + label + " " + str(states), flush=True)
+    if states["appCrash"]:
+        for line in crashes.splitlines():
+            if "Caused by:" in line or "Exception:" in line or "Error:" in line:
+                print("::notice::" + line[:180], flush=True)
 
 
 def check():
@@ -125,6 +143,11 @@ def check():
             "Beta SMS permission not granted")
     require("android.permission.RECEIVE_SMS: granted=true" not in shell("dumpsys", "package", STABLE),
             "Permission leaked to stable")
+    for _ in range(30):
+        if shell("getprop", "gsm.sim.state").split(",")[0] in ("READY", "LOADED"):
+            break
+        time.sleep(1)
+    radio_status("before sleep")
     shell("input", "keyevent", "KEYCODE_HOME")
     shell("input", "keyevent", "KEYCODE_SLEEP")
     time.sleep(2)
@@ -133,6 +156,7 @@ def check():
     time.sleep(3)
     incoming("95588", "验证码123456，您尾号4321卡支出(模拟商户乙)91.37元。")
     time.sleep(4)
+    radio_status("after modem input")
     shell("input", "keyevent", "KEYCODE_WAKEUP")
     shell("wm", "dismiss-keyguard")
     launch(BETA)
@@ -147,6 +171,7 @@ def check():
     launch(BETA)
     incoming("95588", "您尾号4321卡支出(模拟商户丙)27.46元。")
     time.sleep(5)
+    radio_status("after permission revocation")
     ledger("revoked", ["1 笔 · 待核对 1", "18.23"])
     launch(STABLE)
     ui("stable-again", STABLE, ["流水"])
