@@ -348,8 +348,13 @@ class MainViewModel @Inject constructor(
                 updatedAt = System.currentTimeMillis(),
                 syncVersion = old.syncVersion + 1
             )
-            store.upsertTransaction(updated)
-            accountingEngine.applyBalanceEffect(updated, reverse = false)
+            val other = old.candidateId?.let { store.getTransactionById(it) }
+            val decided = if (other == null) updated else DuplicateDetector.keepBoth(updated,other)
+            store.upsertTransaction(decided)
+            accountingEngine.applyBalanceEffect(decided, reverse = false)
+            if (decided.type == TransactionType.REFUND && decided.relatedTransactionId == null) {
+                accountingEngine.findAndLinkRefundTarget(decided)
+            }
             store.setTransactionTags(updated.id, newTagIds)
             if (old.status == TransactionStatus.PENDING_REVIEW) {
                 notificationHubManager.cancelTransactionNotification(updated.id)
@@ -437,7 +442,13 @@ class MainViewModel @Inject constructor(
 
     fun dismissDuplicateGroup(pairKey: String) {
         viewModelScope.launch {
-            preferencesRepository.addDismissedDuplicatePair(pairKey)
+            store.atomic {
+                val parts = pairKey.split("|")
+                if (parts.size != 2) return@atomic
+                val a = store.getTransactionById(parts.first()) ?: return@atomic
+                val b = store.getTransactionById(parts.last()) ?: return@atomic
+                store.upsertTransaction(DuplicateDetector.keepBoth(a,b))
+            }
         }
     }
 

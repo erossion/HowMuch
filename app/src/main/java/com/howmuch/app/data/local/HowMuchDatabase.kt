@@ -39,7 +39,7 @@ import com.howmuch.app.data.local.entity.TransactionTagCrossRef
         MerchantCategoryRuleEntity::class,
         BalanceCalibrationLogEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 @TypeConverters(RoomConverters::class)

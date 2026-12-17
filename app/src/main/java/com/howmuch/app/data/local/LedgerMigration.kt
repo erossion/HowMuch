@@ -32,3 +32,9 @@ val historyMigration = object : Migration(2, 3) {
         db.execSQL("CREATE TABLE notification_queue (transactionId TEXT NOT NULL PRIMARY KEY, version INTEGER NOT NULL, fresh INTEGER NOT NULL)")
     }
 }
+
+val reviewMigration = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE transactions ADD COLUMN separateDecisions TEXT")
+    }
+}

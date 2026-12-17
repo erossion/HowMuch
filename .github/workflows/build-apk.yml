@@ -68,6 +68,22 @@ jobs:
           arch: x86_64
           disable-animations: true
           script: ./gradlew connectedBetaAndroidTest
+      - name: Verify all device tests actually ran
+        if: always()
+        shell: python
+        run: |
+          import pathlib, xml.etree.ElementTree as ET
+          cases = {}
+          for report in pathlib.Path("app/build/outputs/androidTest-results").rglob("TEST-*.xml"):
+              for case in ET.parse(report).iter("testcase"):
+                  name = case.get("name")
+                  cases[name] = not any(c.tag in ["failure","skipped","error"] for c in case)
+                  if not cases[name]:
+                      print("::error::" + name + " " + str(next(iter(case)).get("message"))[:350])
+          for name in ["calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries"]:
+              if not cases.get(name):
+                  raise RuntimeError("Missing or failing test " + name)
+              print("::notice::Passed " + name)
       - uses: actions/upload-artifact@v4
         if: always()
         with:

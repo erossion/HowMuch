@@ -22,6 +22,20 @@ object DuplicateDetector {
     fun pairKeyFor(id1: String, id2: String): String =
         listOf(id1, id2).sorted().joinToString("|")
 
+    private fun decisionKey(a: TransactionEntity, b: TransactionEntity): String {
+        val values = listOf(a,b).sortedBy { it.id }.map {
+            listOf(it.id,it.type,it.accountId,it.targetAccountId,it.originalCurrency,it.baseAmountCents,
+                it.occurredAt,it.externalOrderNo,it.merchant,it.channel,it.evidence.map { e -> e.order })
+        }
+        return digestOf(values.toString().toByteArray())
+    }
+
+    fun keepBoth(a: TransactionEntity, b: TransactionEntity): TransactionEntity {
+        val previous = a.separateDecisions.orEmpty().split(",").filter { it.isNotEmpty() }
+        return a.copy(separateDecisions = (previous + decisionKey(a,b)).distinct().joinToString(","),
+            syncVersion = a.syncVersion + 1,updatedAt = System.currentTimeMillis())
+    }
+
     fun isSameChinaDay(ts1: Long, ts2: Long): Boolean {
         val c1 = Calendar.getInstance(chinaTz).apply { timeInMillis = ts1 }
         val c2 = Calendar.getInstance(chinaTz).apply { timeInMillis = ts2 }
@@ -64,6 +78,11 @@ object DuplicateDetector {
                     } }) continue
                     val key = pairKeyFor(a.id, b.id)
                     if (key in dismissedPairKeys) continue
+                    if (a.separateDecisions != null || b.separateDecisions != null) {
+                        val decision = decisionKey(a,b)
+                        if (decision in a.separateDecisions.orEmpty().split(",") ||
+                            decision in b.separateDecisions.orEmpty().split(",")) continue
+                    }
                     if (a.relatedTransactionId == b.id || b.relatedTransactionId == a.id) continue
 
                     val dateOnlyA = isLikelyDateOnly(a)

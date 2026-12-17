@@ -44,6 +44,9 @@ import com.howmuch.app.ui.components.AddTransactionSheet
 import com.howmuch.app.ui.screens.AccountsScreen
 import com.howmuch.app.ui.screens.HomeScreen
 import com.howmuch.app.ui.screens.LedgerFilter
+import com.howmuch.app.domain.engine.LedgerQuery
+import com.howmuch.app.domain.engine.LedgerPeriod
+import com.howmuch.app.domain.engine.ledgerDate
 import com.howmuch.app.ui.screens.LedgerScreen
 import com.howmuch.app.ui.screens.StatsScreen
 import com.howmuch.app.ui.screens.TransactionDetailSheet
@@ -201,7 +204,10 @@ private fun HowMuchMainShell(
             dismissButton = { androidx.compose.material3.TextButton(onClick = { undoing = null }) { Text("取消") } }
         )
     }
-    var activeTab by remember { mutableStateOf(MainTab.HOME) }
+    var ledgerQuery by remember { mutableStateOf<LedgerQuery?>(null) }
+    var visibleIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    val ledgerHolder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    var activeTab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(MainTab.HOME) }
     var showSettings by remember { mutableStateOf(false) }
     var initialSettingsSubPage by remember { mutableStateOf<SettingsSubPage?>(null) }
     var showAddSheet by remember { mutableStateOf(false) }
@@ -292,6 +298,8 @@ private fun HowMuchMainShell(
                 MainTab.HOME -> HomeScreen(
                     state = state,
                     onOpenPendingFilter = {
+                        ledgerHolder.removeState("ledger")
+                        ledgerQuery = if (state.pendingReviewCount==0) LedgerQuery(LedgerPeriod.ALL).toggle("待分类","待分类") else null
                         ledgerInitialFilter = LedgerFilter.PENDING
                         activeTab = MainTab.LEDGER
                     },
@@ -306,8 +314,11 @@ private fun HowMuchMainShell(
                     onDismissDuplicateGroup = { viewModel.dismissDuplicateGroup(it) }
                 )
 
-                MainTab.LEDGER -> LedgerScreen(
+                MainTab.LEDGER -> ledgerHolder.SaveableStateProvider("ledger") {
+                    LedgerScreen(
                     state = state,
+                    initialQuery = ledgerQuery,
+                    onVisibleIds = { visibleIds = it },
                     initialFilter = ledgerInitialFilter,
                     onOpenTransaction = { selectedTx = it },
                     onBatchCategorize = { ids, catId -> viewModel.batchCategorize(ids, catId) },
@@ -316,9 +327,19 @@ private fun HowMuchMainShell(
                     onMergeAllHighConfidenceDuplicates = { viewModel.mergeAllHighConfidenceDuplicates() },
                     onDismissDuplicateGroup = { viewModel.dismissDuplicateGroup(it) }
                 )
+                }
 
                 MainTab.STATS -> StatsScreen(
                     state = state,
+                    onViewCategory = { category, type ->
+                        state.cycleStats?.cycle?.let { cycle ->
+                            ledgerHolder.removeState("ledger")
+                            ledgerQuery = LedgerQuery(LedgerPeriod.CUSTOM,
+                                cycle.startMs.ledgerDate().toString(),cycle.endMs.ledgerDate().toString())
+                                .toggle("分类",category).toggle("类型",type.name).toggle("状态","BOOKED")
+                            activeTab = MainTab.LEDGER
+                        }
+                    },
                     onChangeCycleOffset = { viewModel.setCycleOffset(it) },
                     onSetCycleStartDay = { viewModel.setBudgetCycleStartDay(it) },
                     onUpsertBudget = { viewModel.upsertBudget(it) },
@@ -328,6 +349,11 @@ private fun HowMuchMainShell(
                 MainTab.ACCOUNTS -> AccountsScreen(
                     state = state,
                     onUpsertAccount = { viewModel.upsertAccount(it) },
+                    onViewLedger = { id ->
+                        ledgerHolder.removeState("ledger")
+                        ledgerQuery = LedgerQuery(LedgerPeriod.ALL).toggle("账户",id)
+                        activeTab = MainTab.LEDGER
+                    },
                     onRepayCreditCard = { fromId, cardId, amt, note ->
                         viewModel.repayCreditCard(fromId, cardId, amt, note)
                     },
@@ -366,8 +392,11 @@ private fun HowMuchMainShell(
     }
 
     selectedTx?.let { tx ->
+        androidx.compose.runtime.key(tx.id) {
         TransactionDetailSheet(
             tx = tx,
+            visibleIds = if (activeTab == MainTab.LEDGER) visibleIds else emptyList(),
+            onNavigate = { id -> selectedTx = state.transactions.find { it.id == id } },
             state = state,
             loadRawEvents = { viewModel.getRawEventsForTransaction(it) },
             onDismiss = { selectedTx = null },
@@ -391,5 +420,6 @@ private fun HowMuchMainShell(
             onSplit = { viewModel.splitMergedTransaction(tx.id) },
             onDelete = { viewModel.deleteTransaction(tx.id) }
         )
+        }
     }
 }

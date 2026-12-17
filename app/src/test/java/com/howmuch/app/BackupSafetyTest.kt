@@ -1,7 +1,7 @@
 package com.howmuch.app
 
 import com.howmuch.app.domain.engine.LocalEncryptedBackupProvider
-import com.howmuch.app.ui.settings.readBounded
+import com.howmuch.app.domain.engine.readBounded
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import org.junit.Assert.*

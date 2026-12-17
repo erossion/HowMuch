@@ -56,6 +56,7 @@ import kotlin.math.roundToLong
 fun AccountsScreen(
     state: MainUiState,
     onUpsertAccount: (AccountEntity) -> Unit,
+    onViewLedger: (String) -> Unit,
     onRepayCreditCard: (fromId: String, creditId: String, amountCents: Long, note: String) -> Unit,
     onResolveCalibrationLog: (BalanceCalibrationLogEntity) -> Unit,
     onCalibrateInvestmentEquity: (accountId: String, newEquityCents: Long, note: String) -> Unit = { _, _, _ -> }
@@ -161,10 +162,13 @@ fun AccountsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    Column(horizontalAlignment = Alignment.End) {
+                        TextButton(onClick = { onViewLedger(acc.id) }) { Text("查看流水") }
                     Text(
                         text = AmountFormatter.formatCentsPlain(acc.balanceCents),
                         style = tabularNumberStyle(MaterialTheme.typography.titleMedium, bold = true)
                     )
+                    }
                 }
             }
         }
@@ -307,6 +311,7 @@ fun AccountsScreen(
                             style = tabularNumberStyle(MaterialTheme.typography.bodySmall)
                         )
                     }
+                    TextButton(onClick = { onViewLedger(card.id) }) { Text("查看流水") }
                     LinearProgressIndicator(progress = { usageRatio }, modifier = Modifier.fillMaxWidth())
                     if (info != null) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {

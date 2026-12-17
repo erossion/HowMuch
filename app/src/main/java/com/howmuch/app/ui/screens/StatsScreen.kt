@@ -1,6 +1,7 @@
 package com.howmuch.app.ui.screens
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,6 +69,7 @@ import kotlin.math.roundToLong
 fun StatsScreen(
     state: MainUiState,
     onChangeCycleOffset: (Int) -> Unit,
+    onViewCategory: (String,TransactionType) -> Unit,
     onSetCycleStartDay: (Int) -> Unit,
     onUpsertBudget: (BudgetEntity) -> Unit,
     onDeleteBudget: (BudgetEntity) -> Unit
@@ -248,7 +250,7 @@ fun StatsScreen(
                             val pct = ((item.netCents * 100.0) / totalForTab.toDouble()).toInt()
                             val barColor = parseHexColor(item.category.colorHex)
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().clickable { onViewCategory(item.category.id,selectedTab) },
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text("${item.category.name} · $pct% (${item.count}笔)", style = MaterialTheme.typography.bodySmall)

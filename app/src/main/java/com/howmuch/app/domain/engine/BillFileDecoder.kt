@@ -158,7 +158,28 @@ object BillFileDecoder {
             }
 
             try {
-                zipFile.extractAll(extractDir.absolutePath)
+                val headers = zipFile.fileHeaders
+                require(headers.size <= 256) { "压缩包条目过多" }
+                var remaining = 32 * 1024 * 1024
+                headers.forEachIndexed { index, header ->
+                    val ext = header.fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    if (!header.isDirectory && ext in setOf("xlsx","csv","pdf","txt","zip") &&
+                        !header.fileName.contains("__MACOSX") && !header.fileName.substringAfterLast('/').startsWith("._")) {
+                        val safeName = File(extractDir, "bill-$index.$ext")
+                        zipFile.getInputStream(header).use { input ->
+                            safeName.outputStream().use { output ->
+                                val buffer = ByteArray(8192)
+                                while (true) {
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    require(count <= remaining) { "解压后账单过大，请拆分导入" }
+                                    output.write(buffer,0,count)
+                                    remaining -= count
+                                }
+                            }
+                        }
+                    }
+                }
             } catch (e: ZipException) {
                 val wrongPwdHint = e.type == ZipException.Type.WRONG_PASSWORD ||
                     e.type == ZipException.Type.CHECKSUM_MISMATCH ||

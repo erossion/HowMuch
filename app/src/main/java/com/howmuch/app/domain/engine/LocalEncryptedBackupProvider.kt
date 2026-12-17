@@ -64,6 +64,7 @@ class LocalEncryptedBackupProvider @Inject constructor(
             val transactions = store.getAllTransactions()
             val txIds = transactions.mapTo(hashSetOf()) { it.id }
             HowMuchBackupSnapshot(
+            schemaVersion = 2,
             exportedAt = System.currentTimeMillis(),
             accounts = store.getAccounts(),
             categories = store.getCategories(),
@@ -77,9 +78,12 @@ class LocalEncryptedBackupProvider @Inject constructor(
             calibrationLogs = store.getCalibrationLogs()
         )
         }
+        validate(snapshot)
         val plainBytes = json.encodeToString(HowMuchBackupSnapshot.serializer(), snapshot)
             .toByteArray(Charsets.UTF_8)
-        return encryptAesGcm(plainBytes, password)
+        return encryptAesGcm(plainBytes, password).also {
+            require(it.size <= 32 * 1024 * 1024) { "备份超过此版恢复上限，尚未写入文件" }
+        }
     }
 
     override suspend fun importSnapshot(data: ByteArray, password: String?): SyncResult =
@@ -105,7 +109,7 @@ class LocalEncryptedBackupProvider @Inject constructor(
                 tags = snapshot.tags,
                 tagRefs = snapshot.tagRefs,
                 transactions = snapshot.transactions,
-                rawEvents = snapshot.rawEvents,
+                rawEvents = emptyList(),
                 budgets = snapshot.budgets,
                 parseRules = snapshot.parseRules,
                 merchantRules = snapshot.merchantRules,
@@ -126,7 +130,7 @@ class LocalEncryptedBackupProvider @Inject constructor(
     }
 
     private fun validate(s: HowMuchBackupSnapshot) {
-        require(s.schemaVersion == 1) { "不支持此备份版本" }
+        require(s.schemaVersion in 1..2) { "不支持此备份版本" }
         fun ids(values: List<String>) = values.toSet().also {
             require(it.size == values.size && it.none(String::isBlank)) { "记录编号重复或缺失" }
         }
@@ -139,6 +143,12 @@ class LocalEncryptedBackupProvider @Inject constructor(
             (it.targetAccountId == null || it.targetAccountId in accounts) &&
             it.originalAmountCents >= 0 && it.baseAmountCents >= 0 && it.exchangeRate.isFinite()
         }) { "交易金额或账户引用异常" }
+        require(s.calibrationLogs.all { it.accountId in accounts }) { "余额基准账户不存在" }
+        require(s.transactions.all { tx ->
+            tx.status != com.howmuch.app.domain.model.TransactionStatus.BOOKED ||
+                (tx.baseAmountCents > 0 && (tx.type != com.howmuch.app.domain.model.TransactionType.TRANSFER ||
+                    (tx.targetAccountId != null && tx.targetAccountId != tx.accountId)))
+        }) { "已入账交易缺少金额或转账另一方，请修复后再备份" }
         require(s.tagRefs.all { it.transactionId in transactions && it.tagId in tags }) { "标签关联已损坏" }
     }
 

@@ -38,6 +38,10 @@ class LedgerV2Test {
         assertTrue(rows.all { it.accountId == d && it.channel == "支付宝" && it.status == TransactionStatus.BOOKED })
         assertEquals(sources, rows.sumOf { it.evidence.size })
         assertEquals(count, store.entriesAfter(d,0).size)
+        val index = LedgerIndex(rows,store.getAccounts(),store.getCategories(),emptyList(),emptyMap(),emptySet())
+        val result = index.search(LedgerQuery(LedgerPeriod.TODAY).toggle("渠道","支付宝").toggle("账户",d), time.ledgerDate(),1)
+        assertEquals(count,result.rows.size)
+        assertEquals(count * 2000L, ledgerTotals(result.rows,index.allocation).expense)
     }
 
     @Test fun n1PaymentBankSmsReplay() = runTest {

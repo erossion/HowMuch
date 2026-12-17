@@ -1,3 +1,33 @@
+# HowMuch Beta · Android
+
+分支 `feat/howmuch-2.0` 用于独立测试。运行 Android 10 或更新系统，桌面名称为 HowMuch Beta，包名为 `com.howmuch.app.beta`。正式版 `com.howmuch.app` 和 Beta 有独立数据、授权及签名。Beta 默认保留支付通知。两个版本同时取得通知授权时都可能记账，测试时请避免用两套提醒判断实际交易数。
+
+## 开始试用
+
+- 打开「流水」默认看本月。点击年月跳转，或从右上角设置更改默认范围。日历按钮切换月历，点日期看明细。
+- 搜索默认查看全部历史，可切回当前范围。搜索支持空格分隔多个条件，例如 `支付宝 尾号=4321 金额=20.00`。筛选可组合账户、类型、来源、分类、标签、状态等，金额以人民币元输入。搜索历史默认关闭。手动保存的常用组合包含搜索词，仅存本机。
+- 先在账户页确认自己的银行卡与尾号。付款账户不明确的来源会进入待核对。还款需要两个不同的账户。核对详情可合并来源，或确认独立入账。拆出来的来源先进入待核对。
+- 导入前检查预览和余额基准，按需明确是否覆盖历史。顶部撤销仅保留最近一次受支持的账务操作，新记账会替换它。
+- 统计可切换消费分析与实际资金流。账面欠款无法替代银行出具的每期应还额。
+- 在设置的备份页输入密码，将加密文件保存到本机或支持回读的文件服务。保管密码和独立副本。恢复会替换整个 Beta 账本，本机保留恢复前的加密副本。CSV 是明文明细，只用于查阅。
+- 尚未验证 OriginOS 后台送达、真实支付通知组合、功耗、覆盖安装及云盘上传结果。请先用测试资料，保留正式版和原账单。整库加密和多设备同步尚未启用。
+
+## 分支构建与验证
+
+```sh
+./gradlew testBetaUnitTest assembleBeta assembleBetaAndroidTest
+./gradlew connectedBetaAndroidTest
+```
+
+第二条命令需使用独立测试设备或模拟器。GitHub Actions 在功能分支生成 Beta 工件，正式发布走单独的标签流程。Beta 签名支持独立的 PKCS12 凭据，别名为 `howmuchbeta`。CI 可从专用的 `BETA_STORE_BASE64` 和 `BETA_STORE_PASSWORD` 读取。缺少时使用临时测试证书，不保证不同构建间覆盖安装。请勿提交密钥。不同来源的包出现签名冲突时先备份，勿卸载正式版。
+
+详见[测试说明](docs/beta-verification.md)和[八份测试账单来源](docs/fixtures.md)。
+
+---
+
+<details>
+<summary>历史资料 · v1.2.0 说明（不作为 Beta 的行为或实测依据）</summary>
+
 # HowMuch 自动记账 App (Android)
 
 专为个人自用打造的全自动离线优先记账 App，针对 **vivo iQOO 15 / OriginOS 7** 深度适配，覆盖 **中国工商银行、招商银行、微信支付、支付宝、云闪付及银行短信**。
@@ -65,3 +95,5 @@ base64 -w0 howmuch-release.jks
 ./gradlew assembleDebug
 ./gradlew assembleRelease
 ```
+
+</details>

@@ -29,7 +29,7 @@ object XlsxBillReader {
     )
 
     fun readRows(inputStream: InputStream): List<List<String>> {
-        val bytes = inputStream.readBytes()
+        val bytes = inputStream.readBounded()
         return readAllSheets(bytes).firstOrNull { it.rows.isNotEmpty() }?.rows.orEmpty()
     }
 
@@ -44,6 +44,8 @@ object XlsxBillReader {
             tmpFile.writeBytes(bytes)
             ZipFile(tmpFile).use { zip ->
                 val entryByNormPath = linkedMapOf<String, ZipEntry>()
+                require(zip.size() <= 2048) { "表格内文件数量过多" }
+                var remaining = 32 * 1024 * 1024
                 val enumEntries = zip.entries()
                 while (enumEntries.hasMoreElements()) {
                     val entry = enumEntries.nextElement()
@@ -55,7 +57,7 @@ object XlsxBillReader {
 
                 fun readEntry(normPath: String): ByteArray? =
                     entryByNormPath[normPath]?.let { entry ->
-                        zip.getInputStream(entry).use { it.readBytes() }
+                        zip.getInputStream(entry).use { it.readBounded(remaining) }.also { remaining -= it.size }
                     }
 
                 val sharedStrings = readEntry("xl/sharedstrings.xml")

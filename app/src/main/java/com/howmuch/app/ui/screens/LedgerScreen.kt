@@ -4,6 +4,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
+import com.howmuch.app.ui.settings.writeVerified
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardActions
@@ -103,6 +104,8 @@ enum class LedgerFilter(val label: String) {
 fun LedgerScreen(
     state: MainUiState,
     initialFilter: LedgerFilter = LedgerFilter.ALL,
+    initialQuery: LedgerQuery? = null,
+    onVisibleIds: (List<String>) -> Unit = {},
     onOpenTransaction: (TransactionEntity) -> Unit,
     onBatchCategorize: (List<String>, String) -> Unit,
     onManualMerge: (String, String) -> Unit,
@@ -115,7 +118,7 @@ fun LedgerScreen(
     val scope = rememberCoroutineScope()
     val today = LocalDate.now(ledgerZone)
     val default = LedgerPeriod.entries.find { it.name == state.settings.ledgerDefault } ?: LedgerPeriod.MONTH
-    val start = when (initialFilter) {
+    val start = initialQuery ?: when (initialFilter) {
         LedgerFilter.PENDING -> LedgerQuery(LedgerPeriod.ALL).toggle("状态",TransactionStatus.PENDING_REVIEW.name)
         LedgerFilter.ALL -> LedgerQuery(default)
         else -> LedgerQuery(default).toggle("类型", initialFilter.name)
@@ -124,7 +127,7 @@ fun LedgerScreen(
         save = { Json.encodeToString(LedgerQuery.serializer(),it) },
         restore = { runCatching { Json.decodeFromString(LedgerQuery.serializer(),it) }.getOrNull() }
     ) }
-    var query by rememberSaveable(initialFilter,default,stateSaver = saver) { mutableStateOf(start) }
+    var query by rememberSaveable(initialFilter,default,initialQuery,stateSaver = saver) { mutableStateOf(start) }
     var calendar by rememberSaveable { mutableStateOf(false) }
     var selectedDate by rememberSaveable { mutableStateOf<String?>(null) }
     var monthValue by rememberSaveable { mutableStateOf(YearMonth.from(today).toString()) }
@@ -154,6 +157,7 @@ fun LedgerScreen(
     val filtered = remember(result,selected) {
         if (selected == null) result.rows else result.rows.filter { it.occurredAt.ledgerDate() == selected }
     }
+    LaunchedEffect(filtered) { onVisibleIds(filtered.map { it.id }) }
     val totals = remember(filtered,index) { ledgerTotals(filtered,index.allocation) }
     val uncatExpenses = remember(filtered) { filtered.filter {
         it.type == TransactionType.EXPENSE && it.status == TransactionStatus.BOOKED &&
@@ -190,7 +194,7 @@ fun LedgerScreen(
             val success = withContext(Dispatchers.IO) {
                 runCatching {
                     val text = ledgerCsv(rows,state.accounts,state.categories)
-                    requireNotNull(context.contentResolver.openOutputStream(uri,"wt")).use { it.write(text.toByteArray()) }
+                    context.writeVerified(uri, text.toByteArray())
                 }.isSuccess
             }
             Toast.makeText(context,if (success) "已写入 ${rows.size} 笔" else "导出失败，请检查文件权限",Toast.LENGTH_LONG).show()
@@ -508,6 +512,8 @@ fun TransactionDetailSheet(
     ) -> Unit,
     onConfirmPending: () -> Unit,
     onSame: (String) -> Unit,
+    visibleIds: List<String>,
+    onNavigate: (String) -> Unit,
     onSplit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -576,6 +582,15 @@ fun TransactionDetailSheet(
                 )
             }
 
+            val position = visibleIds.indexOf(tx.id)
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                if (position > 0) TextButton(onClick = { onNavigate(visibleIds[position-1]) }) { Text("上一笔") }
+                tx.relatedTransactionId?.let { id ->
+                    if (state.transactions.any { it.id == id }) TextButton(onClick = { onNavigate(id) }) { Text("查看关联流水") }
+                }
+                if (position >= 0 && position+1 < visibleIds.size)
+                    TextButton(onClick = { onNavigate(visibleIds[position+1]) }) { Text("下一笔") }
+            }
             if (tx.status == TransactionStatus.PENDING_REVIEW) {
                 Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.small) {
                     Row(

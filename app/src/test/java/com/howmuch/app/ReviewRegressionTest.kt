@@ -146,4 +146,21 @@ class ReviewRegressionTest {
     @Test fun case14Covered() = runTest { history(true) }
     @Test fun case14NotCovered() = runTest { history(false) }
     @Test fun case14Uncertain() = runTest { history(null) }
+
+    @Test fun case12DecisionSurvivesEncryptedRestore() = runTest {
+        val other = tx.copy(id="b",mergedSources="ALIPAY_NOTIFY",merchant="商家乙",accountId=D.ACC_ALIPAY,
+            externalOrderNo="order2",occurredAt=t+90*60000)
+        post(tx)
+        post(other)
+        assertEquals(1,DuplicateDetector.detectSuspects(store.getAllTransactions()).size)
+        store.upsertTransaction(DuplicateDetector.keepBoth(tx,other))
+        val json = kotlinx.serialization.json.Json { encodeDefaults = true }
+        val encrypted = LocalEncryptedBackupProvider(store,json).exportSnapshot("synthetic")
+        val restored = InMemoryAccountingStore(false)
+        assertTrue(LocalEncryptedBackupProvider(restored,json).importSnapshot(encrypted,"synthetic").success)
+        assertTrue(DuplicateDetector.detectSuspects(restored.getAllTransactions()).isEmpty())
+        assertEquals(2,restored.getAllTransactions().size)
+        restored.upsertTransaction(other.copy(merchant="新证据"))
+        assertEquals(1,DuplicateDetector.detectSuspects(restored.getAllTransactions()).size)
+    }
 }

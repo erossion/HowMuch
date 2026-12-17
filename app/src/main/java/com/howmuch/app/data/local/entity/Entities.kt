@@ -92,6 +92,7 @@ data class TransactionEntity(
     val channel: String? = null,
     val reviewReason: String? = null,
     val candidateId: String? = null,
+    val separateDecisions: String? = null,
     val coverage: String? = null,
     @androidx.room.ColumnInfo(defaultValue = "0") val dateOnly: Boolean = false,
     @androidx.room.ColumnInfo(defaultValue = "'[]'") val evidence: List<SourceEvidence> = emptyList(),

@@ -18,7 +18,7 @@ class RoomLedgerTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val name = "room-check-" + UUID.randomUUID() + ".db"
     private fun open() = Room.databaseBuilder(context, HowMuchDatabase::class.java, name)
-        .addMigrations(ledgerMigration, historyMigration).build()
+        .addMigrations(ledgerMigration, historyMigration, reviewMigration).build()
     private suspend fun withDatabase(block: suspend (HowMuchDatabase) -> Unit) {
         val database = open()
         try { block(database) } finally { database.close() }
