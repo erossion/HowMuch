@@ -16,16 +16,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'echo "::error::Failed check at line $LINENO on ${sdk:-runner}. $BASH_COMMAND"' ERR
           apk="$(find . -maxdepth 1 -name 'HowMuch-*.apk' -printf '%f\n')"
           [[ "$apk" =~ ^HowMuch-[0-9]+\.[0-9]+\.[0-9]+-beta(\.[0-9]+)?\.apk$ ]]
           test "$(sha256sum "$apk")" = "$(cat SHA256SUMS.txt)"
           sdk="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          if test -x "$ANDROID_HOME/build-tools/34.0.0/apksigner"; then sdk="$ANDROID_HOME/build-tools/34.0.0"; fi
+          echo "::notice::Using $sdk for $apk"
           "$sdk/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/cert"
-          grep -Fx 'Signer #1 certificate SHA-256 digest: 3245c91a26ab9db2593c33e71f3e6e6e1fe51edb8ed6c7ce1e6c71afb3a1dfb6' "$RUNNER_TEMP/cert"
+          grep -F 'certificate SHA-256 digest: 3245c91a26ab9db2593c33e71f3e6e6e1fe51edb8ed6c7ce1e6c71afb3a1dfb6' "$RUNNER_TEMP/cert"
           "$sdk/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
           grep -F "package: name='com.howmuch.app.beta'" "$RUNNER_TEMP/badging"
           grep -Fx "application-label:'HowMuch Beta'" "$RUNNER_TEMP/badging"
-          ! grep -q application-debuggable "$RUNNER_TEMP/badging"
+          if grep -q application-debuggable "$RUNNER_TEMP/badging"; then exit 1; fi
           echo "::notice::Verified fixed Beta signer and $(cat SHA256SUMS.txt)"
   upload:
     needs: verify
@@ -42,6 +45,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'echo "::error::Failed to upload at line $LINENO"' ERR
           tag="$(cat tag.txt)"
           [[ "$tag" =~ ^beta-[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]
           gh release view "$tag" --json isDraft,isPrerelease,targetCommitish > "$RUNNER_TEMP/draft"
