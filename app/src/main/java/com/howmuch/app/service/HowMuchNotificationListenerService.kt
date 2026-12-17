@@ -92,7 +92,7 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         // Line-1 self-package guard to prevent infinite notification loops
-        if (sbn == null || sbn.packageName == packageName) return
+        if (sbn == null || sbn.packageName in setOf(packageName, "com.howmuch.app", "com.howmuch.app.beta", "com.howmuch.app.debug")) return
 
         val notif = sbn.notification ?: return
         val isGroupSummary = (notif.flags and Notification.FLAG_GROUP_SUMMARY) != 0

@@ -17,8 +17,8 @@ android {
         applicationId = "com.howmuch.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.2.0"
+        versionCode = 5
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -31,12 +31,14 @@ android {
                 storePassword = System.getenv("KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("KEY_ALIAS")
                 keyPassword = System.getenv("KEY_PASSWORD")
-            } else {
-                val debugConfig = getByName("debug")
-                storeFile = debugConfig.storeFile
-                storePassword = debugConfig.storePassword
-                keyAlias = debugConfig.keyAlias
-                keyPassword = debugConfig.keyPassword
+            }
+        }
+        create("beta") {
+            System.getenv("BETA_STORE_PATH")?.let {
+                storeFile = file(it)
+                storePassword = System.getenv("BETA_STORE_PASSWORD")
+                keyAlias = "howmuchbeta"
+                keyPassword = storePassword
             }
         }
     }
@@ -50,6 +52,16 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+        create("beta") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".beta"
+            versionNameSuffix = "-beta"
+            isMinifyEnabled = false
+            isShrinkResources = false
+            matchingFallbacks += listOf("release")
+            signingConfig = if (System.getenv("BETA_STORE_PATH") != null)
+                signingConfigs.getByName("beta") else signingConfigs.getByName("debug")
         }
         debug {
             applicationIdSuffix = ".debug"
