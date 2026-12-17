@@ -57,8 +57,10 @@ android {
             initWith(getByName("release"))
             applicationIdSuffix = ".beta"
             versionNameSuffix = "-beta"
-            isMinifyEnabled = false
-            isShrinkResources = false
+            // Keep the same beta identity and notification defaults for both build modes.
+            val optimize = project.providers.gradleProperty("optimizeBeta").orNull == "true"
+            isMinifyEnabled = optimize
+            isShrinkResources = optimize
             matchingFallbacks += listOf("release")
             signingConfig = if (System.getenv("BETA_STORE_PATH") != null)
                 signingConfigs.getByName("beta") else signingConfigs.getByName("debug")

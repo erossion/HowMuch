@@ -19,7 +19,7 @@
 ./gradlew connectedBetaAndroidTest
 ```
 
-第二条命令需使用独立测试设备或模拟器。GitHub Actions 在功能分支生成 Beta 工件，正式发布走单独的标签流程。Beta 签名支持独立的 PKCS12 凭据，别名为 `howmuchbeta`。CI 可从专用的 `BETA_STORE_BASE64` 和 `BETA_STORE_PASSWORD` 读取。缺少时使用临时测试证书，不保证不同构建间覆盖安装。请勿提交密钥。不同来源的包出现签名冲突时先备份，勿卸载正式版。
+第二条命令需使用独立测试设备或模拟器。分支另用 `./gradlew -PoptimizeBeta=true assembleBeta` 构建启用 R8 和资源压缩的 Beta 安装包，包名、签名配置和通知默认值不变。install 任务下载同次构建的 APK，在干净的模拟器检查历代正式包升级、双安装和自拟短信。GitHub Actions 在功能分支生成 Beta 工件，正式发布走单独的标签流程。Beta 签名支持独立的 PKCS12 凭据，别名为 `howmuchbeta`。CI 可从专用的 `BETA_STORE_BASE64` 和 `BETA_STORE_PASSWORD` 读取。缺少时使用临时测试证书，不保证不同构建间覆盖安装。请勿提交密钥。不同来源的包出现签名冲突时先备份，勿卸载正式版。
 
 详见[测试说明](docs/beta-verification.md)和[八份测试账单来源](docs/fixtures.md)。
 

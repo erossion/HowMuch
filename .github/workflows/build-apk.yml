@@ -40,12 +40,41 @@ jobs:
       - name: Build isolated Beta APK
         env:
           BETA_STORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.BETA_STORE_PASSWORD || '' }}
-        run: ./gradlew assembleBeta --no-daemon
+        run: ./gradlew -PoptimizeBeta=true assembleBeta --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: HowMuch-Beta-${{ github.run_number }}
           path: app/build/outputs/apk/beta/*.apk
           if-no-files-found: error
+  install:
+    if: github.ref == 'refs/heads/feat/howmuch-2.0'
+    needs: beta
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: HowMuch-Beta-${{ github.run_number }}
+          path: packages
+      - name: Check historical APK digests
+        run: python3 .github/scripts/test_packages.py --download
+      - name: Enable emulator acceleration
+        run: sudo setfacl -m u:"$(id -un)":rw /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          arch: x86_64
+          disable-animations: true
+          script: python3 .github/scripts/test_packages.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Installation-checks-${{ github.run_number }}
+          path: device-results/
+          if-no-files-found: warn
   room:
     if: github.ref == 'refs/heads/feat/howmuch-2.0'
     runs-on: ubuntu-latest

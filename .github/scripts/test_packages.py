@@ -1,0 +1,164 @@
+"""Exercise the published APKs and the downloaded CI Beta artifact on a fresh AVD."""
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+STABLE = "com.howmuch.app"
+BETA = "com.howmuch.app.beta"
+RELEASES = {
+    "1.0.0": "fd842f6269c2c001718fffd1ebebb2e25baa6dc0197e3cc04c2d936818ceb076",
+    "1.1.0": "a7f3243e7df64dfc1ba5656edad0ebf60243125af8140a645152f5bfe5607cb2",
+    "1.2.0": "f2604a32b76881f475f66936446d61e28163bb4f6325b88158d571f1195f5bc5",
+}
+REPORTS = Path("device-results")
+BETA_FILE = Path("packages/app-beta.apk")
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def run(*args):
+    return subprocess.check_output(list(map(str, args)), timeout=120, text=True).strip()
+
+
+def download():
+    for version, digest in RELEASES.items():
+        path = Path(f"packages/v{version}.apk")
+        run("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
+            f"https://github.com/erossion/HowMuch/releases/download/v{version}/app-release.apk", "-o", path)
+        require(hashlib.sha256(path.read_bytes()).hexdigest() == digest, f"Release {version} digest differs")
+
+
+def shell(*args):
+    return run("adb", "shell", *args)
+
+
+def notice(result):
+    print("::notice::" + result, flush=True)
+    with (REPORTS / "checks.txt").open("a") as f:
+        print(result, file=f)
+
+
+def install(path, package, version):
+    result = run("adb", "install", "-r", path)
+    require("Success" in result, f"Install failed {path} {result}")
+    info = shell("dumpsys", "package", package)
+    require(f"versionName={version}" in info, f"Unexpected version for {package}")
+    return re.search(r"uid[:=](\d+)", shell("pm", "list", "packages", "-U", package)
+                     .split(f"package:{package} ", 1)[1]).group(1)
+
+
+def launch(package):
+    result = shell("am", "start", "-W", "-n", f"{package}/com.howmuch.app.ui.MainActivity")
+    require("Status: ok" in result, f"Launch failed {package} {result[:180]}")
+    time.sleep(2)
+    require(shell("pidof", package), f"App exited: {package}")
+
+
+def ui(label, package, expected):
+    last = ""
+    for _ in range(6):
+        try:
+            shell("uiautomator", "dump", "/sdcard/hm-check.xml")
+            root = ET.fromstring(shell("cat", "/sdcard/hm-check.xml"))
+        except (subprocess.CalledProcessError, ET.ParseError):
+            time.sleep(1)
+            continue
+        nodes = [n for n in root.iter("node") if n.get("package") == package]
+        last = " | ".join(n.get("text", "") for n in nodes if n.get("text"))
+        ET.ElementTree(root).write(REPORTS / f"{label}.xml", encoding="utf-8")
+        if all(token in last for token in expected):
+            return nodes
+        time.sleep(1)
+    raise RuntimeError(f"{label} missing {expected} in {last[:220]}")
+
+
+def ledger(label, expected):
+    nodes = ui(label + "-home", BETA, ["流水"])
+    tab = next(n for n in nodes if n.get("text") == "流水")
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", tab.get("bounds")))
+    shell("input", "tap", (x1+x2)//2, (y1+y2)//2)
+    return ui(label, BETA, expected)
+
+
+def incoming(number, body):
+    # GSM SMS-DELIVER from a synthetic sender into the emulator modem. No outbound SMS.
+    digits = number + ("F" if len(number) % 2 else "")
+    address = "".join(digits[i+1]+digits[i] for i in range(0, len(digits), 2))
+    message = body.encode("utf-16-be")
+    require(len(message) <= 140, "Only single-part messages are used")
+    pdu = (f"0004{len(number):02X}81{address}0008" + "62100201000000" +
+           f"{len(message):02X}" + message.hex().upper())
+    result = run("adb", "emu", "sms", "pdu", pdu)
+    require("OK" in result, "Emulator rejected incoming SMS: " + result)
+
+
+def check():
+    require(os.environ.get("GITHUB_ACTIONS") == "true", "Disposable CI AVD only")
+    require(run("adb", "get-serialno").startswith("emulator-") and
+            shell("getprop", "ro.kernel.qemu") == "1", "Refusing non-emulator")
+    require(not shell("pm", "list", "packages", STABLE), "AVD must start without HowMuch")
+    REPORTS.mkdir(exist_ok=True)
+    original_uid = None
+    for version in RELEASES:
+        uid = install(f"packages/v{version}.apk", STABLE, version)
+        require(original_uid in (None, uid), "UID changed on stable upgrade")
+        original_uid = uid
+        launch(STABLE)
+    ui("stable", STABLE, ["流水"])
+    notice("Installed and launched published 1.0.0 -> 1.1.0 -> 1.2.0 with the same Android UID")
+    beta_uid = install(BETA_FILE, BETA, "2.0.0-beta")
+    require(beta_uid != original_uid, "Shared UID")
+    launch(BETA)
+    ledger("empty", ["0 笔 · 待核对 0"])
+    notice("Independent app UIDs and empty Beta ledger verified. CI APK SHA256 " +
+           hashlib.sha256(BETA_FILE.read_bytes()).hexdigest())
+    shell("pm", "grant", BETA, "android.permission.RECEIVE_SMS")
+    require("android.permission.RECEIVE_SMS: granted=true" in shell("dumpsys", "package", BETA),
+            "Beta SMS permission not granted")
+    require("android.permission.RECEIVE_SMS: granted=true" not in shell("dumpsys", "package", STABLE),
+            "Permission leaked to stable")
+    shell("input", "keyevent", "KEYCODE_HOME")
+    shell("input", "keyevent", "KEYCODE_SLEEP")
+    time.sleep(2)
+    require(re.search(r"mWakefulness=(Asleep|Dozing)", shell("dumpsys", "power")), "AVD did not sleep")
+    incoming("95588", "您尾号4321卡支出(模拟商户甲)18.23元。")
+    time.sleep(3)
+    incoming("95588", "验证码123456，您尾号4321卡支出(模拟商户乙)91.37元。")
+    time.sleep(4)
+    shell("input", "keyevent", "KEYCODE_WAKEUP")
+    shell("wm", "dismiss-keyguard")
+    launch(BETA)
+    ledger("after-sms", ["1 笔 · 待核对 1", "18.23", "支出 ¥0.00"])
+    notice("Screen-off emulator SMS: one pending 18.23, zero posted expense, no second row for OTP text")
+    require(install(BETA_FILE, BETA, "2.0.0-beta") == beta_uid, "Beta UID changed")
+    launch(BETA)
+    ledger("reinstalled", ["1 笔 · 待核对 1", "18.23"])
+    notice("Same signed optimized Beta reinstalled with test transaction retained")
+    shell("pm", "revoke", BETA, "android.permission.RECEIVE_SMS")
+    time.sleep(2)
+    launch(BETA)
+    incoming("95588", "您尾号4321卡支出(模拟商户丙)27.46元。")
+    time.sleep(5)
+    ledger("revoked", ["1 笔 · 待核对 1", "18.23"])
+    launch(STABLE)
+    ui("stable-again", STABLE, ["流水"])
+    notice("Revoked SMS permission, no new row after 27.46, and stable still launches")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--download"]:
+        download()
+    else:
+        try:
+            check()
+        except Exception as failure:
+            print("::error::" + str(failure).replace("\n", " ")[:390])
+            raise
