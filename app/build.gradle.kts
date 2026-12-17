@@ -17,10 +17,16 @@ android {
         applicationId = "com.howmuch.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
+        versionCode = 6
         versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    val signingBeta = !System.getenv("BETA_STORE_PATH").isNullOrBlank()
+    val optimizedBeta = project.providers.gradleProperty("optimizeBeta").orNull == "true"
+    if (optimizedBeta && !signingBeta && project.providers.gradleProperty("ciSmoke").orNull != "true") {
+        throw GradleException("A distribution build requires the dedicated Beta signing key")
     }
 
     signingConfigs {
@@ -56,13 +62,12 @@ android {
         create("beta") {
             initWith(getByName("release"))
             applicationIdSuffix = ".beta"
-            versionNameSuffix = "-beta"
+            versionNameSuffix = "-beta.1"
             // Keep the same beta identity and notification defaults for both build modes.
-            val optimize = project.providers.gradleProperty("optimizeBeta").orNull == "true"
-            isMinifyEnabled = optimize
-            isShrinkResources = optimize
+            isMinifyEnabled = optimizedBeta
+            isShrinkResources = optimizedBeta
             matchingFallbacks += listOf("release")
-            signingConfig = if (System.getenv("BETA_STORE_PATH") != null)
+            signingConfig = if (signingBeta)
                 signingConfigs.getByName("beta") else signingConfigs.getByName("debug")
         }
         debug {

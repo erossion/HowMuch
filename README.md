@@ -2,6 +2,12 @@
 
 分支 `feat/howmuch-2.0` 用于独立测试。运行 Android 10 或更新系统，桌面名称为 HowMuch Beta，包名为 `com.howmuch.app.beta`。正式版 `com.howmuch.app` 和 Beta 有独立数据、授权及签名。Beta 默认保留支付通知。两个版本同时取得通知授权时都可能记账，测试时请避免用两套提醒判断实际交易数。
 
+## 安装和覆盖升级
+
+在 [GitHub 预发布列表](https://github.com/erossion/HowMuch/releases) 选择版本号最新的 HowMuch Beta，下载附件中的 HowMuch-*.apk。保留旧 Beta 并直接安装，先另外导出一份加密备份。正式版独立安装。若 Android 提示签名不一致，先核对安装来源并保留数据。Actions 的 Emulator-Only 工件仅供模拟器使用。
+
+Beta 固定证书 SHA-256 为 `3245c91a26ab9db2593c33e71f3e6e6e1fe51edb8ed6c7ce1e6c71afb3a1dfb6`。升级链从 [2.0.0-beta](https://github.com/erossion/HowMuch/releases/tag/beta-2.0.0) 开始。
+
 ## 开始试用
 
 - 打开「流水」默认看本月。点击年月跳转，或从右上角设置更改默认范围。日历按钮切换月历，点日期看明细。
@@ -10,7 +16,8 @@
 - 导入前检查预览和余额基准，按需明确是否覆盖历史。顶部撤销仅保留最近一次受支持的账务操作，新记账会替换它。
 - 统计可切换消费分析与实际资金流。账面欠款无法替代银行出具的每期应还额。
 - 在设置的备份页输入密码，将加密文件保存到本机或支持回读的文件服务。保管密码和独立副本。恢复会替换整个 Beta 账本，本机保留恢复前的加密副本。CSV 是明文明细，只用于查阅。
-- 尚未验证 OriginOS 后台送达、真实支付通知组合、功耗、覆盖安装及云盘上传结果。请先用测试资料，保留正式版和原账单。整库加密和多设备同步尚未启用。
+- 「设置 → 备份与存储」可启用每日自动备份，默认关闭。可选本机或同时写入授权目录。每处保留最近 7 份，外部旧文件若已修改会保留。网盘能否同步请到文件服务确认。卸载会移除本机私有副本。请另行保管密码和外部备份。加密文件上限 32 MiB。
+- 尚未验证 OriginOS 后台送达、真实支付通知组合、功耗、真机覆盖安装及云盘上传结果。请先用测试资料，保留正式版和原账单。整库加密和多设备同步尚未启用。
 
 ## 分支构建与验证
 
@@ -19,7 +26,11 @@
 ./gradlew connectedBetaAndroidTest
 ```
 
-第二条命令需使用独立测试设备或模拟器。分支另用 `./gradlew -PoptimizeBeta=true assembleBeta` 构建启用 R8 和资源压缩的 Beta 安装包，包名、签名配置和通知默认值不变。install 任务下载同次构建的 APK，在干净的模拟器检查历代正式包升级、双安装和自拟短信。GitHub Actions 在功能分支生成 Beta 工件，正式发布走单独的标签流程。Beta 签名支持独立的 PKCS12 凭据，别名为 `howmuchbeta`。CI 可从专用的 `BETA_STORE_BASE64` 和 `BETA_STORE_PASSWORD` 读取。缺少时使用临时测试证书，不保证不同构建间覆盖安装。请勿提交密钥。不同来源的包出现签名冲突时先备份，勿卸载正式版。
+第二条命令需全新模拟器。功能分支的测试包使用临时证书，仅用于 CI。正式发布仍由正式版本标签触发。
+
+发布 Beta 时保管好单独的 PKCS12 及其密码。仅在受信任机器设置 `BETA_STORE_PATH` 和 `BETA_STORE_PASSWORD`，别名为 `howmuchbeta`。密钥和密码不可提交。递增 versionCode、更新版本名与测试脚本里的新旧包和已发布摘要，提交至测试分支。在干净的相同源码上运行 `./gradlew -PoptimizeBeta=true testBetaUnitTest assembleBeta`。缺少 Beta 密钥时分发构建会终止。
+
+以 2.0.0-beta.1 为例，在 GitHub 创建指向该提交的预发布草稿，标签用 `beta-2.0.0-1`。运行 `bash tools/beta/stage.sh beta-2.0.0-1 app/build/outputs/apk/beta/app-beta.apk`。脚本将已签名的公开包、校验清单、版本信息、验证脚本和工作流推至独立的 `dist/howmuch-beta` 分支。模拟器会从上一个公开 Beta 实际覆盖安装后再附加到草稿。核对源码分支测试、签名、附件摘要与目标提交后手动公布预发布，保留原有正式 Latest。
 
 详见[测试说明](docs/beta-verification.md)和[八份测试账单来源](docs/fixtures.md)。
 

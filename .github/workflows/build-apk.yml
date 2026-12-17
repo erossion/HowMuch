@@ -25,25 +25,12 @@ jobs:
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v4
       - run: ./gradlew testBetaUnitTest --no-daemon
-      - name: Prepare optional dedicated Beta signing key
-        if: github.event_name != 'pull_request'
-        env:
-          BETA_STORE_BASE64: ${{ secrets.BETA_STORE_BASE64 }}
-        run: |
-          if [ -n "$BETA_STORE_BASE64" ]; then
-            umask 077
-            echo "$BETA_STORE_BASE64" | base64 -d > "$RUNNER_TEMP/beta.p12"
-            echo "BETA_STORE_PATH=$RUNNER_TEMP/beta.p12" >> "$GITHUB_ENV"
-          else
-            echo "::warning::Temporary CI signature. Use a stable Beta key for upgrades."
-          fi
-      - name: Build isolated Beta APK
-        env:
-          BETA_STORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.BETA_STORE_PASSWORD || '' }}
-        run: ./gradlew -PoptimizeBeta=true assembleBeta --no-daemon
+      - name: Build disposable emulator APK
+        run: ./gradlew -PoptimizeBeta=true -PciSmoke=true assembleBeta --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: HowMuch-Beta-${{ github.run_number }}
+          name: Emulator-Only-${{ github.run_number }}
+          retention-days: 2
           path: app/build/outputs/apk/beta/*.apk
           if-no-files-found: error
   install:
@@ -57,7 +44,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: HowMuch-Beta-${{ github.run_number }}
+          name: Emulator-Only-${{ github.run_number }}
           path: packages
       - name: Check historical APK digests
         run: python3 .github/scripts/test_packages.py --download
@@ -109,8 +96,10 @@ jobs:
                   name = case.get("name")
                   cases[name] = not any(c.tag in ["failure","skipped","error"] for c in case)
                   if not cases[name]:
-                      print("::error::" + name + " " + str(next(iter(case)).get("message"))[:350])
-          for name in ["calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries"]:
+                      failure = next(iter(case))
+                      detail = (failure.get("message") or "") + " " + (failure.text or "")
+                      print("::error::" + name + " " + detail.replace("\n", " ")[:420])
+          for name in ["storagePageShowsUsageAndStartsDisabled", "encryptedRotationAndTrialRestore", "calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries"]:
               if not cases.get(name):
                   raise RuntimeError("Missing or failing test " + name)
               print("::notice::Passed " + name)

@@ -28,6 +28,64 @@ class RoomLedgerTest {
         originalAmountCents=2000,merchant="商户甲",cardLast4="4321",occurredAt=1768874400000L,
         confidence=100,rawTitle="",rawContent="",fingerprint="A",externalOrderNo="A1")
 
+    @Test fun encryptedRotationAndTrialRestore() = runBlocking {
+        val folder = java.io.File(context.noBackupFilesDir, name).apply { mkdirs() }
+        val app = context
+        val isolated = object : android.content.ContextWrapper(app) {
+            override fun getNoBackupFilesDir() = folder
+            override fun getSharedPreferences(key: String, mode: Int) = app.getSharedPreferences("$name-$key", mode)
+            override fun getDatabasePath(key: String) = app.getDatabasePath(name)
+        }
+        check(!context.getSharedPreferences("backup_schedule_v1", 0).contains("sealed"))
+        try {
+            withDatabase { db ->
+                val live = store(db)
+                val id = SeedData.ACC_CMB_DEBIT
+                live.upsertAccount(live.getAccountById(id)!!.copy(balanceCents=100000,cardLast4="4321"))
+                val provider = LocalEncryptedBackupProvider(live, kotlinx.serialization.json.Json { encodeDefaults = true })
+                val guard = com.howmuch.app.data.repository.RestoreGuard(isolated, provider)
+                val jobs = com.howmuch.app.service.ManagedBackups(isolated,provider,db)
+                val fallback = java.io.File(folder, "pre-restore.hmenc")
+                try {
+                    assertFalse(jobs.info().enabled)
+                    jobs.enable("synthetic-backup-7", null)
+                    assertTrue(jobs.info().enabled)
+                    val work = androidx.work.WorkManager.getInstance(app)
+                        .getWorkInfosForUniqueWork("encrypted-ledger-backup")
+                        .get(10, java.util.concurrent.TimeUnit.SECONDS)
+                    assertTrue(work.any { it.state == androidx.work.WorkInfo.State.ENQUEUED })
+                    val first = jobs.info().copies.single()
+                    assertTrue(first.readBytes().take(4).toByteArray().decodeToString() == "HME1")
+                    assertFalse(isolated.getSharedPreferences("backup_schedule_v1", 0).all.toString().contains("synthetic-backup-7"))
+                    val clean = jobs.read(first.name)
+                    DeduplicationFusionEngine(live, AccountingEngine(live)).ingestParsedEvent(event, LocalRuleCategoryClassifier(live))
+                    assertEquals(98000L, live.getAccountById(id)!!.balanceCents)
+                    assertFalse(guard.restore(clean, "wrong", fallback).success)
+                    assertFalse(fallback.exists())
+                    assertEquals(98000L, live.getAccountById(id)!!.balanceCents)
+                    assertTrue(guard.restore(clean, "synthetic-backup-7", fallback).success)
+                    assertEquals(100000L, live.getAccountById(id)!!.balanceCents)
+                    assertTrue(live.getAllTransactions().isEmpty())
+                    assertTrue(guard.restore(fallback.readBytes(), "synthetic-backup-7", fallback).success)
+                    assertEquals(98000L, live.getAccountById(id)!!.balanceCents)
+                    assertEquals(-2000L, live.entries(live.getAllTransactions().single().id).single().deltaCents)
+                    repeat(7) { jobs.runScheduled() }
+                    assertEquals(7, jobs.info().copies.size)
+                    assertFalse(first.exists())
+                    assertTrue(jobs.info().databaseBytes > 0)
+                } finally { jobs.disable() }
+                assertFalse(jobs.info().enabled)
+                assertTrue(jobs.info().copies.size == 7)
+                assertFalse(isolated.getSharedPreferences("backup_schedule_v1", 0).contains("sealed"))
+            }
+        } finally {
+            context.deleteDatabase(name)
+            context.deleteSharedPreferences("$name-backup_schedule_v1")
+            folder.deleteRecursively()
+        }
+        Unit
+    }
+
     @Test fun rollbackAndConcurrentRetryAcrossReopen() = runBlocking {
         try {
             withDatabase { db ->

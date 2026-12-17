@@ -23,4 +23,17 @@ class LedgerUiTest {
         compose.onNodeWithContentDescription("时间和组合筛选").performClick()
         compose.onNodeWithText("筛选流水").assertExists()
     }
+
+    @Test fun storagePageShowsUsageAndStartsDisabled() {
+        compose.waitUntil(15000) { compose.onAllNodesWithContentDescription("设置与运维").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("设置与运维").performClick()
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("备份与存储"))
+        compose.onNodeWithText("备份与存储").performClick()
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("自动加密备份"))
+        compose.waitUntil(15000) { compose.onAllNodesWithText("数据库文件").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("未启用").assertExists()
+        compose.onNodeWithText("仅本机").assertIsNotEnabled()
+        compose.onNodeWithText("本机与目录").assertIsNotEnabled()
+        compose.onNodeWithText("设备可用空间").assertExists()
+    }
 }

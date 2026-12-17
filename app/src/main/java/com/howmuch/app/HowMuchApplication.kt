@@ -21,6 +21,7 @@ import javax.inject.Inject
 class HowMuchApplication : Application(), Configuration.Provider {
 
     @Inject lateinit var ingestion: com.howmuch.app.service.TransactionIngestionCoordinator
+    @Inject lateinit var backups: com.howmuch.app.service.ManagedBackups
     @Inject lateinit var workerFactory: HiltWorkerFactory
     @Inject lateinit var seeder: DatabaseSeeder
     @Inject lateinit var notificationHubManager: NotificationHubManager
@@ -41,6 +42,7 @@ class HowMuchApplication : Application(), Configuration.Provider {
         if (NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)) {
             HowMuchNotificationListenerService.requestRebindSafe(this)
         }
+        appScope.launch { runCatching { backups.resume() } }
         appScope.launch {
             seeder.ensureSeeded()
             ingestion.recoverNotifications()

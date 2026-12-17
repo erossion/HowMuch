@@ -118,7 +118,7 @@ enum class SettingsSubPage(val title: String) {
     BILL_IMPORT("多平台账单导入与对账"),
     CATEGORIES_TAGS("收支分类与自定义标签"),
     SECURITY("生物识别锁与隐私防窥"),
-    BACKUP_EXTENSIONS("本地加密备份与 AI/同步扩展接口")
+    BACKUP_EXTENSIONS("备份与存储")
 }
 
 @Composable
@@ -184,7 +184,7 @@ private fun SettingsHubList(state: MainUiState, viewModel: MainViewModel, onNavi
         Triple(SettingsSubPage.BILL_IMPORT, Icons.Default.FileUpload, "微信/支付宝(.xlsx/.csv/.zip) · 工行/招行(.xlsx/.csv/.pdf)"),
         Triple(SettingsSubPage.CATEGORIES_TAGS, Icons.Default.Category, "分别管理支出/收入分类、标签与自动旅行标签"),
         Triple(SettingsSubPage.SECURITY, Icons.Default.Lock, "生物解锁(${if (state.settings.biometricLockEnabled) "开" else "关"}) · 宽限期 ${state.settings.lockGracePeriodSeconds}s · 防截屏"),
-        Triple(SettingsSubPage.BACKUP_EXTENSIONS, Icons.Default.Backup, "AES加密备份恢复 · CSV导出 · LLM/云同步扩展接口")
+        Triple(SettingsSubPage.BACKUP_EXTENSIONS, Icons.Default.Backup, "自动加密备份 · 恢复 · 存储管理 · CSV 导出 · AI 分类")
     )
 
     LazyColumn(
@@ -1660,6 +1660,7 @@ private fun BackupExtensionsPage(
 
     var busy by remember { mutableStateOf(false) }
     var restoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var managedCopy by remember { mutableStateOf<String?>(null) }
     var restoreLocal by remember { mutableStateOf(false) }
     var csvConfirm by remember { mutableStateOf(false) }
     val fallback = remember { java.io.File(ctx.noBackupFilesDir, "pre-restore.hmenc") }
@@ -1693,25 +1694,28 @@ private fun BackupExtensionsPage(
         appLockManager.setExternalFlowExempt(false)
         restoreUri = uri
     }
-    if (restoreUri != null || restoreLocal) {
+    if (restoreUri != null || restoreLocal || managedCopy != null) {
         AlertDialog(
-            onDismissRequest = { restoreUri = null; restoreLocal = false },
+            onDismissRequest = { restoreUri = null; restoreLocal = false; managedCopy = null },
             title = { Text("替换整个账本？") },
-            text = { Text("将替换当前账目。使用输入的密码保存恢复前的本机副本，请牢记密码。设备权限与解锁设置保持不变。") },
+            text = { Text("将替换当前账目。使用输入的密码保存恢复前的本机副本，请牢记密码。设备权限与解锁设置保持不变。若已开启自动备份，恢复后的账本将按原密码和目录继续备份。") },
             confirmButton = { TextButton(enabled = !busy && password.isNotBlank(), onClick = {
                 val uri = restoreUri
                 val key = password
+                val copy = managedCopy
+                managedCopy = null
                 val local = restoreLocal
                 restoreLocal = false
                 restoreUri = null
                 transfer {
-                    val data = if (local) fallback.inputStream().use { it.readBounded() }
+                    val data = if (copy != null) viewModel.managedBackups.read(copy)
+                        else if (local) fallback.inputStream().use { it.readBounded() }
                         else ctx.contentResolver.openInputStream(requireNotNull(uri))?.use { it.readBounded() }
                             ?: error("无法读取备份")
                     viewModel.restoreWithRollback(data, key, fallback).message
                 }
             }) { Text("确认替换") } },
-            dismissButton = { TextButton(onClick = { restoreUri = null; restoreLocal = false }) { Text("取消") } }
+            dismissButton = { TextButton(onClick = { restoreUri = null; restoreLocal = false; managedCopy = null }) { Text("取消") } }
         )
     }
     val exportCsvLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
@@ -1771,6 +1775,10 @@ private fun BackupExtensionsPage(
             }
         }
 
+        item {
+            ManagedBackupPanel(viewModel.managedBackups, password, busy, appLockManager,
+                transfer = { operation -> transfer(operation) }, restore = { managedCopy = it })
+        }
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

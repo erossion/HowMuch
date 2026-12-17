@@ -1,4 +1,4 @@
-"""Exercise the published APKs and the downloaded CI Beta artifact on a fresh AVD."""
+"""Exercise the published APKs and a CI or fixed-signed Beta artifact on a fresh AVD."""
 import hashlib
 import os
 from pathlib import Path
@@ -17,6 +17,11 @@ RELEASES = {
 }
 REPORTS = Path("device-results")
 BETA_FILE = Path("packages/app-beta.apk")
+CANDIDATE = ("2.0.0-beta.1", 6)
+PREVIOUS = ("2.0.0-beta", 5)
+PREVIOUS_FILE = Path("packages/previous.apk")
+PREVIOUS_SHA = "6969c372b4ee11612b9865996f47b15c010cca8de88f874707bb9dee3c42d782"
+UPGRADE = os.environ.get("VERIFY_BETA_UPGRADE") == "1"
 
 
 def require(condition, message):
@@ -29,6 +34,11 @@ def run(*args):
 
 
 def download():
+    if UPGRADE:
+        run("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
+            "https://github.com/erossion/HowMuch/releases/download/beta-2.0.0/HowMuch-2.0.0-beta.apk",
+            "-o", PREVIOUS_FILE)
+        require(hashlib.sha256(PREVIOUS_FILE.read_bytes()).hexdigest() == PREVIOUS_SHA, "Prior Beta digest differs")
     for version, digest in RELEASES.items():
         path = Path(f"packages/v{version}.apk")
         run("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
@@ -46,11 +56,13 @@ def notice(result):
         print(result, file=f)
 
 
-def install(path, package, version):
+def install(path, package, version, code=None):
     result = run("adb", "install", "-r", path)
     require("Success" in result, f"Install failed {path} {result}")
     info = shell("dumpsys", "package", package)
-    require(f"versionName={version}" in info, f"Unexpected version for {package}")
+    require(re.search(r"versionName=" + re.escape(version) + r"(\s|$)", info), f"Unexpected version for {package}")
+    if code is not None:
+        require(re.search(rf"versionCode={code}\s", info), f"Unexpected version code for {package}")
     return re.search(r"uid[:=](\d+)", shell("pm", "list", "packages", "-U", package)
                      .split(f"package:{package} ", 1)[1]).group(1)
 
@@ -132,11 +144,15 @@ def check():
         launch(STABLE)
     ui("stable", STABLE, ["流水"])
     notice("Installed and launched published 1.0.0 -> 1.1.0 -> 1.2.0 with the same Android UID")
-    beta_uid = install(BETA_FILE, BETA, "2.0.0-beta")
+    if UPGRADE:
+        beta_uid = install(PREVIOUS_FILE, BETA, *PREVIOUS)
+        notice(f"Installed published {PREVIOUS} SHA256 {PREVIOUS_SHA}")
+    else:
+        beta_uid = install(BETA_FILE, BETA, *CANDIDATE)
     require(beta_uid != original_uid, "Shared UID")
     launch(BETA)
     ledger("empty", ["0 笔 · 待核对 0"])
-    notice("Independent app UIDs and empty Beta ledger verified. CI APK SHA256 " +
+    notice("Independent app UIDs and empty Beta ledger verified. Candidate APK SHA256 " +
            hashlib.sha256(BETA_FILE.read_bytes()).hexdigest())
     shell("pm", "grant", BETA, "android.permission.RECEIVE_SMS")
     require("android.permission.RECEIVE_SMS: granted=true" in shell("dumpsys", "package", BETA),
@@ -162,10 +178,13 @@ def check():
     launch(BETA)
     ledger("after-sms", ["1 笔 · 待核对 1", "18.23", "支出 ¥0.00"])
     notice("Screen-off emulator SMS: one pending 18.23, zero posted expense, no second row for OTP text")
-    require(install(BETA_FILE, BETA, "2.0.0-beta") == beta_uid, "Beta UID changed")
+    require(install(BETA_FILE, BETA, *CANDIDATE) == beta_uid, "Beta UID changed")
     launch(BETA)
     ledger("reinstalled", ["1 笔 · 待核对 1", "18.23"])
-    notice("Same signed optimized Beta reinstalled with test transaction retained")
+    require("android.permission.RECEIVE_SMS: granted=true" in shell("dumpsys", "package", BETA),
+            "Beta SMS permission lost during installation")
+    action = f"Upgraded signed Beta {PREVIOUS} -> {CANDIDATE}" if UPGRADE else "Reinstalled CI build"
+    notice(action + " retaining UID, pending 18.23 and SMS grant")
     shell("pm", "revoke", BETA, "android.permission.RECEIVE_SMS")
     time.sleep(2)
     launch(BETA)

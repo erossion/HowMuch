@@ -58,14 +58,12 @@ class LocalEncryptedBackupProvider @Inject constructor(
         private const val PBKDF2_ITERATIONS = 65536
     }
 
-    override suspend fun exportSnapshot(password: String?): ByteArray {
-        require(!password.isNullOrBlank()) { "加密备份必须输入密码" }
-        val snapshot = store.atomic {
-            val transactions = store.getAllTransactions()
-            val txIds = transactions.mapTo(hashSetOf()) { it.id }
-            HowMuchBackupSnapshot(
+    private suspend fun currentLedger() = store.atomic {
+        val transactions = store.getAllTransactions()
+        val txIds = transactions.mapTo(hashSetOf()) { it.id }
+        HowMuchBackupSnapshot(
             schemaVersion = 2,
-            exportedAt = System.currentTimeMillis(),
+            exportedAt = 0L,
             accounts = store.getAccounts(),
             categories = store.getCategories(),
             tags = store.getTags(),
@@ -77,7 +75,15 @@ class LocalEncryptedBackupProvider @Inject constructor(
             merchantRules = store.getMerchantRules(),
             calibrationLogs = store.getCalibrationLogs()
         )
-        }
+    }
+
+    override suspend fun exportSnapshot(password: String?): ByteArray {
+        require(!password.isNullOrBlank()) { "加密备份必须输入密码" }
+        return encryptSnapshot(currentLedger(), password)
+    }
+
+    private fun encryptSnapshot(ledger: HowMuchBackupSnapshot, password: String): ByteArray {
+        val snapshot = ledger.copy(exportedAt = System.currentTimeMillis())
         validate(snapshot)
         val plainBytes = json.encodeToString(HowMuchBackupSnapshot.serializer(), snapshot)
             .toByteArray(Charsets.UTF_8)
@@ -87,34 +93,32 @@ class LocalEncryptedBackupProvider @Inject constructor(
     }
 
     override suspend fun importSnapshot(data: ByteArray, password: String?): SyncResult =
-        restore(data, password, null)
+        restore(data, password, savePrevious = null)
 
-    suspend fun restore(data: ByteArray, password: String?, savePrevious: ((ByteArray) -> Unit)?): SyncResult {
+    suspend fun restore(
+        data: ByteArray, password: String?,
+        preflight: suspend (HowMuchBackupSnapshot) -> Unit = {},
+        savePrevious: (suspend (ByteArray) -> Unit)?
+    ): SyncResult {
         return runCatching {
+            require(data.size <= 32 * 1024 * 1024)
             val isEncrypted = data.size > MAGIC.size + SALT_LEN + IV_LEN &&
                 data.sliceArray(0 until MAGIC.size).contentEquals(MAGIC)
             require(isEncrypted) { "仅支持加密备份。请使用原版先导出加密文件" }
             require(!password.isNullOrBlank()) { "请输入恢复密码" }
+            // Compare every exported table, including changes without an undo token.
+            val before = currentLedger()
             val plainBytes = decryptAesGcm(data, password)
             val snapshot = json.decodeFromString(
                 HowMuchBackupSnapshot.serializer(),
                 plainBytes.toString(Charsets.UTF_8)
             )
             validate(snapshot)
+            preflight(snapshot)
             store.atomic {
-                savePrevious?.invoke(exportSnapshot(password))
-                store.restoreSnapshot(
-                accounts = snapshot.accounts,
-                categories = snapshot.categories,
-                tags = snapshot.tags,
-                tagRefs = snapshot.tagRefs,
-                transactions = snapshot.transactions,
-                rawEvents = emptyList(),
-                budgets = snapshot.budgets,
-                parseRules = snapshot.parseRules,
-                merchantRules = snapshot.merchantRules,
-                calibrationLogs = snapshot.calibrationLogs
-            )
+                if (before != currentLedger()) throw LedgerChangedDuringRestore()
+                if (savePrevious != null) savePrevious(encryptSnapshot(before, password))
+                snapshot.replaceLedger(store)
             }
             SyncResult(
                 success = true,
@@ -122,9 +126,11 @@ class LocalEncryptedBackupProvider @Inject constructor(
                 importedCount = snapshot.transactions.size
             )
         }.getOrElse { err ->
+            if (err is kotlinx.coroutines.CancellationException) throw err
             SyncResult(
                 success = false,
-                message = "恢复失败：${err.message ?: "密码错误或文件损坏"}"
+                message = if (err is LedgerChangedDuringRestore) "预检期间账本已更新。已保留新流水，请核对后再恢复。"
+                    else "恢复失败，请检查密码、备份内容和剩余空间。当前账本未替换。"
             )
         }
     }
@@ -139,6 +145,11 @@ class LocalEncryptedBackupProvider @Inject constructor(
         val transactions = ids(s.transactions.map { it.id })
         val tags = ids(s.tags.map { it.id })
         ids(s.categories.map { it.id })
+        ids(s.budgets.map { it.id })
+        ids(s.merchantRules.map { it.id })
+        ids(s.parseRules.map { it.id })
+        ids(s.calibrationLogs.map { it.id })
+        require(s.tagRefs.distinct().size == s.tagRefs.size) { "标签关联重复" }
         require(s.transactions.all { it.accountId in accounts &&
             (it.targetAccountId == null || it.targetAccountId in accounts) &&
             it.originalAmountCents >= 0 && it.baseAmountCents >= 0 && it.exchangeRate.isFinite()
@@ -195,4 +206,14 @@ class LocalEncryptedBackupProvider @Inject constructor(
         val bytes = factory.generateSecret(spec).encoded
         return SecretKeySpec(bytes, "AES")
     }
+}
+
+internal class LedgerChangedDuringRestore : IllegalStateException()
+
+internal suspend fun HowMuchBackupSnapshot.replaceLedger(store: AccountingStore) {
+    store.restoreSnapshot(
+        accounts = accounts, categories = categories, tags = tags, tagRefs = tagRefs,
+        transactions = transactions, rawEvents = emptyList(), budgets = budgets,
+        parseRules = parseRules, merchantRules = merchantRules, calibrationLogs = calibrationLogs
+    )
 }

@@ -112,6 +112,8 @@ class MainViewModel @Inject constructor(
     private val llmClassifier: LlmCategoryClassifier,
     private val parserEngine: RuleParserEngine,
     private val billImportReconciler: BillImportReconciler,
+    private val restoreGuard: com.howmuch.app.data.repository.RestoreGuard,
+    val managedBackups: com.howmuch.app.service.ManagedBackups,
     private val backupProvider: LocalEncryptedBackupProvider,
     private val notificationHubManager: NotificationHubManager,
     private val summaryAlarmScheduler: SummaryAlarmScheduler,
@@ -810,13 +812,7 @@ class MainViewModel @Inject constructor(
         backupProvider.exportSnapshot(password)
 
     suspend fun restoreWithRollback(bytes: ByteArray, password: String, file: java.io.File): SyncResult =
-        backupProvider.restore(bytes, password) { previous ->
-            check(previous.size <= 32 * 1024 * 1024)
-            val tmp = java.io.File(file.parentFile, file.name + ".tmp")
-            tmp.outputStream().use { it.write(previous); it.fd.sync() }
-            check(tmp.readBytes().contentEquals(previous))
-            check(tmp.renameTo(file))
-        }
+        restoreGuard.restore(bytes, password, file)
 
     suspend fun exportCsvText(): String =
         backupProvider.exportCsv()

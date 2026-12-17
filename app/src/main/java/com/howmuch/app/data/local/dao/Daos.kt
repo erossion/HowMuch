@@ -111,6 +111,8 @@ interface TagDao {
 
 @Dao
 interface TransactionDao {
+    @Query("SELECT * FROM ledger_entries")
+    suspend fun allEntries(): List<LedgerEntry>
     @Query("SELECT * FROM ledger_entries WHERE transactionId = :id")
     suspend fun entries(id: String): List<LedgerEntry>
     @Query("SELECT * FROM ledger_entries WHERE accountId = :account AND occurredAt > :after")

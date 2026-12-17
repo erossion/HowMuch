@@ -10,10 +10,12 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /** Local credentials never enter portable backups. Missing keys require re-entry. */
-internal object DeviceSecrets {
-    private const val alias = "howmuch.classifier.v2"
-    private const val provider = "AndroidKeyStore"
-    private const val prefix = "keystore-v1:"
+internal object DeviceSecrets : ProtectedValue("howmuch.classifier.v2")
+internal object BackupSecret : ProtectedValue("howmuch.autobackup.v1")
+
+internal open class ProtectedValue(private val alias: String) {
+    private val provider = "AndroidKeyStore"
+    private val prefix = "keystore-v1:"
     @Synchronized
     private fun key(): SecretKey {
         val store = KeyStore.getInstance(provider).apply { load(null) }
@@ -23,6 +25,11 @@ internal object DeviceSecrets {
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .build()
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, provider).apply { init(spec) }.generateKey()
+    }
+
+    @Synchronized
+    fun forget() {
+        KeyStore.getInstance(provider).apply { load(null) }.deleteEntry(alias)
     }
 
     fun seal(value: String): String {
