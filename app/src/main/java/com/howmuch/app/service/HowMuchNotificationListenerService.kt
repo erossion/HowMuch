@@ -173,7 +173,12 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
                 )
 
                 if (!result.isFinancialEvent) return@launch
-                if (result.outcome == null) return@launch
+                val booked = when (val outcome = result.outcome) {
+                    is com.howmuch.app.domain.engine.IngestionOutcome.Created -> outcome.transaction
+                    is com.howmuch.app.domain.engine.IngestionOutcome.Merged -> outcome.transaction
+                    else -> return@launch
+                }
+                if (booked.status != com.howmuch.app.domain.model.TransactionStatus.BOOKED) return@launch
 
                 val shouldCancel = when {
                     pkg == "com.icbc" || pkg.startsWith("com.icbc.") -> settings.cancelIcbcNotify

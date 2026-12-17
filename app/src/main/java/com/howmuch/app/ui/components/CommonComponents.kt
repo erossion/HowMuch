@@ -158,7 +158,7 @@ fun TransactionRowCard(
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = AmountFormatter.formatDateTimeShort(tx.occurredAt),
+                    text = if (tx.dateOnly) "仅日期" else AmountFormatter.formatDateTimeShort(tx.occurredAt),
                     style = tabularNumberStyle(MaterialTheme.typography.bodySmall),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

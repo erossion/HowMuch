@@ -45,11 +45,13 @@ object AmountFormatter {
 
     fun formatDateTimeShort(epochMs: Long): String {
         val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA)
+        fmt.timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
         return fmt.format(Date(epochMs))
     }
 
     fun formatDateHeader(epochMs: Long): String {
         val fmt = SimpleDateFormat("yyyy-MM-dd EEEE", Locale.CHINA)
+        fmt.timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
         return fmt.format(Date(epochMs))
     }
 }

@@ -77,14 +77,16 @@ fun StatsScreen(
     var showCycleStartDialog by remember { mutableStateOf(false) }
 
     val stats = state.cycleStats
-    val breakdown: List<CategoryBreakdownItem> = remember(stats, selectedTab) {
+    var cash by remember { mutableStateOf(false) }
+    val allocated = remember(state.transactions) { com.howmuch.app.domain.engine.refundAllocations(state.transactions) }
+    val breakdown: List<CategoryBreakdownItem> = remember(stats, selectedTab,cash) {
         if (selectedTab == TransactionType.INCOME) stats?.incomeByCategory.orEmpty()
-        else stats?.expenseByCategory.orEmpty()
+        else stats?.expenseByCategory.orEmpty().map { if (cash) it.copy(netCents = it.grossCents) else it }
     }
     val totalForTab = remember(breakdown) { breakdown.sumOf { it.netCents } }
 
     // Build 6-cycle Expense vs Income trend directly from transactions
-    val trendData = remember(state.transactions, state.settings.budgetCycleStartDay, state.cycleOffset) {
+    val trendData = remember(state.transactions, state.settings.budgetCycleStartDay, state.cycleOffset,cash) {
         (-5..0).map { delta ->
             val range = BudgetCycleCalculator.cycleForOffset(
                 state.settings.budgetCycleStartDay,
@@ -94,9 +96,9 @@ fun StatsScreen(
                 it.status == TransactionStatus.BOOKED && it.occurredAt in range.startMs..range.endMs
             }
             val grossExp = inRange.filter { it.type == TransactionType.EXPENSE }.sumOf { it.baseAmountCents }
-            val refSum = inRange.filter { it.type == TransactionType.REFUND }.sumOf { it.baseAmountCents }
-            val exp = (grossExp - refSum).coerceAtLeast(0L)
-            val inc = inRange.filter { it.type == TransactionType.INCOME }.sumOf { it.baseAmountCents }
+            val refSum = inRange.filter { it.type == TransactionType.EXPENSE }.sumOf { allocated[it.id] ?: 0L }
+            val exp = if (cash) grossExp else grossExp - refSum
+            val inc = inRange.filter { it.type == TransactionType.INCOME || (cash && it.type == TransactionType.REFUND) }.sumOf { it.baseAmountCents }
             Triple(range.label.takeLast(5), exp, inc)
         }
     }
@@ -134,15 +136,28 @@ fun StatsScreen(
         }
 
         item {
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                listOf("消费分析","实际资金流").forEachIndexed { i, title ->
+                    SegmentedButton(selected = (i == 1) == cash,onClick = { cash = i == 1 },
+                        shape = SegmentedButtonDefaults.itemShape(i,2)) { Text(title) }
+                }
+            }
+            val refunds = if (cash) stats?.cashRefundCents else stats?.refundOffsetCents
+            Text((if (cash) "实际退款到账 " else "冲回本期原消费 ") + AmountFormatter.formatCentsPlain(refunds ?: 0L))
+            if ((stats?.unallocatedRefundCents ?: 0L) > 0)
+                Text("本期到账待分配 " + AmountFormatter.formatCentsPlain(stats!!.unallocatedRefundCents), style=MaterialTheme.typography.bodySmall)
+            if (cash) Text("内部划转不计收支。趋势图流入含退款，收入分类单列正常收入。", style=MaterialTheme.typography.bodySmall)
+        }
+        item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column {
-                        Text("净支出", style = MaterialTheme.typography.labelSmall)
+                        Text(if (cash) "实际支出" else "净支出", style = MaterialTheme.typography.labelSmall)
                         Text(
-                            AmountFormatter.formatCentsPlain(stats?.netExpenseCents ?: 0L),
+                            AmountFormatter.formatCentsPlain((if (cash) stats?.grossExpenseCents else stats?.netExpenseCents) ?: 0L),
                             style = tabularNumberStyle(MaterialTheme.typography.titleMedium, bold = true),
                             color = colorForTransactionType(TransactionType.EXPENSE)
                         )
@@ -157,7 +172,7 @@ fun StatsScreen(
                     }
                     Column(horizontalAlignment = Alignment.End) {
                         Text("结余", style = MaterialTheme.typography.labelSmall)
-                        val sav = stats?.netSavingsCents ?: 0L
+                        val sav = if (cash && stats != null) stats.incomeCents + stats.cashRefundCents - stats.grossExpenseCents else stats?.netSavingsCents ?: 0L
                         Text(
                             "${if (sav >= 0) "+" else "-"}${AmountFormatter.formatCentsPlain(kotlin.math.abs(sav))}",
                             style = tabularNumberStyle(MaterialTheme.typography.titleMedium, bold = true)

@@ -531,6 +531,10 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun setLedgerDefault(period: String) {
+        viewModelScope.launch { preferencesRepository.setLedgerDefault(period) }
+    }
+
     fun setBudgetCycleStartDay(day: Int) {
         viewModelScope.launch {
             preferencesRepository.setBudgetCycleStartDay(day)

@@ -44,6 +44,7 @@ data class AppSettings(
     val debugCaptureAllNotifications: Boolean = false,
     val customMonitoredPackages: Set<String> = emptySet(),
     val budgetCycleStartDay: Int = 1,
+    val ledgerDefault: String = "MONTH",
     val activeAutoTagId: String? = null,
     val biometricLockEnabled: Boolean = false,
     val lockGracePeriodSeconds: Long = 60L,
@@ -95,6 +96,7 @@ class AppPreferencesRepository @Inject constructor(
         val KEEP_ALIVE_ENABLED = booleanPreferencesKey("keep_alive_enabled")
         val DEBUG_CAPTURE_ALL = booleanPreferencesKey("debug_capture_all")
         val CUSTOM_MONITORED_PACKAGES = stringPreferencesKey("custom_monitored_packages")
+        val LEDGER_DEFAULT = stringPreferencesKey("ledger_default")
         val BUDGET_CYCLE_START_DAY = intPreferencesKey("budget_cycle_start_day")
         val ACTIVE_AUTO_TAG_ID = stringPreferencesKey("active_auto_tag_id")
         val BIOMETRIC_LOCK_ENABLED = booleanPreferencesKey("biometric_lock_enabled")
@@ -181,6 +183,7 @@ class AppPreferencesRepository @Inject constructor(
             keepAliveServiceEnabled = prefs[Keys.KEEP_ALIVE_ENABLED] ?: false,
             debugCaptureAllNotifications = prefs[Keys.DEBUG_CAPTURE_ALL] ?: false,
             customMonitoredPackages = customPkgs,
+            ledgerDefault = prefs[Keys.LEDGER_DEFAULT] ?: "MONTH",
             budgetCycleStartDay = (prefs[Keys.BUDGET_CYCLE_START_DAY] ?: 1).coerceIn(1, 31),
             activeAutoTagId = prefs[Keys.ACTIVE_AUTO_TAG_ID]?.takeIf { it.isNotBlank() },
             biometricLockEnabled = prefs[Keys.BIOMETRIC_LOCK_ENABLED] ?: false,
@@ -282,6 +285,10 @@ class AppPreferencesRepository @Inject constructor(
             if (cleaned.isEmpty()) prefs.remove(Keys.CUSTOM_MONITORED_PACKAGES)
             else prefs[Keys.CUSTOM_MONITORED_PACKAGES] = cleaned.joinToString(",")
         }
+    }
+
+    suspend fun setLedgerDefault(period: String) {
+        context.dataStore.edit { it[Keys.LEDGER_DEFAULT] = period }
     }
 
     suspend fun setBudgetCycleStartDay(day: Int) {

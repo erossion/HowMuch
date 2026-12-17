@@ -17,14 +17,14 @@ object BudgetCycleCalculator {
     fun currentCycle(
         cycleStartDay: Int,
         nowMs: Long = System.currentTimeMillis(),
-        zoneId: ZoneId = ZoneId.systemDefault()
+        zoneId: ZoneId = ledgerZone
     ): CycleRange = cycleForOffset(cycleStartDay, 0, nowMs, zoneId)
 
     fun cycleForOffset(
         cycleStartDay: Int,
         monthOffset: Int,
         referenceNowMs: Long = System.currentTimeMillis(),
-        zoneId: ZoneId = ZoneId.systemDefault()
+        zoneId: ZoneId = ledgerZone
     ): CycleRange {
         val safeDay = cycleStartDay.coerceIn(1, 31)
         val today = Instant.ofEpochMilli(referenceNowMs).atZone(zoneId).toLocalDate()

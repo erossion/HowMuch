@@ -1,5 +1,25 @@
 package com.howmuch.app.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.IconButton
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
+import com.howmuch.app.domain.engine.*
+import kotlinx.serialization.json.Json
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.time.YearMonth
+import java.time.LocalDate
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -90,251 +110,281 @@ fun LedgerScreen(
     onMergeAllHighConfidenceDuplicates: () -> Unit = {},
     onDismissDuplicateGroup: (String) -> Unit = {}
 ) {
-    var activeFilter by remember(initialFilter) { mutableStateOf(initialFilter) }
-    var searchQuery by remember { mutableStateOf("") }
-    var selectedAccountId by remember { mutableStateOf<String?>(null) }
-    var selectedTagId by remember { mutableStateOf<String?>(null) }
-
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("ledger_filters",0) }
+    val scope = rememberCoroutineScope()
+    val today = LocalDate.now(ledgerZone)
+    val default = LedgerPeriod.entries.find { it.name == state.settings.ledgerDefault } ?: LedgerPeriod.MONTH
+    val start = when (initialFilter) {
+        LedgerFilter.PENDING -> LedgerQuery(LedgerPeriod.ALL).toggle("状态",TransactionStatus.PENDING_REVIEW.name)
+        LedgerFilter.ALL -> LedgerQuery(default)
+        else -> LedgerQuery(default).toggle("类型", initialFilter.name)
+    }
+    val saver = remember { Saver<LedgerQuery, String>(
+        save = { Json.encodeToString(LedgerQuery.serializer(),it) },
+        restore = { runCatching { Json.decodeFromString(LedgerQuery.serializer(),it) }.getOrNull() }
+    ) }
+    var query by rememberSaveable(initialFilter,default,stateSaver = saver) { mutableStateOf(start) }
+    var calendar by rememberSaveable { mutableStateOf(false) }
+    var selectedDate by rememberSaveable { mutableStateOf<String?>(null) }
+    var monthValue by rememberSaveable { mutableStateOf(YearMonth.from(today).toString()) }
+    var panel by remember { mutableStateOf(false) }
+    var savedOpen by remember { mutableStateOf(false) }
+    var historyEnabled by remember { mutableStateOf(prefs.getBoolean("enabled",false)) }
+    var saved by remember { mutableStateOf(prefs.getStringSet("saved",emptySet()).orEmpty().toSet()) }
+    var history by remember { mutableStateOf(prefs.getStringSet("recent",emptySet()).orEmpty().toSet()) }
     var mergeSelectMode by remember { mutableStateOf(false) }
-    var mergeSelectedIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var mergeSelectedIds by remember(query,selectedDate) { mutableStateOf<List<String>>(emptyList()) }
     var showBatchSheet by remember { mutableStateOf(false) }
     var showDuplicateDialog by remember { mutableStateOf(false) }
-
     val accountMap = remember(state.accounts) { state.accounts.associateBy { it.id } }
     val categoryMap = remember(state.categories) { state.categories.associateBy { it.id } }
     val tagMap = remember(state.tags) { state.tags.associateBy { it.id } }
-
-    val filtered = remember(state.transactions, activeFilter, searchQuery, selectedAccountId, selectedTagId, state.txTagMap) {
-        state.transactions.filter { tx ->
-            if (tx.status == TransactionStatus.IGNORED && activeFilter != LedgerFilter.PENDING) return@filter false
-            val matchesFilter = when (activeFilter) {
-                LedgerFilter.ALL -> tx.status != TransactionStatus.IGNORED
-                LedgerFilter.EXPENSE -> tx.type == TransactionType.EXPENSE
-                LedgerFilter.INCOME -> tx.type == TransactionType.INCOME
-                LedgerFilter.TRANSFER -> tx.type == TransactionType.TRANSFER
-                LedgerFilter.REFUND -> tx.type == TransactionType.REFUND
-                LedgerFilter.PENDING -> tx.status == TransactionStatus.PENDING_REVIEW ||
-                    tx.categoryId == SeedData.CAT_EXPENSE_UNCATEGORIZED ||
-                    tx.categoryId == SeedData.CAT_INCOME_UNCATEGORIZED
-            }
-            val matchesAccount = selectedAccountId == null ||
-                tx.accountId == selectedAccountId ||
-                tx.targetAccountId == selectedAccountId
-            val matchesTag = selectedTagId == null ||
-                selectedTagId in state.txTagMap[tx.id].orEmpty()
-            val q = searchQuery.trim()
-            val matchesSearch = q.isBlank() ||
-                tx.title.contains(q, true) ||
-                tx.userNote.contains(q, true) ||
-                tx.autoNote.contains(q, true) ||
-                tx.merchant?.contains(q, true) == true
-            matchesFilter && matchesAccount && matchesTag && matchesSearch
+    val index = remember(state.transactions,accountMap,categoryMap,tagMap,state.txTagMap,state.duplicateSuspects) {
+        LedgerIndex(state.transactions,state.accounts,state.categories,state.tags,state.txTagMap,
+            state.duplicateSuspects.flatMap { listOf(it.primary.id,it.duplicate.id) }.toSet())
+    }
+    val budgetDay = state.settings.budgetCycleStartDay
+    val normal = query.range(today,budgetDay)
+    val month = if (calendar) YearMonth.parse(monthValue)
+        else if (query.period == LedgerPeriod.ALL) YearMonth.from(today) else YearMonth.from(normal.startMs.ledgerDate())
+    val effective = if (calendar) query.month(month) else query
+    val result = remember(index,effective,today,budgetDay) { index.search(effective,today,budgetDay) }
+    val selected = if (calendar) selectedDate?.let { LocalDate.parse(it) } else null
+    val filtered = remember(result,selected) {
+        if (selected == null) result.rows else result.rows.filter { it.occurredAt.ledgerDate() == selected }
+    }
+    val totals = remember(filtered,index) { ledgerTotals(filtered,index.allocation) }
+    val uncatExpenses = remember(filtered) { filtered.filter {
+        it.type == TransactionType.EXPENSE && it.status == TransactionStatus.BOOKED &&
+            it.categoryId == SeedData.CAT_EXPENSE_UNCATEGORIZED
+    } }
+    val suspects = remember(filtered,state.duplicateSuspects) {
+        val ids = filtered.mapTo(hashSetOf()) { it.id }
+        state.duplicateSuspects.filter { it.primary.id in ids && it.duplicate.id in ids }
+    }
+    val listState = rememberLazyListState()
+    val searchState = rememberLazyListState()
+    val calendarState = rememberLazyListState()
+    val isSearching = query.text.isNotBlank()
+    val visibleState = if (calendar) calendarState else if (isSearching) searchState else listState
+    val scopeLabel = if (selected != null) selected.toString() else result.range.label
+    val format = { value: Long -> AmountFormatter.formatCentsPlain(value) }
+    fun jump(value: YearMonth) {
+        if (calendar) monthValue = value.toString() else query = query.month(value)
+        selectedDate = null
+        scope.launch { visibleState.scrollToItem(0) }
+    }
+    fun rememberSearch() {
+        if (historyEnabled && isSearching) {
+            history = (listOf(query.text.trim()) + history).distinct().take(10).toSet()
+            prefs.edit().putStringSet("recent",history).apply()
         }
     }
-
-    val dayFormat = remember { SimpleDateFormat("yyyy-MM-dd", Locale.CHINA) }
-    val groupedByDay = remember(filtered) {
-        filtered.groupBy { dayFormat.format(Date(it.occurredAt)) }
+    var exportRows by remember { mutableStateOf<List<TransactionEntity>>(emptyList()) }
+    var confirmExport by remember { mutableStateOf(false) }
+    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        val rows = exportRows
+        exportRows = emptyList()
+        if (uri != null && rows.isNotEmpty()) scope.launch {
+            val success = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = ledgerCsv(rows,state.accounts,state.categories)
+                    requireNotNull(context.contentResolver.openOutputStream(uri,"wt")).use { it.write(text.toByteArray()) }
+                }.isSuccess
+            }
+            Toast.makeText(context,if (success) "已写入 ${rows.size} 笔" else "导出失败，请检查文件权限",Toast.LENGTH_LONG).show()
+        }
     }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp)
-    ) {
-        Spacer(Modifier.height(6.dp))
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-            placeholder = { Text("搜索商户、备注、明细...") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Spacer(Modifier.height(8.dp))
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(LedgerFilter.entries) { filter ->
-                FilterChip(
-                    selected = activeFilter == filter,
-                    onClick = { activeFilter = filter },
-                    label = { Text(filter.label) }
-                )
-            }
+    if (confirmExport) AlertDialog(onDismissRequest={confirmExport=false},title={Text("导出明文 CSV")},
+        text={Text("$scopeLabel · ${filtered.size} 笔，包含备注、账户和订单号。请妥善保管。")},
+        confirmButton={TextButton(onClick={confirmExport=false; exportRows=filtered; exporter.launch("HowMuch-$today.csv")}){Text("选择位置")}},
+        dismissButton={TextButton(onClick={confirmExport=false}){Text("取消")}})
+    if (panel) LedgerFilters(state,query,today,month,{panel=false}, { q ->
+        saved = saved + Json.encodeToString(LedgerQuery.serializer(),q)
+        prefs.edit().putStringSet("saved",saved).apply()
+    }) {
+        query = it
+        if (calendar) {
+            calendar = false
+            selectedDate = null
         }
-
-        if (state.accounts.isNotEmpty() || state.tags.isNotEmpty()) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                item {
-                    FilterChip(
-                        selected = selectedAccountId == null && selectedTagId == null,
-                        onClick = { selectedAccountId = null; selectedTagId = null },
-                        label = { Text("全账户/全标签") }
-                    )
-                }
-                items(state.accounts) { acc ->
-                    FilterChip(
-                        selected = selectedAccountId == acc.id,
-                        onClick = { selectedAccountId = if (selectedAccountId == acc.id) null else acc.id },
-                        label = { Text(acc.name) }
-                    )
-                }
-                items(state.tags) { tag ->
-                    FilterChip(
-                        selected = selectedTagId == tag.id,
-                        onClick = { selectedTagId = if (selectedTagId == tag.id) null else tag.id },
-                        label = { Text("#${tag.name}") }
-                    )
-                }
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            val uncatExpenses = state.transactions.filter {
-                it.status == TransactionStatus.BOOKED && it.categoryId == SeedData.CAT_EXPENSE_UNCATEGORIZED
-            }
-            if (uncatExpenses.isNotEmpty()) {
-                AssistChip(
-                    onClick = { showBatchSheet = true },
-                    leadingIcon = { Icon(Icons.Default.DoneAll, null) },
-                    label = { Text("批量归类 (${uncatExpenses.size})") }
-                )
-            }
-            AssistChip(
-                onClick = {
-                    mergeSelectMode = !mergeSelectMode
-                    mergeSelectedIds = emptyList()
-                },
-                leadingIcon = { Icon(Icons.Default.CallMerge, null) },
-                label = { Text(if (mergeSelectMode) "取消合并" else "手动合并两笔") }
-            )
-            if (mergeSelectMode && mergeSelectedIds.size == 2) {
-                Button(onClick = {
-                    onManualMerge(mergeSelectedIds[0], mergeSelectedIds[1])
-                    mergeSelectMode = false
-                    mergeSelectedIds = emptyList()
-                }) {
-                    Text("确认合并")
-                }
-            }
-        }
-
-        if (state.duplicateSuspects.isNotEmpty()) {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("检测到 ${state.duplicateSuspects.size} 组疑似重复账", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                        Text("含同日银行无时分秒流水/相近时间同额", style = MaterialTheme.typography.bodySmall)
-                    }
-                    Button(onClick = { showDuplicateDialog = true }) {
-                        Text("核对/合并")
-                    }
-                }
-            }
-        }
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            groupedByDay.forEach { (_, dayTxs) ->
-                val dayExpense = dayTxs.filter { it.type == TransactionType.EXPENSE && it.status == TransactionStatus.BOOKED }
-                    .sumOf { it.baseAmountCents }
-                val dayIncome = dayTxs.filter { it.type == TransactionType.INCOME && it.status == TransactionStatus.BOOKED }
-                    .sumOf { it.baseAmountCents }
-
-                item(key = "hdr_${dayTxs.first().id}") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp, bottom = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = AmountFormatter.formatDateHeader(dayTxs.first().occurredAt),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (dayExpense > 0L) {
-                                Text(
-                                    text = "支 -${AmountFormatter.formatCentsPlain(dayExpense)}",
-                                    style = tabularNumberStyle(MaterialTheme.typography.labelMedium),
-                                    color = colorForTransactionType(TransactionType.EXPENSE)
-                                )
-                            }
-                            if (dayIncome > 0L) {
-                                Text(
-                                    text = "收 +${AmountFormatter.formatCentsPlain(dayIncome)}",
-                                    style = tabularNumberStyle(MaterialTheme.typography.labelMedium),
-                                    color = colorForTransactionType(TransactionType.INCOME)
-                                )
-                            }
+        panel = false
+        scope.launch { listState.scrollToItem(0); searchState.scrollToItem(0) }
+    }
+    if (savedOpen) AlertDialog(onDismissRequest = { savedOpen=false },title={Text("常用筛选和搜索历史")},
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (saved.isEmpty()) Text("在筛选面板底部保存常用组合。")
+                saved.forEach { raw ->
+                    val stored = runCatching { Json.decodeFromString(LedgerQuery.serializer(),raw) }.getOrNull()
+                    if (stored != null) Row(verticalAlignment=Alignment.CenterVertically) {
+                        TextButton(onClick = { query=stored; calendar=false; savedOpen=false },modifier=Modifier.weight(1f)) {
+                            Text(listOf(stored.period.label,stored.text,stored.from,stored.to,stored.groups.keys.joinToString(" · "),
+                                stored.min,stored.max,stored.sort.label).filter { it.isNotBlank() }.joinToString(" "))
                         }
+                        IconButton(onClick={saved=saved-raw; prefs.edit().putStringSet("saved",saved).apply()}) { Icon(Icons.Default.Delete,"删除筛选") }
                     }
                 }
-
-                items(dayTxs, key = { it.id }) { tx ->
-                    val isSelected = tx.id in mergeSelectedIds
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("在本机记录已提交的搜索",Modifier.weight(1f))
+                    Switch(historyEnabled,{ historyEnabled=it; prefs.edit().putBoolean("enabled",it).apply() })
+                }
+                history.forEach { past ->
+                    TextButton(onClick={query=query.copy(text=past,searchAll=true); calendar=false; savedOpen=false}) { Text(past) }
+                }
+                TextButton(onClick={history=emptySet();prefs.edit().remove("recent").apply()}){Text("清空搜索历史")}
+            }
+        }, confirmButton = { TextButton(onClick={savedOpen=false}){ Text("关闭") } })
+    Column(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
+        Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { jump(month.minusMonths(1)) }) { Icon(Icons.Default.ChevronLeft,"上个月") }
+            TextButton(onClick = { panel = true },modifier = Modifier.weight(1f)) {
+                Text(if (calendar || query.period !in listOf(LedgerPeriod.MONTH,LedgerPeriod.LAST_MONTH,LedgerPeriod.CUSTOM))
+                    (if (calendar) "${month.year}年${month.monthValue}月" else query.period.label)
+                    else "${month.year}年${month.monthValue}月",fontWeight=FontWeight.Bold)
+            }
+            IconButton(onClick = { jump(month.plusMonths(1)) }) { Icon(Icons.Default.ChevronRight,"下个月") }
+            TextButton(onClick = {
+                if (calendar) { jump(YearMonth.from(today)); selectedDate = today.toString() }
+                else query=query.copy(period=LedgerPeriod.TODAY,searchAll=false)
+            }) { Text("今天") }
+            IconButton(onClick = {
+                if (!calendar) monthValue=month.toString()
+                selectedDate=null
+                calendar=!calendar
+            }) { Icon(if (calendar) Icons.Default.List else Icons.Default.CalendarMonth,if (calendar) "流水列表" else "收支日历") }
+        }
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            OutlinedTextField(value=query.text,onValueChange={ text ->
+                query=query.copy(text=text,searchAll=if (text.isBlank() || query.text.isBlank()) true else query.searchAll)
+                if (text.isNotBlank()) calendar=false
+            },modifier=Modifier.weight(1f),singleLine=true,leadingIcon={Icon(Icons.Default.Search,null)},
+                placeholder={Text("搜索全部历史")},trailingIcon={
+                    if (isSearching) IconButton(onClick={query=query.copy(text="",searchAll=true)}) { Icon(Icons.Default.Close,"退出搜索") }
+                },keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),
+                keyboardActions=KeyboardActions(onSearch={rememberSearch();defaultKeyboardAction(ImeAction.Search)}))
+            IconButton(onClick={panel=true}) { Icon(Icons.Default.Tune,"时间和组合筛选") }
+            IconButton(onClick={savedOpen=true}) { Icon(Icons.Default.BookmarkBorder,"常用筛选和搜索历史") }
+        }
+        if (isSearching && !calendar) {
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                TextButton(onClick={query=query.copy(searchAll=!query.searchAll)}) { Text(if (query.searchAll) "全部历史 ▾" else "当前范围 ▾") }
+                Text("金额=20  尾号=4321  单号=A1", style=MaterialTheme.typography.labelSmall)
+            }
+        }
+        LazyColumn(state=visibleState,modifier=Modifier.fillMaxSize(),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+            item {
+                LazyRow(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                    item { FilterChip(query.groups.isEmpty(),{query=LedgerQuery(default);selectedDate=null},label={Text("清空筛选")}) }
+                    item { FilterChip(query.groups.isNotEmpty(),{panel=true},label={Text("筛选 · ${query.groups.size}")}) }
+                    item { FilterChip("待分类" in query.groups,{query=query.toggle("待分类","待分类")},label={Text("待分类")}) }
+                    item { FilterChip("PENDING_REVIEW" in query.groups["状态"].orEmpty(),{query=query.toggle("状态","PENDING_REVIEW")},label={Text("待核对")}) }
+                    items(TransactionType.entries) { type ->
+                        FilterChip(type.name in query.groups["类型"].orEmpty(),{query=query.toggle("类型",type.name)},label={Text(type.label)})
+                    }
+                }
+            }
+            if (calendar) item {
+                IncomeCalendar(month,result.rows,index.allocation,selected,today) { selectedDate = it?.toString() }
+            }
+            item {
+                Surface(shape = MaterialTheme.shapes.large,color=MaterialTheme.colorScheme.secondaryContainer) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+                        Text("$scopeLabel · ${filtered.size} 笔 · 待核对 ${totals.pending}",style=MaterialTheme.typography.labelMedium)
+                        Text("支出 ${format(totals.expense)}   收入 ${format(totals.income)}",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.Bold)
+                        Text("退款到账 ${format(totals.refunds)}   转账 ${format(totals.transfers)}",style=MaterialTheme.typography.bodySmall)
+                        Text("消费净额 ${format(totals.netExpense)} · 仅汇总已入账", style=MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            if (result.excluded>0) item {
+                TextButton(onClick={query=query.copy(includeUndatedTimes=!query.includeUndatedTimes)}) {
+                    Text("${result.excluded} 笔仅有日期 · " + if (query.includeUndatedTimes) "移出结果" else "纳入查看")
+                }
+            }
+            item {
+                LazyRow(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                    if (uncatExpenses.isNotEmpty()) item {
+                        AssistChip(onClick={showBatchSheet=true},label={Text("批量归类 ${uncatExpenses.size}")})
+                    }
+                    if (suspects.isNotEmpty()) item {
+                        AssistChip(onClick={showDuplicateDialog=true},label={Text("疑似重复 ${suspects.size}")})
+                    }
+                    if (filtered.isNotEmpty()) item {
+                        AssistChip(onClick={confirmExport=true},label={Text("导出结果")})
+                    }
+                    if (filtered.size>=2) item {
+                        AssistChip(onClick={mergeSelectMode=!mergeSelectMode;mergeSelectedIds=emptyList()},
+                            label={Text(if (mergeSelectMode) "取消合并" else "手动合并")})
+                    }
+                    if (mergeSelectMode && mergeSelectedIds.size==2) item {
+                        Button(onClick={
+                            onManualMerge(mergeSelectedIds[0],mergeSelectedIds[1])
+                            mergeSelectMode=false
+                            mergeSelectedIds=emptyList()
+                        }) { Text("保留首笔并合并") }
+                    }
+                }
+            }
+            if (filtered.isEmpty()) item {
+                Column(Modifier.fillMaxWidth().padding(20.dp),horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("当前条件下没有流水")
+                    TextButton(onClick={query=LedgerQuery(LedgerPeriod.ALL);calendar=false}) { Text("查看全部历史") }
+                }
+            }
+            itemsIndexed(filtered,key={_,tx->tx.id}) { position,tx ->
+                Column {
+                    if (position==0 || filtered[position-1].occurredAt.ledgerDate()!=tx.occurredAt.ledgerDate()) {
+                        Text(tx.occurredAt.ledgerDate().toString(),style=MaterialTheme.typography.labelLarge,
+                            fontWeight=FontWeight.Bold,modifier=Modifier.padding(vertical=6.dp))
+                    }
+                    if (tx.reviewReason!=null) Text(tx.reviewReason,color=MaterialTheme.colorScheme.error,
+                        style=MaterialTheme.typography.labelMedium)
+                    val isSelected=tx.id in mergeSelectedIds
                     TransactionRowCard(
-                        tx = tx,
-                        accountName = accountMap[tx.accountId]?.name ?: "账户",
-                        targetAccountName = tx.targetAccountId?.let { accountMap[it]?.name },
-                        categoryName = tx.categoryId?.let { categoryMap[it]?.name },
-                        tagNames = state.txTagMap[tx.id].orEmpty().mapNotNull { tagMap[it]?.name },
-                        selected = isSelected,
-                        onClick = {
+                        tx=tx, accountName=if (tx.reviewReason?.startsWith("资金账户")==true) "账户待定" else accountMap[tx.accountId]?.name ?: "账户",
+                        targetAccountName=tx.targetAccountId?.let { accountMap[it]?.name },
+                        categoryName=tx.categoryId?.let { categoryMap[it]?.name },
+                        tagNames=state.txTagMap[tx.id].orEmpty().mapNotNull { tagMap[it]?.name },
+                        selected=isSelected,onClick={
                             if (mergeSelectMode) {
-                                mergeSelectedIds = when {
-                                    isSelected -> mergeSelectedIds - tx.id
-                                    mergeSelectedIds.size < 2 -> mergeSelectedIds + tx.id
-                                    else -> listOf(mergeSelectedIds[1], tx.id)
+                                mergeSelectedIds=when {
+                                    isSelected -> mergeSelectedIds-tx.id
+                                    mergeSelectedIds.size < 2 -> mergeSelectedIds+tx.id
+                                    else -> listOf(mergeSelectedIds[1],tx.id)
                                 }
                             } else {
+                                rememberSearch()
                                 onOpenTransaction(tx)
                             }
-                        }
-                    )
+                        })
                 }
             }
-            item { Spacer(Modifier.height(80.dp)) }
+            item { Spacer(Modifier.height(88.dp)) }
         }
     }
 
-    if (showDuplicateDialog && state.duplicateSuspects.isNotEmpty()) {
+    if (showDuplicateDialog && suspects.isNotEmpty()) {
         DuplicateReviewDialog(
-            suspects = state.duplicateSuspects,
+            suspects = suspects,
             accountMap = accountMap,
             onDismiss = { showDuplicateDialog = false },
             onMergeGroup = onMergeDuplicateGroup,
-            onMergeAllHighConfidence = onMergeAllHighConfidenceDuplicates,
+            onMergeAllHighConfidence = { suspects.filter { it.highConfidence }.forEach(onMergeDuplicateGroup) },
             onDismissPair = onDismissDuplicateGroup
         )
     }
 
     if (showBatchSheet) {
-        val uncatExpenses = state.transactions.filter {
-            it.status == TransactionStatus.BOOKED && it.categoryId == SeedData.CAT_EXPENSE_UNCATEGORIZED
-        }
         val expCats = state.categories.filter { it.type == TransactionType.EXPENSE && !it.isUncategorized }
         var chosenCatId by remember { mutableStateOf(expCats.firstOrNull()?.id.orEmpty()) }
         AlertDialog(
             onDismissRequest = { showBatchSheet = false },
             title = { Text("一键批量归类 (${uncatExpenses.size} 笔待分类支出)") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("$scopeLabel · 合计 ${format(uncatExpenses.sumOf { it.baseAmountCents })} · 仅本次筛选内的待分类支出，不学习商户")
                     expCats.forEach { cat ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),

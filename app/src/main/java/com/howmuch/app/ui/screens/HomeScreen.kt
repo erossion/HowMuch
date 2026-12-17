@@ -224,7 +224,7 @@ fun HomeScreen(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("待处理账目提醒", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                         Text(
-                                            text = "待分类 ${state.pendingUncategorizedCount} 笔 · 低置信待确认 ${state.pendingReviewCount} 笔",
+                                            text = "待分类 ${state.pendingUncategorizedCount} 笔 · 待核对 ${state.pendingReviewCount} 笔",
                                             style = MaterialTheme.typography.bodySmall
                                         )
                                     }
@@ -256,8 +256,8 @@ fun HomeScreen(
 
                 DashboardCardType.NET_WORTH -> {
                     item(key = cardType.name) {
-                        val assets = state.accounts.filter { it.type != AccountType.CREDIT_CARD }.sumOf { it.balanceCents }
-                        val debt = state.accounts.filter { it.type == AccountType.CREDIT_CARD }.sumOf { it.creditUsedCents }
+                        val assets = state.accounts.sumOf { if (it.type == AccountType.CREDIT_CARD) (-it.creditUsedCents).coerceAtLeast(0L) else it.balanceCents }
+                        val debt = state.accounts.filter { it.type == AccountType.CREDIT_CARD }.sumOf { it.creditUsedCents.coerceAtLeast(0L) }
                         val netWorth = assets - debt
                         Card(modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenAccounts)) {
                             Row(
@@ -273,7 +273,7 @@ fun HomeScreen(
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
                                     Text("总资产 ${AmountFormatter.formatCentsPlain(assets)}", style = MaterialTheme.typography.bodySmall)
-                                    Text("信用卡待还 ${AmountFormatter.formatCentsPlain(debt)}", style = MaterialTheme.typography.bodySmall, color = colorForTransactionType(TransactionType.EXPENSE))
+                                    Text("信用卡欠款 ${AmountFormatter.formatCentsPlain(debt)}", style = MaterialTheme.typography.bodySmall, color = colorForTransactionType(TransactionType.EXPENSE))
                                 }
                             }
                         }
@@ -318,7 +318,7 @@ fun HomeScreen(
                                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                             Text("${card.name} · 距还款日 ${info.daysUntilRepayment} 天", style = MaterialTheme.typography.bodySmall)
                                             Text(
-                                                text = "待还 ${AmountFormatter.formatCentsPlain(card.creditUsedCents)}",
+                                                text = (if (card.creditUsedCents < 0) "溢缴款 " else "账面欠款 ") + AmountFormatter.formatCentsPlain(card.creditUsedCents),
                                                 style = tabularNumberStyle(MaterialTheme.typography.bodySmall, bold = true)
                                             )
                                         }

@@ -145,34 +145,8 @@ class LocalEncryptedBackupProvider @Inject constructor(
     override suspend fun syncNow(): SyncResult =
         SyncResult(success = false, message = "当前为纯本地离线模式，云端同步接口已就绪，后续接入后可一键同步")
 
-    suspend fun exportCsv(): String {
-        val txs = store.getAllTransactions()
-        val accounts = store.getAccounts().associateBy { it.id }
-        val categories = store.getCategories().associateBy { it.id }
-        val sb = StringBuilder()
-        sb.appendLine("\uFEFF交易ID,日期时间,类型,标题,分类,账户,目标账户,金额(元),原币种,原币金额,状态,用户备注,系统细节备注")
-        for (tx in txs) {
-            val accName = accounts[tx.accountId]?.name.orEmpty()
-            val targetName = tx.targetAccountId?.let { accounts[it]?.name }.orEmpty()
-            val catName = tx.categoryId?.let { categories[it]?.name } ?: (tx.transferSubType?.label.orEmpty())
-            val row = listOf(
-                tx.id,
-                java.time.Instant.ofEpochMilli(tx.occurredAt).atZone(java.time.ZoneId.systemDefault()).toOffsetDateTime().toString(),
-                tx.type.label,
-                tx.title,
-                catName,
-                accName,
-                targetName,
-                String.format(java.util.Locale.US, "%.2f", tx.baseAmountCents / 100.0),
-                tx.originalCurrency,
-                String.format(java.util.Locale.US, "%.2f", tx.originalAmountCents / 100.0),
-                tx.status.label,
-                tx.userNote,
-                tx.autoNote
-            ).joinToString(",") { cell -> "\"${cell.replace("\"", "\"\"")}\"" }
-            sb.appendLine(row)
-        }
-        return sb.toString()
+    suspend fun exportCsv(): String = store.atomic {
+        ledgerCsv(store.getAllTransactions(), store.getAccounts(), store.getCategories())
     }
 
     private fun encryptAesGcm(plain: ByteArray, password: String): ByteArray {

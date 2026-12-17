@@ -304,7 +304,7 @@ private fun QuickCategorizeHost(
 
             // Type quick switcher (Expense / Income / Transfer)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(TransactionType.EXPENSE, TransactionType.INCOME, TransactionType.TRANSFER).forEach { t ->
+                listOf(TransactionType.EXPENSE, TransactionType.INCOME, TransactionType.REFUND).forEach { t ->
                     FilterChip(
                         selected = selectedType == t,
                         onClick = {

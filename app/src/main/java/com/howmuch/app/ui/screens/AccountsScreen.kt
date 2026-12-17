@@ -69,8 +69,8 @@ fun AccountsScreen(
     val regularAssetAccounts = allAssets.filter { it.type != AccountType.INVESTMENT }
     val investmentAccounts = allAssets.filter { it.type == AccountType.INVESTMENT }
     val creditCards = state.accounts.filter { it.type == AccountType.CREDIT_CARD }
-    val totalAssets = allAssets.sumOf { it.balanceCents }
-    val totalDebt = creditCards.sumOf { it.creditUsedCents }
+    val totalAssets = allAssets.sumOf { it.balanceCents } + creditCards.sumOf { (-it.creditUsedCents).coerceAtLeast(0L) }
+    val totalDebt = creditCards.sumOf { it.creditUsedCents.coerceAtLeast(0L) }
     val netWorth = totalAssets - totalDebt
 
     val unresolvedLogs = state.calibrationLogs.filter { !it.resolved }
@@ -128,7 +128,7 @@ fun AccountsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(log.note, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                        Text(log.note + "\n未解释差额 " + java.math.BigDecimal.valueOf(log.unexplainedCents ?: log.deltaCents, 2).toPlainString() + " 元", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
                         TextButton(onClick = { onResolveCalibrationLog(log) }) { Text("已知晓") }
                     }
                 }
@@ -298,7 +298,7 @@ fun AccountsScreen(
 
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(
-                            "当前待还 ${AmountFormatter.formatCentsPlain(card.creditUsedCents)}",
+                            (if (card.creditUsedCents < 0) "溢缴款 " else "账面欠款 ") + AmountFormatter.formatCentsPlain(card.creditUsedCents),
                             style = tabularNumberStyle(MaterialTheme.typography.bodyMedium, bold = true),
                             color = colorForTransactionType(TransactionType.EXPENSE)
                         )
@@ -418,7 +418,7 @@ private fun EditAccountDialog(
                 OutlinedTextField(
                     value = balanceText,
                     onValueChange = { balanceText = it },
-                    label = { Text(if (type == AccountType.CREDIT_CARD) "当前已用待还 (元)" else if (type == AccountType.INVESTMENT) "当前账户总权益 (元)" else "当前余额 (元)") },
+                    label = { Text(if (type == AccountType.CREDIT_CARD) "账面欠款，溢缴款填负数 (元)" else if (type == AccountType.INVESTMENT) "当前账户总权益 (元)" else "当前余额 (元)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true
                 )
@@ -461,7 +461,7 @@ private fun EditAccountDialog(
                         institution = institution.trim(),
                         cardLast4 = last4.takeIf { it.length == 4 },
                         balanceCents = if (type == AccountType.CREDIT_CARD) 0L else amtCents,
-                        creditUsedCents = if (type == AccountType.CREDIT_CARD) amtCents.coerceAtLeast(0L) else 0L,
+                        creditUsedCents = if (type == AccountType.CREDIT_CARD) amtCents else 0L,
                         creditLimitCents = if (type == AccountType.CREDIT_CARD) limCents.coerceAtLeast(0L) else 0L,
                         billingDay = if (type == AccountType.CREDIT_CARD) (billDay.toIntOrNull() ?: 10).coerceIn(1, 31) else null,
                         repaymentDay = if (type == AccountType.CREDIT_CARD) (repayDay.toIntOrNull() ?: 28).coerceIn(1, 31) else null

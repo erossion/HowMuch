@@ -157,7 +157,7 @@ fun SettingsFlowHost(
         HorizontalDivider()
 
         when (currentPage) {
-            SettingsSubPage.HUB -> SettingsHubList(state) { currentPage = it }
+            SettingsSubPage.HUB -> SettingsHubList(state, viewModel) { currentPage = it }
             SettingsSubPage.NOTIFICATIONS -> NotificationSettingsPage(state, viewModel, appLockManager)
             SettingsSubPage.PERMISSIONS -> PermissionHealthPage(state, viewModel, appLockManager)
             SettingsSubPage.RULE_SANDBOX -> RuleSandboxPage(state, viewModel)
@@ -170,7 +170,7 @@ fun SettingsFlowHost(
 }
 
 @Composable
-private fun SettingsHubList(state: MainUiState, onNavigate: (SettingsSubPage) -> Unit) {
+private fun SettingsHubList(state: MainUiState, viewModel: MainViewModel, onNavigate: (SettingsSubPage) -> Unit) {
     val entries = listOf(
         Triple(
             SettingsSubPage.NOTIFICATIONS,
@@ -189,6 +189,30 @@ private fun SettingsHubList(state: MainUiState, onNavigate: (SettingsSubPage) ->
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        item {
+            var show by remember { mutableStateOf(false) }
+            val periods = com.howmuch.app.domain.engine.LedgerPeriod.entries.filter { it.name != "CUSTOM" }
+            val selected = periods.find { it.name == state.settings.ledgerDefault } ?: periods.first()
+            Card(Modifier.fillMaxWidth().clickable { show = true }) {
+                Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("流水默认时间范围")
+                    Text(selected.label, color = MaterialTheme.colorScheme.primary)
+                }
+            }
+            if (show) AlertDialog(
+                onDismissRequest = { show = false },
+                title = { Text("流水默认时间范围") },
+                text = {
+                    LazyColumn {
+                        items(periods) { period ->
+                            TextButton(onClick = { viewModel.setLedgerDefault(period.name); show = false }) {
+                                Text((if (period == selected) "✓ " else "") + period.label)
+                            }
+                        }
+                    }
+                }, confirmButton = { TextButton(onClick = { show = false }) { Text("关闭") } }
+            )
+        }
         items(entries) { (page, icon, subtitle) ->
             Card(modifier = Modifier.fillMaxWidth().clickable { onNavigate(page) }) {
                 Row(
