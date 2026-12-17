@@ -8,6 +8,14 @@ import com.howmuch.app.domain.model.TransactionType
 import com.howmuch.app.domain.model.TransferSubType
 
 class RoomConverters {
+    @androidx.room.TypeConverter
+    fun encodeEvidence(values: List<com.howmuch.app.data.local.entity.SourceEvidence>): String =
+        kotlinx.serialization.json.Json.encodeToString(kotlinx.serialization.builtins.ListSerializer(com.howmuch.app.data.local.entity.SourceEvidence.serializer()), values)
+
+    @androidx.room.TypeConverter
+    fun decodeEvidence(json: String): List<com.howmuch.app.data.local.entity.SourceEvidence> =
+        kotlinx.serialization.json.Json { ignoreUnknownKeys = true }.decodeFromString(kotlinx.serialization.builtins.ListSerializer(com.howmuch.app.data.local.entity.SourceEvidence.serializer()), json)
+
     @TypeConverter
     fun fromTransactionType(v: TransactionType): String = v.name
 

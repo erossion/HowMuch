@@ -1,6 +1,7 @@
 package com.howmuch.app.domain.interfaces
 
 import com.howmuch.app.data.local.entity.AccountEntity
+import com.howmuch.app.data.local.entity.LedgerEntry
 import com.howmuch.app.data.local.entity.BalanceCalibrationLogEntity
 import com.howmuch.app.data.local.entity.BudgetEntity
 import com.howmuch.app.data.local.entity.CategoryEntity
@@ -13,6 +14,10 @@ import com.howmuch.app.data.local.entity.TransactionTagCrossRef
 import com.howmuch.app.domain.model.TransactionType
 
 interface AccountingStore {
+    suspend fun entries(id: String): List<LedgerEntry>
+    suspend fun entriesAfter(account: String, after: Long): List<LedgerEntry>
+    suspend fun replaceEntries(id: String, entries: List<LedgerEntry>)
+
     suspend fun <T> atomic(block: suspend () -> T): T
     suspend fun getAccounts(): List<AccountEntity>
     suspend fun getAccountById(id: String): AccountEntity?

@@ -4,6 +4,7 @@ import androidx.room.withTransaction
 import com.howmuch.app.data.local.DatabaseSeeder
 import com.howmuch.app.data.local.HowMuchDatabase
 import com.howmuch.app.data.local.entity.AccountEntity
+import com.howmuch.app.data.local.entity.LedgerEntry
 import com.howmuch.app.data.local.entity.BalanceCalibrationLogEntity
 import com.howmuch.app.data.local.entity.BudgetEntity
 import com.howmuch.app.data.local.entity.CategoryEntity
@@ -25,6 +26,12 @@ class RoomAccountingStore @Inject constructor(
     private val seeder: DatabaseSeeder
 ) : AccountingStore {
 
+    override suspend fun entries(id: String) = db.transactionDao().entries(id)
+    override suspend fun entriesAfter(account: String, after: Long) = db.transactionDao().entriesAfter(account, after)
+    override suspend fun replaceEntries(id: String, entries: List<LedgerEntry>) {
+        db.transactionDao().removeEntries(id)
+        db.transactionDao().addEntries(entries)
+    }
     override suspend fun <T> atomic(block: suspend () -> T): T {
         seeder.ensureSeeded()
         return db.withTransaction { block() }
@@ -220,6 +227,7 @@ class RoomAccountingStore @Inject constructor(
     ) {
         atomic {
             // Delete and reinsert in ONE transaction. A restore is a full replacement.
+            db.transactionDao().clearEntries()
             db.transactionDao().clearRefs()
             db.rawEventDao().deleteAllEvents()
             db.transactionDao().clearTransactions()
@@ -235,6 +243,7 @@ class RoomAccountingStore @Inject constructor(
             db.tagDao().upsertAllTags(tags)
             db.tagDao().upsertAllCrossRefs(tagRefs)
             db.transactionDao().upsertAll(transactions)
+            db.transactionDao().addEntries(transactions.flatMap { it.postings() })
             db.rawEventDao().upsertAll(rawEvents)
             db.budgetDao().upsertAll(budgets)
             db.parseRuleDao().upsertAll(parseRules)

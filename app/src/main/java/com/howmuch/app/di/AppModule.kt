@@ -30,6 +30,7 @@ object DatabaseAndNetworkModule {
             HowMuchDatabase::class.java,
             "howmuch.db"
         )
+            .addMigrations(com.howmuch.app.data.local.ledgerMigration)
             .build()
 
     @Provides

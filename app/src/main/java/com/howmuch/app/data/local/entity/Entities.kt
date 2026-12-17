@@ -89,6 +89,12 @@ data class TransactionTagCrossRef(
 data class TransactionEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val ledgerId: String = "default",
+    val channel: String? = null,
+    val reviewReason: String? = null,
+    val candidateId: String? = null,
+    val coverage: String? = null,
+    @androidx.room.ColumnInfo(defaultValue = "0") val dateOnly: Boolean = false,
+    @androidx.room.ColumnInfo(defaultValue = "'[]'") val evidence: List<SourceEvidence> = emptyList(),
     val type: TransactionType,
     val transferSubType: TransferSubType? = null,
     val status: TransactionStatus = TransactionStatus.BOOKED,
@@ -115,7 +121,19 @@ data class TransactionEntity(
     val updatedAt: Long = System.currentTimeMillis(),
     val deletedAt: Long? = null,
     val syncVersion: Long = 1L
-)
+) {
+    fun postings(): List<LedgerEntry> {
+        if (deletedAt != null || status != TransactionStatus.BOOKED) return emptyList()
+        val outgoing = type == TransactionType.EXPENSE || type == TransactionType.TRANSFER
+        val amount = if (outgoing) -baseAmountCents else baseAmountCents
+        return buildList {
+            add(LedgerEntry(id, accountId, amount, occurredAt))
+            if (type == TransactionType.TRANSFER && targetAccountId != null && targetAccountId != accountId) {
+                add(LedgerEntry(id, targetAccountId, baseAmountCents, occurredAt))
+            }
+        }
+    }
+}
 
 @Serializable
 @Entity(
@@ -219,6 +237,7 @@ data class BalanceCalibrationLogEntity(
     val expectedBalanceCents: Long,
     val reportedBalanceCents: Long,
     val deltaCents: Long,
+    val unexplainedCents: Long? = null,
     val source: DataSource,
     val note: String,
     val occurredAt: Long,

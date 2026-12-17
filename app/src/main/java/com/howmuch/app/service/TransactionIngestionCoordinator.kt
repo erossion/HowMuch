@@ -6,7 +6,7 @@ import com.howmuch.app.data.local.entity.TransactionEntity
 import com.howmuch.app.data.preferences.AppPreferencesRepository
 import com.howmuch.app.domain.engine.DeduplicationFusionEngine
 import com.howmuch.app.domain.engine.IngestionOutcome
-import com.howmuch.app.domain.engine.LlmCategoryClassifier
+import com.howmuch.app.domain.engine.LocalRuleCategoryClassifier
 import com.howmuch.app.domain.engine.RuleParserEngine
 import com.howmuch.app.domain.interfaces.AccountingStore
 import com.howmuch.app.domain.model.DataSource
@@ -36,7 +36,7 @@ class TransactionIngestionCoordinator @Inject constructor(
     private val store: AccountingStore,
     private val parserEngine: RuleParserEngine,
     private val fusionEngine: DeduplicationFusionEngine,
-    private val classifier: LlmCategoryClassifier,
+    private val classifier: LocalRuleCategoryClassifier,
     private val preferencesRepository: AppPreferencesRepository,
     private val notificationHubManager: NotificationHubManager
 ) {
@@ -82,7 +82,7 @@ class TransactionIngestionCoordinator @Inject constructor(
                             accountId = SeedData.ACC_WECHAT,
                             categoryId = if (noAmountCue.isRedPacket) "cat_inc_redpacket" else SeedData.CAT_INCOME_UNCATEGORIZED,
                             merchant = noAmountCue.counterparty,
-                            autoNote = "来源: 微信无金额通知占位 | 原文: ${noAmountCue.rawSummary}（点击可直接填金额，或导入微信账单自动核销）",
+                            autoNote = "来源: 微信无金额通知占位（点击填金额）",
                             confidence = 45,
                             occurredAt = input.occurredAt,
                             sourceCount = 1,
@@ -97,7 +97,7 @@ class TransactionIngestionCoordinator @Inject constructor(
                                 source = input.source,
                                 packageName = input.packageName,
                                 rawTitle = input.rawTitle.take(200),
-                                rawContent = input.rawContent.take(600),
+                                rawContent = "微信待补金额",
                                 parsedDirection = TransactionType.INCOME,
                                 parsedAmountCents = 0L,
                                 parsedMerchant = noAmountCue.counterparty,

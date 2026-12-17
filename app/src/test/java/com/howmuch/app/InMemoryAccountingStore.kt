@@ -2,6 +2,7 @@ package com.howmuch.app
 
 import com.howmuch.app.data.local.SeedData
 import com.howmuch.app.data.local.entity.AccountEntity
+import com.howmuch.app.data.local.entity.LedgerEntry
 import com.howmuch.app.data.local.entity.BalanceCalibrationLogEntity
 import com.howmuch.app.data.local.entity.BudgetEntity
 import com.howmuch.app.data.local.entity.CategoryEntity
@@ -15,6 +16,10 @@ import com.howmuch.app.domain.interfaces.AccountingStore
 import com.howmuch.app.domain.model.TransactionType
 
 class InMemoryAccountingStore(seedDefaults: Boolean = true) : AccountingStore {
+    val postings = linkedMapOf<String, List<LedgerEntry>>()
+    override suspend fun entries(id: String) = postings[id].orEmpty()
+    override suspend fun entriesAfter(account: String, after: Long) = postings.values.flatten().filter { it.accountId == account && it.occurredAt > after }
+    override suspend fun replaceEntries(id: String, entries: List<LedgerEntry>) { postings[id] = entries }
     val accounts = linkedMapOf<String, AccountEntity>()
     val categories = linkedMapOf<String, CategoryEntity>()
     val tags = linkedMapOf<String, TagEntity>()
@@ -182,7 +187,7 @@ class InMemoryAccountingStore(seedDefaults: Boolean = true) : AccountingStore {
     }
 
     override suspend fun <T> atomic(block: suspend () -> T): T {
-        val undo = listOf(accounts, categories, tags, transactions, rawEvents, budgets, parseRules, merchantRules, calibrationLogs)
+        val undo = listOf(postings, accounts, categories, tags, transactions, rawEvents, budgets, parseRules, merchantRules, calibrationLogs)
             .map { map -> snapshotMap(map) }
         val before = tagRefs.toList()
         try {
@@ -214,6 +219,8 @@ class InMemoryAccountingStore(seedDefaults: Boolean = true) : AccountingStore {
     ) {
         listOf(this.accounts, this.categories, this.tags, this.transactions, this.rawEvents,
             this.budgets, this.parseRules, this.merchantRules, this.calibrationLogs).forEach { it.clear() }
+        postings.clear()
+        transactions.forEach { postings[it.id] = it.postings() }
         this.tagRefs.clear()
         accounts.forEach { this.accounts[it.id] = it }
         categories.forEach { this.categories[it.id] = it }

@@ -41,7 +41,7 @@ class DuplicateDetectorAndV12Test {
         }.parse(str)!!.time
 
     @Test
-    fun dateOnlyBankAndTimedWeChatOnSameChinaDayAreHighConfidenceAndKeepTimedPrimary() {
+    fun dateOnlyBankAndTimedWeChatOnSameChinaDayNeedReviewAndKeepTimedPrimary() {
         val tDateOnly = cnTime("2026-12-16 00:00:00")
         val tTimed = cnTime("2026-12-16 21:30:00")
 
@@ -82,7 +82,7 @@ class DuplicateDetectorAndV12Test {
         val suspects = DuplicateDetector.detectSuspects(listOf(dateOnlyBank, timedWeChat))
         assertEquals(1, suspects.size)
         val group = suspects.first()
-        assertTrue(group.highConfidence)
+        assertFalse(group.highConfidence)
         assertTrue(group.reason.contains("同日"))
         assertEquals("tx_wx_timed", group.primary.id)
         assertEquals("tx_bank_date_only", group.duplicate.id)
@@ -92,7 +92,7 @@ class DuplicateDetectorAndV12Test {
     fun detectsCrossSource2hSameSource10mTPlus1AndExcludesDismissed() {
         val baseTime = cnTime("2026-12-16 14:00:00")
 
-        // Cross source within 2h -> highConfidence = true
+        // Cross-source proximity alone is not a strong match
         val crossA = TransactionEntity(
             id = "cross_a",
             type = TransactionType.EXPENSE,
@@ -158,7 +158,7 @@ class DuplicateDetectorAndV12Test {
         assertEquals(3, suspects.size)
 
         val crossGroup = suspects.first { it.pairKey == DuplicateDetector.pairKeyFor("cross_a", "cross_b") }
-        assertTrue(crossGroup.highConfidence)
+        assertFalse(crossGroup.highConfidence)
 
         val sameGroup = suspects.first { it.pairKey == DuplicateDetector.pairKeyFor("same_a", "same_b") }
         assertFalse(sameGroup.highConfidence)
@@ -174,7 +174,7 @@ class DuplicateDetectorAndV12Test {
     }
 
     @Test
-    fun reconcilesDateOnlyCmbBillAndTimedWeChatInBothDirections() = runTest {
+    fun flagsDateOnlyCmbBillAndTimedWeChatInBothDirections() = runTest {
         val timedAt = cnTime("2024-01-23 21:30:00")
         val cmbCsv = """
             记账日期,货币,交易金额,联机余额,交易摘要,对手信息,客户摘要
@@ -205,8 +205,9 @@ class DuplicateDetectorAndV12Test {
         )
         val reconcilerA = BillImportReconciler(storeA, AccountingEngine(storeA))
         val previewA = reconcilerA.preview(cmbRows)
-        assertEquals(1, previewA.matched.size)
-        assertEquals(0, previewA.missing.size)
+        assertEquals(0, previewA.matched.size)
+        assertEquals(1, previewA.missing.size)
+        assertNotNull(previewA.lines.single().problem)
 
         // Direction B: CMB date-only imported first -> timed WeChat bill row upgrades timestamp & removes date-only tag
         val storeB = InMemoryAccountingStore()
@@ -233,14 +234,15 @@ class DuplicateDetectorAndV12Test {
             externalOrderNo = "WX_20240123_001"
         )
         val previewUpgrade = reconcilerB.preview(listOf(weChatTimedRow))
-        assertEquals(1, previewUpgrade.matched.size)
-        assertEquals(0, previewUpgrade.missing.size)
+        assertEquals(0, previewUpgrade.matched.size)
+        assertEquals(1, previewUpgrade.missing.size)
         reconcilerB.applyReconciliation(previewUpgrade, classifierB)
-
-        val upgraded = storeB.getAllTransactions().single()
-        assertEquals(timedAt, upgraded.occurredAt)
-        assertFalse(upgraded.autoNote.contains("纯日期流水(无时分秒)"))
-        assertEquals("WX_20240123_001", upgraded.externalOrderNo)
+        val after = storeB.getAllTransactions()
+        assertEquals(2, after.size)
+        assertTrue(after.single { it.id == initialCmbTx.id }.dateOnly)
+        val pending = after.single { it.status == TransactionStatus.PENDING_REVIEW }
+        assertEquals(timedAt, pending.occurredAt)
+        assertEquals("WX_20240123_001", pending.externalOrderNo)
     }
 
     @Test

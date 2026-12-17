@@ -30,13 +30,7 @@ object DuplicateDetector {
     }
 
     fun isLikelyDateOnly(tx: TransactionEntity): Boolean {
-        if (tx.autoNote.contains("纯日期")) return true
-        if (!tx.mergedSources.contains("BILL_IMPORT")) return false
-        val cal = Calendar.getInstance(chinaTz).apply { timeInMillis = tx.occurredAt }
-        val hour = cal.get(Calendar.HOUR_OF_DAY)
-        val minute = cal.get(Calendar.MINUTE)
-        val second = cal.get(Calendar.SECOND)
-        return (hour == 0 || hour == 12) && minute == 0 && second == 0
+        return tx.dateOnly || (tx.evidence.isEmpty() && tx.autoNote.contains("纯日期"))
     }
 
     fun detectSuspects(
@@ -56,12 +50,18 @@ object DuplicateDetector {
         val allCandidates = mutableListOf<CandidatePair>()
         val grouped = active.groupBy { it.baseAmountCents to it.type }
 
-        for ((_, txs) in grouped) {
+        for ((_, bucket) in grouped) {
+            val txs = bucket.sortedBy { it.occurredAt }
             if (txs.size < 2) continue
             for (i in 0 until txs.size - 1) {
                 val a = txs[i]
                 for (j in i + 1 until txs.size) {
                     val b = txs[j]
+                    if (b.occurredAt - a.occurredAt > 36 * 60 * 60_000L) break
+                    if (a.originalCurrency != b.originalCurrency || a.type == TransactionType.TRANSFER) continue
+                    if (a.evidence.any { x -> b.evidence.any { y ->
+                        x.platform == y.platform && x.order != null && y.order != null && x.order != y.order
+                    } }) continue
                     val key = pairKeyFor(a.id, b.id)
                     if (key in dismissedPairKeys) continue
                     if (a.relatedTransactionId == b.id || b.relatedTransactionId == a.id) continue
@@ -81,7 +81,7 @@ object DuplicateDetector {
                         crossSource && diffMs <= 2 * 60 * 60_000L ->
                             true to "跨渠道相近时间同金额"
                         diffMs <= 10 * 60_000L ->
-                            (diffMs <= 60_000L) to if (diffMs <= 60_000L) "1分钟内同金额高度疑似重复" else "10分钟内同金额疑似重复"
+                            (diffMs <= 60_000L) to if (diffMs <= 60_000L) "1分钟内同金额，需核对" else "10分钟内同金额疑似重复"
                         !sameDay && diffMs <= 36 * 60 * 60_000L && (
                             dateOnlyA || dateOnlyB ||
                                 sourcesA.any { it.contains("BILL_IMPORT") || it.contains("CMB") || it.contains("ICBC") } ||
@@ -99,7 +99,10 @@ object DuplicateDetector {
                             primary = primary,
                             duplicate = duplicate,
                             reason = match.second,
-                            highConfidence = match.first
+                            highConfidence = a.accountId == b.accountId && a.status == TransactionStatus.BOOKED &&
+                                b.status == TransactionStatus.BOOKED && a.evidence.any { x ->
+                                    x.order != null && b.evidence.any { it.platform == x.platform && it.order == x.order }
+                                }
                         ),
                         diffMs = diffMs
                     )

@@ -48,103 +48,63 @@ class DeduplicationFusionEngine @Inject constructor(
         delayedBackfillWindowMs: Long = 5 * 60_000L,
         autoTagId: String? = null
     ): IngestionOutcome = ingestionMutex.withLock {
-        val now = System.currentTimeMillis()
-
-        // 1. Exact duplicate suppression (same fingerprint within 30s)
-        val duplicate = store.findRecentRawEventByFingerprint(
-            parsed.fingerprint,
-            parsed.occurredAt - 30_000L
-        )
-        if (duplicate != null) {
-            store.upsertRawEvent(
-                RawEventEntity(
-                    source = parsed.source,
-                    packageName = parsed.packageName,
-                    rawTitle = parsed.rawTitle,
-                    rawContent = parsed.rawContent,
-                    parsedDirection = parsed.direction,
-                    parsedAmountCents = parsed.baseAmountCents,
-                    parsedMerchant = parsed.merchant,
-                    parsedCardLast4 = parsed.cardLast4,
-                    parsedBalanceCents = parsed.reportedBalanceCents,
-                    confidence = parsed.confidence,
-                    fingerprint = parsed.fingerprint,
-                    occurredAt = parsed.occurredAt,
-                    isMerged = false,
-                    ignoreReason = "重复指纹跳过"
-                )
-            )
-            return@withLock IngestionOutcome.DuplicateIgnored
+        store.atomic {
+            val proof = parsed.proof()
+            val account = accountingEngine.verifiedAccount(parsed)
+            val radius = maxOf(delayedBackfillWindowMs, 10 * 60_000L)
+            val candidates = store.getTransactionsInRange(parsed.occurredAt - radius, parsed.occurredAt + radius)
+                .filter { it.status != TransactionStatus.IGNORED && it.deletedAt == null }
+            if (proof.order != null && candidates.any { it.type == parsed.direction && proof in it.evidence }) {
+                return@atomic IngestionOutcome.DuplicateIgnored
+            }
+            findWithdrawalMatch(parsed, candidates)?.let {
+                return@atomic handleWithdrawalMerge(parsed, it, realtimeDebounceWindowMs, autoTagId)
+            }
+            if (account != null && parsed.transferSubType == TransferSubType.CREDIT_CARD_REPAY) {
+                val other = candidates.filter { tx ->
+                    val side = store.getAccountById(tx.accountId)
+                    tx.transferSubType == TransferSubType.CREDIT_CARD_REPAY &&
+                        tx.status == TransactionStatus.PENDING_REVIEW && tx.reviewReason == "待核对还款双方" &&
+                        tx.accountId != account.id && side != null &&
+                        setOf(side.type, account.type) == setOf(com.howmuch.app.domain.model.AccountType.DEBIT_CARD,
+                            com.howmuch.app.domain.model.AccountType.CREDIT_CARD) &&
+                        tx.originalCurrency == parsed.originalCurrency && tx.baseAmountCents == parsed.baseAmountCents &&
+                        abs(tx.occurredAt - parsed.occurredAt) <= delayedBackfillWindowMs
+                }
+                if (other.size == 1) return@atomic handleCreditCardRepayMerge(parsed, other.single(), realtimeDebounceWindowMs)
+            }
+            val match = matchSource(parsed, account?.id, candidates.filter {
+                abs(it.occurredAt - parsed.occurredAt) <= maxOf(realtimeDebounceWindowMs, delayedBackfillWindowMs)
+            })
+            match.confirmed?.let {
+                return@atomic mergeIntoExistingTransaction(parsed, it, classifier, realtimeDebounceWindowMs)
+            }
+            createNewTransaction(parsed, classifier, autoTagId, match.possible)
         }
-
-        // Gather candidates inside symmetric extended window
-        val searchRadius = maxOf(delayedBackfillWindowMs, 10 * 60_000L)
-        val candidates = store.getTransactionsInRange(
-            parsed.occurredAt - searchRadius,
-            parsed.occurredAt + searchRadius
-        ).filter { it.status != TransactionStatus.IGNORED }
-
-        // 2. Check WeChat Withdrawal <-> Bank Inflow fee-tolerance pairing
-        findWithdrawalMatch(parsed, candidates)?.let { matchedTx ->
-            return@withLock handleWithdrawalMerge(parsed, matchedTx, realtimeDebounceWindowMs, autoTagId)
-        }
-
-        // 3. Check Cross-Account Credit Card Repayment / Transfer pairing
-        findTransferPairMatch(parsed, candidates, delayedBackfillWindowMs)?.let { matchedTx ->
-            return@withLock handleCreditCardRepayMerge(parsed, matchedTx, realtimeDebounceWindowMs)
-        }
-
-        // 4. Standard cross-source / <=10s same-source refresh dedup & fusion within backfill window
-        val standardCandidates = candidates.filter {
-            abs(it.occurredAt - parsed.occurredAt) <= maxOf(realtimeDebounceWindowMs, delayedBackfillWindowMs)
-        }
-        findCrossSourceMatch(parsed, standardCandidates)?.let { existingTx ->
-            return@withLock mergeIntoExistingTransaction(parsed, existingTx, classifier, realtimeDebounceWindowMs)
-        }
-
-        // 5. No match -> Book new transaction (or WeChat withdrawal + linked fee split)
-        createNewTransaction(parsed, classifier, autoTagId)
     }
 
     private fun existingSourcesOf(tx: TransactionEntity): List<DataSource> =
         tx.mergedSources.split(",")
             .mapNotNull { name -> runCatching { DataSource.valueOf(name.trim()) }.getOrNull() }
 
-    private fun findWithdrawalMatch(
-        incoming: ParsedEvent,
-        candidates: List<TransactionEntity>
-    ): TransactionEntity? {
-        val isWeChatWithdraw = incoming.transferSubType == TransferSubType.WECHAT_WITHDRAW ||
-            (incoming.source.channelGroup == "WECHAT" && incoming.rawContent.contains("提现"))
-        val isBankInflow = incoming.source.isBankSource() && incoming.direction == TransactionType.INCOME
-
-        if (isWeChatWithdraw) {
-            val expectedNet = (incoming.baseAmountCents - incoming.feeCents).coerceAtLeast(1L)
-            return candidates.firstOrNull { tx ->
-                val sources = existingSourcesOf(tx)
-                incoming.source !in sources &&
-                    tx.type == TransactionType.INCOME &&
-                    (tx.baseAmountCents == expectedNet || isWithinFeeTolerance(incoming.baseAmountCents, tx.baseAmountCents))
+    private suspend fun findWithdrawalMatch(incoming: ParsedEvent, candidates: List<TransactionEntity>): TransactionEntity? {
+        val card = incoming.cardLast4 ?: return null
+        val account = store.getAccounts().singleOrNull { it.cardLast4 == card } ?: return null
+        if (incoming.transferSubType == TransferSubType.WECHAT_WITHDRAW) {
+            return candidates.singleOrNull { tx ->
+                tx.type == TransactionType.INCOME && tx.accountId == account.id && tx.channel == "微信" &&
+                    tx.evidence.any { it.merchant.orEmpty().contains("提现") } &&
+                    tx.baseAmountCents == incoming.baseAmountCents - incoming.feeCents
             }
         }
-
-        if (isBankInflow) {
-            return candidates.firstOrNull { tx ->
-                val sources = existingSourcesOf(tx)
-                incoming.source !in sources &&
-                    tx.type == TransactionType.TRANSFER &&
-                    tx.transferSubType == TransferSubType.WECHAT_WITHDRAW &&
-                    tx.baseAmountCents == incoming.baseAmountCents
+        if (incoming.source.isBankSource() && incoming.direction == TransactionType.INCOME &&
+            incoming.rawContent.contains("提现") && paymentChannel(incoming.rawContent) == "微信") {
+            return candidates.singleOrNull { tx ->
+                tx.transferSubType == TransferSubType.WECHAT_WITHDRAW && tx.targetAccountId == account.id &&
+                    tx.baseAmountCents == incoming.baseAmountCents && tx.status == TransactionStatus.BOOKED
             }
         }
         return null
-    }
-
-    private fun isWithinFeeTolerance(grossCents: Long, netCents: Long): Boolean {
-        val diff = grossCents - netCents
-        if (diff <= 0L) return false
-        val maxAllowedFee = maxOf(1000L, grossCents * 2L / 100L)
-        return diff <= maxAllowedFee
     }
 
     private suspend fun handleWithdrawalMerge(
@@ -163,6 +123,9 @@ class DeduplicationFusionEngine @Inject constructor(
         ) {
             val bankAccount = accountingEngine.resolveAccount(incoming)
             val updated = existingTx.copy(
+            evidence = existingTx.evidence + incoming.proof(),
+            channel = existingTx.channel ?: incoming.proof().channel,
+            reviewReason = null,
                 targetAccountId = bankAccount.id,
                 sourceCount = existingTx.sourceCount + 1,
                 mergedSources = (existingSources + incoming.source).distinct().joinToString(",") { it.name },
@@ -183,7 +146,7 @@ class DeduplicationFusionEngine @Inject constructor(
                 store.upsertTransaction(updated)
             }
 
-            if (incoming.reportedBalanceCents != null) {
+            if (incoming.trustedBalanceTime && incoming.reportedBalanceCents != null) {
                 accountingEngine.calibrateBalance(
                     accountId = bankAccount.id,
                     reportedBalanceCents = incoming.reportedBalanceCents,
@@ -221,6 +184,9 @@ class DeduplicationFusionEngine @Inject constructor(
         )
 
         val convertedTransfer = existingTx.copy(
+            evidence = existingTx.evidence + incoming.proof(),
+            channel = existingTx.channel ?: incoming.proof().channel,
+            reviewReason = null,
             type = TransactionType.TRANSFER,
             transferSubType = TransferSubType.WECHAT_WITHDRAW,
             status = TransactionStatus.BOOKED,
@@ -276,39 +242,6 @@ class DeduplicationFusionEngine @Inject constructor(
         return IngestionOutcome.Merged(convertedTransfer, feeTx, isDelayedBackfill = isDelayed)
     }
 
-    private fun findTransferPairMatch(
-        incoming: ParsedEvent,
-        candidates: List<TransactionEntity>,
-        windowMs: Long
-    ): TransactionEntity? {
-        val isCreditCardRepayEvent = incoming.transferSubType == TransferSubType.CREDIT_CARD_REPAY ||
-            incoming.rawContent.contains("还款")
-        if (!isCreditCardRepayEvent &&
-            incoming.direction != TransactionType.EXPENSE &&
-            incoming.direction != TransactionType.INCOME
-        ) {
-            return null
-        }
-        return candidates.firstOrNull { tx ->
-            val sources = existingSourcesOf(tx)
-            if (incoming.source in sources) return@firstOrNull false
-            if (tx.baseAmountCents != incoming.baseAmountCents) return@firstOrNull false
-            if (abs(tx.occurredAt - incoming.occurredAt) > windowMs) return@firstOrNull false
-
-            val existingIsRepay = tx.transferSubType == TransferSubType.CREDIT_CARD_REPAY ||
-                tx.autoNote.contains("还款") || tx.title.contains("还款")
-            val oppositeExpenseIncome =
-                (tx.type == TransactionType.EXPENSE && incoming.direction == TransactionType.INCOME) ||
-                    (tx.type == TransactionType.INCOME && incoming.direction == TransactionType.EXPENSE)
-            val bothRepayAcrossAccounts = existingIsRepay && isCreditCardRepayEvent &&
-                incoming.source.channelGroup != sources.firstOrNull()?.channelGroup
-            val repayPlusOutflowOrInflow =
-                (existingIsRepay && (incoming.direction == TransactionType.EXPENSE || incoming.direction == TransactionType.INCOME)) ||
-                    (isCreditCardRepayEvent && (tx.type == TransactionType.EXPENSE || tx.type == TransactionType.INCOME))
-            oppositeExpenseIncome || bothRepayAcrossAccounts || repayPlusOutflowOrInflow
-        }
-    }
-
     private suspend fun handleCreditCardRepayMerge(
         incoming: ParsedEvent,
         existingTx: TransactionEntity,
@@ -357,6 +290,9 @@ class DeduplicationFusionEngine @Inject constructor(
         }
 
         val updated = existingTx.copy(
+            evidence = existingTx.evidence + incoming.proof(),
+            channel = existingTx.channel ?: incoming.proof().channel,
+            reviewReason = null,
             type = TransactionType.TRANSFER,
             transferSubType = subType,
             status = TransactionStatus.BOOKED,
@@ -375,7 +311,7 @@ class DeduplicationFusionEngine @Inject constructor(
         accountingEngine.applyBalanceEffect(updated, reverse = false)
         recordRawEvent(incoming, updated.id, isMerged = true)
 
-        if (incoming.reportedBalanceCents != null) {
+        if (incoming.trustedBalanceTime && incoming.reportedBalanceCents != null) {
             accountingEngine.calibrateBalance(
                 accountId = incomingAcc.id,
                 reportedBalanceCents = incoming.reportedBalanceCents,
@@ -385,38 +321,6 @@ class DeduplicationFusionEngine @Inject constructor(
             )
         }
         return IngestionOutcome.Merged(updated, isDelayedBackfill = isDelayed)
-    }
-
-    private fun findCrossSourceMatch(
-        incoming: ParsedEvent,
-        candidates: List<TransactionEntity>
-    ): TransactionEntity? {
-        return candidates.firstOrNull { tx ->
-            if (tx.baseAmountCents != incoming.baseAmountCents) return@firstOrNull false
-            if (tx.type != incoming.direction) return@firstOrNull false
-
-            val existingSources = existingSourcesOf(tx)
-            if (incoming.source in existingSources) {
-                // Only merge same-source rapid refresh notifications within 10 seconds that describe the same transaction
-                val within10s = abs(tx.occurredAt - incoming.occurredAt) <= 10_000L
-                val sameSubject = tx.merchant.isNullOrBlank() ||
-                    incoming.merchant.isNullOrBlank() ||
-                    tx.merchant.contains(incoming.merchant, true) ||
-                    incoming.merchant.contains(tx.merchant, true) ||
-                    (!incoming.cardLast4.isNullOrBlank() && tx.autoNote.contains(incoming.cardLast4))
-                return@firstOrNull within10s && sameSubject
-            }
-
-            // Channel linkage or cross-channel confirmation
-            val hasPaymentAndBankMix =
-                (incoming.source.isBankSource() && existingSources.any { it.isPaymentAppSource() }) ||
-                    (incoming.source.isPaymentAppSource() && existingSources.any { it.isBankSource() }) ||
-                    (incoming.source.channelGroup == existingSources.firstOrNull()?.channelGroup)
-            val sameChannelHint = !incoming.channelLinkHint.isNullOrBlank() &&
-                (tx.autoNote.contains(incoming.channelLinkHint) || tx.merchant?.contains(incoming.channelLinkHint) == true)
-
-            hasPaymentAndBankMix || sameChannelHint || abs(tx.occurredAt - incoming.occurredAt) <= 15_000L
-        }
     }
 
     private suspend fun mergeIntoExistingTransaction(
@@ -478,6 +382,9 @@ class DeduplicationFusionEngine @Inject constructor(
         )
 
         val updated = existingTx.copy(
+            evidence = existingTx.evidence + incoming.proof(),
+            channel = existingTx.channel ?: incoming.proof().channel,
+            reviewReason = null,
             title = resolvedTitle,
             merchant = resolvedMerchant,
             accountId = resolvedAccountId,
@@ -507,7 +414,7 @@ class DeduplicationFusionEngine @Inject constructor(
         recordRawEvent(incoming, updated.id, isMerged = true)
 
         val calibrationAccountId = resolveReportedBalanceAccountId(incoming, resolvedAccountId, updated.targetAccountId)
-        if (incoming.reportedBalanceCents != null && calibrationAccountId != null) {
+        if (incoming.trustedBalanceTime && incoming.reportedBalanceCents != null && calibrationAccountId != null) {
             accountingEngine.calibrateBalance(
                 accountId = calibrationAccountId,
                 reportedBalanceCents = incoming.reportedBalanceCents,
@@ -539,21 +446,23 @@ class DeduplicationFusionEngine @Inject constructor(
     private suspend fun createNewTransaction(
         parsed: ParsedEvent,
         classifier: CategoryClassifier,
-        autoTagId: String?
+        autoTagId: String?,
+        possible: List<TransactionEntity>
     ): IngestionOutcome {
         val now = System.currentTimeMillis()
         val account = accountingEngine.resolveAccount(parsed)
 
+        val verified = accountingEngine.verifiedAccount(parsed)
+        val withdrawalTarget = parsed.cardLast4?.let { card -> store.getAccounts().singleOrNull { it.cardLast4 == card && it.id != account.id } }
         // Special case: WeChat withdrawal with fee arriving standalone first
         if (parsed.direction == TransactionType.TRANSFER &&
-            parsed.transferSubType == TransferSubType.WECHAT_WITHDRAW
+            parsed.transferSubType == TransferSubType.WECHAT_WITHDRAW &&
+            withdrawalTarget != null && possible.isEmpty() && parsed.feeCents in 0 until parsed.baseAmountCents
         ) {
             val gross = parsed.baseAmountCents
             val fee = parsed.feeCents.coerceIn(0L, gross)
             val net = (gross - fee).coerceAtLeast(0L)
-            val targetAcc = accountingEngine.resolveTargetAccount(parsed.targetAccountHint, parsed.cardLast4)
-                ?: store.getAccountById(SeedData.ACC_CMB_DEBIT)
-                ?: account
+            val targetAcc = withdrawalTarget
             val (transferNote, feeNote) = ReadableNoteFormatter.buildWithdrawalWithFeeNotes(
                 grossOutflowCents = gross,
                 netArrivalCents = net,
@@ -567,6 +476,7 @@ class DeduplicationFusionEngine @Inject constructor(
                 transferSubType = TransferSubType.WECHAT_WITHDRAW,
                 status = TransactionStatus.BOOKED,
                 title = "微信零钱提现",
+                evidence = listOf(parsed.proof()), channel = "微信",
                 originalAmountCents = net,
                 baseAmountCents = net,
                 accountId = account.id,
@@ -612,12 +522,6 @@ class DeduplicationFusionEngine @Inject constructor(
             return IngestionOutcome.Created(finalTransfer, feeTx)
         }
 
-        val status = if (parsed.confidence >= 70 && parsed.baseAmountCents > 0L) {
-            TransactionStatus.BOOKED
-        } else {
-            TransactionStatus.PENDING_REVIEW
-        }
-
         val categoryId = if (parsed.direction == TransactionType.TRANSFER) {
             null
         } else {
@@ -640,6 +544,16 @@ class DeduplicationFusionEngine @Inject constructor(
                 ?.takeIf { it.id != account.id }
         } else null
 
+        val reason = when {
+            verified == null -> "资金账户不明确，请选择实际账户"
+            parsed.transferSubType == TransferSubType.CREDIT_CARD_REPAY -> "待核对还款双方"
+            parsed.direction == TransactionType.TRANSFER && targetAcc == null -> "请选择转出和转入账户"
+            parsed.confidence < 70 || parsed.baseAmountCents <= 0 -> "请核实金额和方向"
+            parsed.originalCurrency != "CNY" -> "请核实实际结算额"
+            possible.isNotEmpty() -> "可能重复或金额不符，请核对来源"
+            else -> null
+        }
+        val status = if (reason == null) TransactionStatus.BOOKED else TransactionStatus.PENDING_REVIEW
         val title = when {
             parsed.direction == TransactionType.REFUND && !parsed.merchant.isNullOrBlank() -> "退款 · ${parsed.merchant}"
             parsed.direction == TransactionType.TRANSFER -> parsed.transferSubType?.label ?: "内部转账"
@@ -675,6 +589,10 @@ class DeduplicationFusionEngine @Inject constructor(
             confidence = parsed.confidence,
             occurredAt = parsed.occurredAt,
             externalOrderNo = parsed.externalOrderNo,
+            evidence = listOf(parsed.proof()),
+            channel = parsed.proof().channel,
+            reviewReason = reason,
+            candidateId = possible.singleOrNull()?.id,
             sourceCount = 1,
             mergedSources = parsed.source.name,
             createdAt = now,
@@ -688,7 +606,7 @@ class DeduplicationFusionEngine @Inject constructor(
                 tx = accountingEngine.findAndLinkRefundTarget(tx) ?: tx
             }
             val calibrationAccountId = resolveReportedBalanceAccountId(parsed, account.id, targetAcc?.id)
-            if (parsed.reportedBalanceCents != null && calibrationAccountId != null) {
+            if (parsed.trustedBalanceTime && parsed.reportedBalanceCents != null && calibrationAccountId != null) {
                 accountingEngine.calibrateBalance(
                     accountId = calibrationAccountId,
                     reportedBalanceCents = parsed.reportedBalanceCents,
@@ -712,8 +630,8 @@ class DeduplicationFusionEngine @Inject constructor(
                 transactionId = txId,
                 source = parsed.source,
                 packageName = parsed.packageName,
-                rawTitle = parsed.rawTitle,
-                rawContent = parsed.rawContent,
+                rawTitle = parsed.source.displayName,
+                rawContent = "仅保留结构化凭据",
                 parsedDirection = parsed.direction,
                 parsedAmountCents = parsed.baseAmountCents,
                 parsedMerchant = parsed.merchant,
@@ -727,49 +645,34 @@ class DeduplicationFusionEngine @Inject constructor(
         )
     }
 
-    suspend fun splitMergedTransaction(transactionId: String): List<TransactionEntity> {
-        val tx = store.getTransactionById(transactionId) ?: return emptyList()
-        val rawEvents = store.getRawEventsForTransaction(transactionId)
-        if (rawEvents.size <= 1) return listOf(tx)
-
-        accountingEngine.softDeleteTransaction(transactionId)
-        val created = mutableListOf<TransactionEntity>()
-        val now = System.currentTimeMillis()
-        for (raw in rawEvents) {
-            val dir = raw.parsedDirection ?: tx.type
-            val amount = raw.parsedAmountCents ?: tx.baseAmountCents
-            val newTx = TransactionEntity(
-                id = UUID.randomUUID().toString(),
-                type = dir,
-                status = TransactionStatus.BOOKED,
-                title = raw.parsedMerchant ?: "${raw.source.displayName}${dir.label}",
-                originalAmountCents = amount,
-                baseAmountCents = amount,
-                accountId = tx.accountId,
-                categoryId = tx.categoryId,
-                merchant = raw.parsedMerchant,
-                userNote = tx.userNote,
-                autoNote = "拆分自合并流水 | 来源: ${raw.source.displayName}",
-                confidence = raw.confidence,
-                occurredAt = raw.occurredAt,
-                sourceCount = 1,
-                mergedSources = raw.source.name,
-                createdAt = now,
-                updatedAt = now
-            )
-            store.upsertTransaction(newTx)
-            accountingEngine.applyBalanceEffect(newTx)
-            store.upsertRawEvent(raw.copy(transactionId = newTx.id, isMerged = false, updatedAt = now))
-            created += newTx
+    suspend fun splitMergedTransaction(transactionId: String): List<TransactionEntity> = store.atomic {
+        val tx = store.getTransactionById(transactionId) ?: return@atomic emptyList()
+        if (tx.evidence.size < 2 || tx.type == TransactionType.TRANSFER) return@atomic emptyList()
+        // Extra messages are evidence, never new debits until reviewed independently.
+        val first = tx.evidence.first()
+        store.upsertTransaction(tx.copy(evidence = listOf(first), sourceCount = 1, mergedSources = first.source,
+            externalOrderNo = first.order, channel = first.channel, syncVersion = tx.syncVersion + 1))
+        tx.evidence.drop(1).map { proof ->
+            val pending = tx.copy(id = UUID.randomUUID().toString(), syncId = UUID.randomUUID().toString(),
+                status = TransactionStatus.PENDING_REVIEW, reviewReason = "拆分来源，请核实是否独立记账",
+                occurredAt = proof.time, sourceCount = 1, mergedSources = proof.source, channel = proof.channel,
+                merchant = proof.merchant, externalOrderNo = proof.order, evidence = listOf(proof),
+                baseAmountCents = proof.amount, originalAmountCents = proof.amount, userNote = "",
+                relatedTransactionId = null, candidateId = tx.id, reconciled = false, autoNote = "拆分待核对")
+            store.upsertTransaction(pending)
+            pending
         }
-        return created
     }
 
-    suspend fun mergeTransactionsManually(primaryId: String, secondaryId: String): TransactionEntity? {
-        if (primaryId == secondaryId) return null
-        val primary = store.getTransactionById(primaryId) ?: return null
-        val secondary = store.getTransactionById(secondaryId) ?: return null
+    suspend fun mergeTransactionsManually(primaryId: String, secondaryId: String): TransactionEntity? = store.atomic {
+        if (primaryId == secondaryId) return@atomic null
+        val primary = store.getTransactionById(primaryId) ?: return@atomic null
+        val secondary = store.getTransactionById(secondaryId) ?: return@atomic null
 
+        if (primary.status != TransactionStatus.BOOKED || primary.type != secondary.type ||
+            primary.baseAmountCents != secondary.baseAmountCents || primary.originalCurrency != secondary.originalCurrency ||
+            primary.type == TransactionType.TRANSFER || store.getRelatedTransactions(secondary.id).isNotEmpty()) return@atomic null
+        store.setTransactionTags(primary.id, (store.getTagIdsForTransaction(primary.id) + store.getTagIdsForTransaction(secondary.id)).distinct())
         val secondaryEvents = store.getRawEventsForTransaction(secondaryId)
         val now = System.currentTimeMillis()
         for (ev in secondaryEvents) {
@@ -804,6 +707,8 @@ class DeduplicationFusionEngine @Inject constructor(
         val mergedAuto = "$cleanedPrimaryAuto | 手动合并(${secondary.title} ${AmountFormatter.formatCentsPlain(secondary.baseAmountCents)})"
 
         val updatedPrimary = primary.copy(
+            evidence = (primary.evidence + secondary.evidence).distinct(),
+            channel = primary.channel ?: secondary.channel,
             title = resolvedTitle,
             merchant = resolvedMerchant,
             occurredAt = resolvedOccurredAt,
@@ -816,7 +721,11 @@ class DeduplicationFusionEngine @Inject constructor(
             updatedAt = now,
             syncVersion = primary.syncVersion + 1
         )
+        if (primary.occurredAt != updatedPrimary.occurredAt) {
+            accountingEngine.applyBalanceEffect(primary, true)
+            accountingEngine.applyBalanceEffect(updatedPrimary)
+        }
         store.upsertTransaction(updatedPrimary)
-        return updatedPrimary
+        updatedPrimary
     }
 }

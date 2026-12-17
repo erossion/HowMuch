@@ -390,10 +390,12 @@ private fun QuickCategorizeHost(
                 OutlinedButton(onClick = onDone) { Text("取消") }
                 Spacer(Modifier.width(12.dp))
                 Button(
-                    enabled = enteredCents > 0L,
+                    enabled = enteredCents > 0L && selectedType != TransactionType.TRANSFER && currentTx.reviewReason == null,
                     onClick = {
                         scope.launch {
-                            val old = currentTx
+                            store.atomic {
+                            val old = store.getTransactionById(currentTx.id) ?: return@atomic
+                            if (old.syncVersion != currentTx.syncVersion || old.deletedAt != null) return@atomic
                             if (old.status == TransactionStatus.BOOKED) {
                                 accountingEngine.applyBalanceEffect(old, reverse = true)
                             }
@@ -423,7 +425,8 @@ private fun QuickCategorizeHost(
                             if (rememberMerchant && !old.merchant.isNullOrBlank() && selectedCategoryId != null && selectedType != TransactionType.TRANSFER) {
                                 classifier.learnMerchantMapping(old.merchant, selectedType, selectedCategoryId!!)
                             }
-                            notificationHubManager.cancelTransactionNotification(updated.id)
+                            }
+                            notificationHubManager.cancelTransactionNotification(currentTx.id)
                             onDone()
                         }
                     }

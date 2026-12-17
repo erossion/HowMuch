@@ -457,6 +457,7 @@ fun TransactionDetailSheet(
         newAmountCents: Long?
     ) -> Unit,
     onConfirmPending: () -> Unit,
+    onSame: (String) -> Unit,
     onSplit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -468,8 +469,11 @@ fun TransactionDetailSheet(
             if (tx.baseAmountCents > 0L) String.format(Locale.US, "%.2f", tx.baseAmountCents / 100.0) else ""
         )
     }
-    var selectedAccountId by remember { mutableStateOf(tx.accountId) }
-    var selectedTargetAccountId by remember { mutableStateOf(tx.targetAccountId) }
+    val repay = tx.transferSubType == com.howmuch.app.domain.model.TransferSubType.CREDIT_CARD_REPAY
+    val onlyCard = repay && tx.targetAccountId == null &&
+        state.accounts.any { it.id == tx.accountId && it.type == com.howmuch.app.domain.model.AccountType.CREDIT_CARD }
+    var selectedAccountId by remember { mutableStateOf(if (onlyCard || tx.reviewReason?.startsWith("资金账户") == true) "" else tx.accountId) }
+    var selectedTargetAccountId by remember { mutableStateOf(if (onlyCard) tx.accountId else tx.targetAccountId) }
     var selectedCategoryId by remember { mutableStateOf(tx.categoryId) }
     var userNote by remember { mutableStateOf(tx.userNote) }
     var selectedTagIds by remember { mutableStateOf(state.txTagMap[tx.id].orEmpty().toSet()) }
@@ -531,17 +535,30 @@ fun TransactionDetailSheet(
                     ) {
                         Text(
                             if (isZeroPlaceholder) "此条来自微信无金额通知，请补填金额或导入微信账单自动核销"
-                            else "此条置信度 ${tx.confidence}% · 待确认",
+                            else tx.reviewReason ?: "请核实这笔流水",
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f)
                         )
-                        if (!isZeroPlaceholder) {
+                        if (!isZeroPlaceholder && tx.reviewReason == null) {
                             Button(onClick = { onConfirmPending(); onDismiss() }) { Text("确认入账") }
                         }
                     }
                 }
             }
 
+            tx.evidence.forEach { proof ->
+                Text(listOfNotNull(proof.source, proof.channel, proof.merchant, proof.last4?.let { "尾号 $it" },
+                    proof.order?.let { "单号 $it" }, if (proof.dateOnly) "仅日期" else AmountFormatter.formatDateTimeShort(proof.time),
+                    AmountFormatter.formatCentsPlain(proof.amount)).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+            }
+            tx.candidateId?.let { id ->
+                state.transactions.singleOrNull { it.id == id && it.status == TransactionStatus.BOOKED }?.let { candidate ->
+                    Text("已有记录 · ${candidate.title} · ${state.accounts.find { it.id == candidate.accountId }?.name} · ${AmountFormatter.formatCentsPlain(candidate.baseAmountCents)}")
+                    if (candidate.type == tx.type && candidate.baseAmountCents == tx.baseAmountCents && tx.type != TransactionType.TRANSFER) {
+                        OutlinedButton(onClick = { onSame(id); onDismiss() }) { Text("同一笔，合并来源，余额不变") }
+                    }
+                }
+            }
             if (isZeroPlaceholder) {
                 OutlinedTextField(
                     value = amountText,
@@ -670,11 +687,11 @@ fun TransactionDetailSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("原始渠道快照 (${rawEvents.size}条)", style = MaterialTheme.typography.labelLarge)
-                    if (rawEvents.size > 1) {
+                    if (tx.evidence.size > 1 && tx.type != TransactionType.TRANSFER) {
                         OutlinedButton(onClick = { onSplit(); onDismiss() }) {
                             Icon(Icons.Default.CallSplit, null)
                             Spacer(Modifier.width(4.dp))
-                            Text("一键拆分")
+                            Text("拆出待核对来源")
                         }
                     }
                 }
@@ -701,7 +718,11 @@ fun TransactionDetailSheet(
                     OutlinedButton(onClick = onDismiss) { Text("取消") }
                     Spacer(Modifier.width(8.dp))
                     Button(
-                        enabled = resolvedAmountCents > 0L,
+                        enabled = resolvedAmountCents > 0L && selectedAccountId.isNotBlank() &&
+                            (selectedType != TransactionType.TRANSFER || (!selectedTargetAccountId.isNullOrBlank() &&
+                                selectedAccountId != selectedTargetAccountId && (!repay || state.accounts.any {
+                                    it.id == selectedTargetAccountId && it.type == com.howmuch.app.domain.model.AccountType.CREDIT_CARD
+                                }))),
                         onClick = {
                             onSave(
                                 selectedType,
@@ -716,7 +737,7 @@ fun TransactionDetailSheet(
                             )
                             onDismiss()
                         }
-                    ) { Text("保存") }
+                    ) { Text(if (tx.status == TransactionStatus.PENDING_REVIEW) "单独入账" else "保存") }
                 }
             }
         }

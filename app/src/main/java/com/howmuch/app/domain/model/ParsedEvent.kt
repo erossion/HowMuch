@@ -25,6 +25,7 @@ data class ParsedEvent(
     val rawTitle: String,
     val rawContent: String,
     val fingerprint: String,
+    val trustedBalanceTime: Boolean = false,
     val externalOrderNo: String? = null
 )
 

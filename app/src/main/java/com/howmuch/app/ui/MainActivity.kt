@@ -361,6 +361,7 @@ private fun HowMuchMainShell(
             onSave = { newType, newTitle, newCatId, newAccId, newTargetId, newNote, newTagIds, learn, newAmountCents ->
                 viewModel.updateTransactionDetails(
                     txId = tx.id,
+                    expectedVersion = tx.syncVersion,
                     newType = newType,
                     newTitle = newTitle,
                     newCategoryId = newCatId,
@@ -373,6 +374,7 @@ private fun HowMuchMainShell(
                 )
             },
             onConfirmPending = { viewModel.confirmPendingTransaction(tx.id) },
+            onSame = { primary -> viewModel.mergeTransactionsManually(primary, tx.id) },
             onSplit = { viewModel.splitMergedTransaction(tx.id) },
             onDelete = { viewModel.deleteTransaction(tx.id) }
         )

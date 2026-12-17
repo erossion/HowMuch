@@ -79,17 +79,18 @@ class DeduplicationFusionEngineTest {
             )
         )!!
         val res3 = fusion.ingestParsedEvent(cmbSms, classifier)
-        assertTrue(res3 is IngestionOutcome.Merged)
-        assertEquals(true, (res3 as IngestionOutcome.Merged).isDelayedBackfill)
-
-        val allTxs = store.getAllTransactions()
-        assertEquals(1, allTxs.size)
-        val finalTx = allTxs.first()
+        // v2: the SMS lacks a specific merchant and an order. Require explicit review.
+        assertTrue(res3 is IngestionOutcome.Created)
+        val pending = (res3 as IngestionOutcome.Created).transaction
+        assertEquals(com.howmuch.app.domain.model.TransactionStatus.PENDING_REVIEW, pending.status)
+        assertEquals(1234567L, store.getAccountById(SeedData.ACC_CMB_DEBIT)!!.balanceCents)
+        fusion.mergeTransactionsManually(txId, pending.id)
+        val finalTx = store.getAllTransactions().single()
         assertEquals("瑞幸咖啡", finalTx.title)
         assertEquals(3, finalTx.sourceCount)
         assertEquals("给同事带一杯", finalTx.userNote)
         assertTrue(finalTx.autoNote.contains("微信界面"))
-        assertTrue(finalTx.autoNote.contains("招商银行短信"))
+        assertTrue(finalTx.evidence.any { it.source == DataSource.CMB_SMS.name })
         assertEquals(1234567L, store.getAccountById(SeedData.ACC_CMB_DEBIT)!!.balanceCents)
     }
 
@@ -129,6 +130,9 @@ class DeduplicationFusionEngineTest {
 
         val all = store.getAllTransactions()
         assertEquals(2, all.size)
+        val pending = all.single { it.status == com.howmuch.app.domain.model.TransactionStatus.PENDING_REVIEW }
+        assertEquals(9010L, store.getAccountById(SeedData.ACC_CMB_DEBIT)!!.balanceCents)
+        accounting.confirmIndependent(pending.id, SeedData.ACC_CMB_DEBIT)
         assertEquals(10000L - 990L * 2, store.getAccountById(SeedData.ACC_CMB_DEBIT)!!.balanceCents)
     }
 

@@ -144,9 +144,8 @@ class MainViewModel @Inject constructor(
     val uiState: StateFlow<MainUiState> = combine(
         coreCollectionsFlow,
         ledgerCollectionsFlow,
-        cycleOffsetFlow,
-        listenerDiagnostics.state
-    ) { core, ledger, offset, diagState ->
+        cycleOffsetFlow
+    ) { core, ledger, offset ->
         val cycle = BudgetCycleCalculator.cycleForOffset(core.settings.budgetCycleStartDay, offset)
         val stats = accountingEngine.computeCycleStats(cycle)
         val progresses = accountingEngine.computeBudgetProgress(cycle)
@@ -177,10 +176,9 @@ class MainViewModel @Inject constructor(
             budgetProgresses = progresses,
             pendingUncategorizedCount = uncatCount,
             pendingReviewCount = reviewCount,
-            duplicateSuspects = suspects,
-            diagnostics = diagState
+            duplicateSuspects = suspects
         )
-    }.stateIn(
+    }.combine(listenerDiagnostics.state) { state, diag -> state.copy(diagnostics = diag) }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = MainUiState()
@@ -223,6 +221,7 @@ class MainViewModel @Inject constructor(
         occurredAt: Long = System.currentTimeMillis()
     ) {
         viewModelScope.launch {
+            store.atomic {
             val now = System.currentTimeMillis()
             val baseCents = if (originalCurrency.equals("CNY", true)) {
                 originalAmountCents
@@ -236,6 +235,8 @@ class MainViewModel @Inject constructor(
                     else -> store.getCategoryById(categoryId ?: "")?.name ?: type.label
                 }
             }
+            if (type == TransactionType.TRANSFER && (targetAccountId.isNullOrBlank() || accountId == targetAccountId)) return@atomic
+            if (baseCents <= 0L) return@atomic
             val acc = store.getAccountById(accountId)
             val targetAcc = targetAccountId?.let { store.getAccountById(it) }
             val autoNote = buildString {
@@ -279,6 +280,7 @@ class MainViewModel @Inject constructor(
             val settings = preferencesRepository.current()
             val finalTags = (tagIds + listOfNotNull(settings.activeAutoTagId)).distinct()
             store.setTransactionTags(tx.id, finalTags)
+            }
         }
     }
 
@@ -292,10 +294,17 @@ class MainViewModel @Inject constructor(
         newUserNote: String,
         newTagIds: List<String>,
         learnMerchant: Boolean,
+        expectedVersion: Long,
         newAmountCents: Long? = null
     ) {
         viewModelScope.launch {
-            val old = store.getTransactionById(txId) ?: return@launch
+            store.atomic {
+            val old = store.getTransactionById(txId) ?: return@atomic
+            if (old.syncVersion != expectedVersion || old.deletedAt != null || newAccountId.isBlank()) {
+                android.widget.Toast.makeText(appContext, "流水已更新，请重新打开核对", android.widget.Toast.LENGTH_LONG).show()
+                return@atomic
+            }
+            if (newType == TransactionType.TRANSFER && (newTargetAccountId.isNullOrBlank() || newTargetAccountId == newAccountId)) return@atomic
             if (old.status == TransactionStatus.BOOKED) {
                 accountingEngine.applyBalanceEffect(old, reverse = true)
             }
@@ -314,6 +323,9 @@ class MainViewModel @Inject constructor(
                     old.transferSubType ?: TransferSubType.GENERAL_TRANSFER
                 } else null,
                 status = TransactionStatus.BOOKED,
+                reviewReason = null,
+                candidateId = null,
+                relatedTransactionId = old.relatedTransactionId.takeIf { newType == old.type && newAccountId == old.accountId },
                 title = strippedTitle,
                 originalAmountCents = resolvedOriginal,
                 baseAmountCents = resolvedBase,
@@ -334,14 +346,18 @@ class MainViewModel @Inject constructor(
             if (learnMerchant && !updated.merchant.isNullOrBlank() && newCategoryId != null && newType != TransactionType.TRANSFER) {
                 localClassifier.learnMerchantMapping(updated.merchant, newType, newCategoryId)
             }
+            }
         }
     }
 
-    fun batchCategorize(txIds: List<String>, categoryId: String, learnMerchants: Boolean = true) {
+    fun batchCategorize(txIds: List<String>, categoryId: String, learnMerchants: Boolean = false) {
         viewModelScope.launch {
+            store.atomic {
             val now = System.currentTimeMillis()
             for (id in txIds) {
                 val tx = store.getTransactionById(id) ?: continue
+                if (tx.status != TransactionStatus.BOOKED || tx.deletedAt != null ||
+                    tx.type != TransactionType.EXPENSE || tx.categoryId != SeedData.CAT_EXPENSE_UNCATEGORIZED) continue
                 store.upsertTransaction(
                     tx.copy(
                         categoryId = categoryId,
@@ -353,6 +369,7 @@ class MainViewModel @Inject constructor(
                 if (learnMerchants && !tx.merchant.isNullOrBlank()) {
                     localClassifier.learnMerchantMapping(tx.merchant, tx.type, categoryId)
                 }
+            }
             }
         }
     }
@@ -418,7 +435,17 @@ class MainViewModel @Inject constructor(
 
     fun upsertAccount(account: AccountEntity) {
         viewModelScope.launch {
+            store.atomic {
+            val current = store.getAccountById(account.id)
+            if (current != null && current.syncVersion != account.syncVersion) {
+                android.widget.Toast.makeText(appContext, "账户已变动，请重新打开核对", android.widget.Toast.LENGTH_LONG).show()
+                return@atomic
+            }
+            if (current != null && current.balanceCents != account.balanceCents) {
+                accountingEngine.calibrateBalance(account.id, account.balanceCents, DataSource.MANUAL, null, System.currentTimeMillis())
+            }
             store.upsertAccount(account.copy(updatedAt = System.currentTimeMillis(), syncVersion = account.syncVersion + 1))
+            }
         }
     }
 
@@ -439,7 +466,10 @@ class MainViewModel @Inject constructor(
 
     fun resolveCalibrationLog(log: BalanceCalibrationLogEntity) {
         viewModelScope.launch {
-            store.upsertCalibrationLog(log.copy(resolved = true, updatedAt = System.currentTimeMillis()))
+            store.atomic {
+            val latest = store.getCalibrationLogs().find { it.id == log.id } ?: return@atomic
+            store.upsertCalibrationLog(latest.copy(resolved = true, updatedAt = System.currentTimeMillis()))
+            }
         }
     }
 
@@ -663,7 +693,8 @@ class MainViewModel @Inject constructor(
         onDone: () -> Unit = {}
     ) {
         viewModelScope.launch {
-            if (amountCents <= 0L) return@launch
+            store.atomic {
+            if (amountCents <= 0L || type == TransactionType.TRANSFER || rawEvent.transactionId != null) return@atomic
             val now = System.currentTimeMillis()
             val cleanTitle = title.trim().ifBlank { rawEvent.rawTitle.ifBlank { type.label } }
             val catId = when (type) {
@@ -671,7 +702,8 @@ class MainViewModel @Inject constructor(
                 TransactionType.REFUND -> SeedData.CAT_EXPENSE_UNCATEGORIZED
                 else -> localClassifier.classify(cleanTitle, rawEvent.rawContent, type, amountCents).categoryId
             }
-            val txId = UUID.randomUUID().toString()
+            val txId = "inbox-" + rawEvent.id
+            if (store.getTransactionById(txId) != null) return@atomic
             val tx = TransactionEntity(
                 id = txId,
                 type = type,
@@ -684,7 +716,7 @@ class MainViewModel @Inject constructor(
                 accountId = accountId,
                 categoryId = catId,
                 merchant = cleanTitle,
-                autoNote = "来源: 通知收件箱手动转记 [${rawEvent.packageName}] | 原文: ${rawEvent.rawTitle} ${rawEvent.rawContent}".take(240),
+                autoNote = "来源: 通知收件箱手动转记 [${rawEvent.packageName}]".take(240),
                 confidence = 100,
                 occurredAt = rawEvent.occurredAt,
                 mergedSources = rawEvent.source.name,
@@ -703,6 +735,7 @@ class MainViewModel @Inject constructor(
                 )
             )
             onDone()
+            }
         }
     }
 
@@ -727,7 +760,7 @@ class MainViewModel @Inject constructor(
             )
         ) {
             is BillDecodeResult.Success -> {
-                val preview = billImportReconciler.preview(decoded.report.rows)
+                val preview = billImportReconciler.preview(decoded.report.rows, com.howmuch.app.domain.engine.digestOf(bytes))
                 BillImportPreviewUiResult.Success(preview = preview, report = decoded.report)
             }
             is BillDecodeResult.PasswordRequired -> BillImportPreviewUiResult.PasswordRequired(
@@ -742,9 +775,9 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    suspend fun applyBillImport(preview: ReconciliationPreview): Pair<Int, Int> =
+    suspend fun applyBillImport(preview: ReconciliationPreview, covered: Map<String, Boolean> = emptyMap()): Pair<Int, Int> =
         withContext(Dispatchers.IO) {
-            billImportReconciler.applyReconciliation(preview, llmClassifier, importMissing = true)
+            billImportReconciler.applyReconciliation(preview, localClassifier, importMissing = true, covered = covered)
         }
 
     suspend fun exportEncryptedBackup(password: String?): ByteArray =

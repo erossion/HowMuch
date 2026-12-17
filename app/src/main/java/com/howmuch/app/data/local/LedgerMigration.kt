@@ -1,0 +1,27 @@
+package com.howmuch.app.data.local
+
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+
+val ledgerMigration = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        for (name in listOf("channel", "reviewReason", "candidateId", "coverage")) {
+            db.execSQL("ALTER TABLE transactions ADD COLUMN $name TEXT")
+        }
+        db.execSQL("ALTER TABLE transactions ADD COLUMN dateOnly INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE transactions ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]'")
+        db.execSQL("UPDATE transactions SET dateOnly=1 WHERE autoNote LIKE '%纯日期流水%'")
+        db.execSQL("ALTER TABLE balance_calibration_logs ADD COLUMN unexplainedCents INTEGER")
+        db.execSQL("""CREATE TABLE ledger_entries (
+            transactionId TEXT NOT NULL, accountId TEXT NOT NULL, deltaCents INTEGER NOT NULL,
+            occurredAt INTEGER NOT NULL, currency TEXT NOT NULL, PRIMARY KEY(transactionId,accountId))""")
+        db.execSQL("CREATE INDEX index_ledger_entries_accountId_occurredAt ON ledger_entries(accountId,occurredAt)")
+        // Index the legacy effects without reapplying them to the stored balance.
+        db.execSQL("""INSERT INTO ledger_entries SELECT id,accountId,
+            CASE WHEN type IN ('INCOME','REFUND') THEN baseAmountCents ELSE -baseAmountCents END,
+            occurredAt,'CNY' FROM transactions WHERE status='BOOKED' AND deletedAt IS NULL""")
+        db.execSQL("""INSERT INTO ledger_entries SELECT id,targetAccountId,baseAmountCents,occurredAt,'CNY'
+            FROM transactions WHERE type='TRANSFER' AND status='BOOKED' AND deletedAt IS NULL
+            AND targetAccountId IS NOT NULL AND targetAccountId <> accountId""")
+    }
+}

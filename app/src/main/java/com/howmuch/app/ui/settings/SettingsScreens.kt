@@ -1151,6 +1151,7 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var preview by remember { mutableStateOf<ReconciliationPreview?>(null) }
+    var covered by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var lastReport by remember { mutableStateOf<BillParseReport?>(null) }
     var errorDiagnostics by remember { mutableStateOf<List<String>>(emptyList()) }
     var isParsing by remember { mutableStateOf(false) }
@@ -1181,7 +1182,7 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
                 statusMsg = if (result.report.rows.isEmpty()) {
                     "已读取文件（${result.report.detectedFormat}），但未能提取到有效交易行，请查看下方解析诊断预览。"
                 } else {
-                    "解析完成 [${result.report.detectedFormat}]：已核对匹配 ${result.preview.matched.size} 笔，发现漏记 ${result.preview.missing.size} 笔"
+                    "解析完成 [${result.report.detectedFormat}]：已核对匹配 ${result.preview.matched.size} 笔，待新增 ${result.preview.missing.size} 笔"
                 }
             }
         }
@@ -1190,6 +1191,9 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         appLockManager.setExternalFlowExempt(false)
         if (uri == null) return@rememberLauncherForActivityResult
+        preview = null
+        covered = emptyMap()
+        cachedBytes = null
         scope.launch {
             isParsing = true
             runCatching {
@@ -1292,14 +1296,16 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("差异对账预览（漏记 ${p.missing.size} 笔）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text("预览 · 新增 ${p.missing.size} 笔", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     Button(
                         enabled = !isParsing && (p.matched.isNotEmpty() || p.missing.isNotEmpty()),
                         onClick = {
                             scope.launch {
                                 isParsing = true
-                                val (rec, imp) = viewModel.applyBillImport(p)
-                                statusMsg = "对账完成：核对更新 $rec 笔，一键补录 $imp 笔漏记流水！"
+                                statusMsg = runCatching {
+                                    val (rec, imp) = viewModel.applyBillImport(p, covered)
+                                    "核对更新 $rec 笔，新增 $imp 笔（含待核对）"
+                                }.getOrElse { "未提交，" + (it.message ?: "请重新选择文件") }
                                 preview = null
                                 isParsing = false
                             }
@@ -1307,13 +1313,38 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
                     ) { Text("确认核对并补录") }
                 }
             }
-            items(p.missing.take(80)) { row ->
+            for ((cutoff, rows) in p.lines.filter { it.cutoff != null && !it.replay }.groupBy { it.cutoff!! }) {
+                item {
+                    val choice = covered[cutoff.id]
+                    val net = rows.filter { it.problem == null || it.problem == "当日先后未知" }
+                        .sumOf { if (it.row.type == TransactionType.EXPENSE) -it.row.amountCents else it.row.amountCents }
+                    val gap = cutoff.unexplainedCents ?: cutoff.deltaCents
+                    Text("${rows.first().account?.name} · 基准 ${AmountFormatter.formatDateTimeShort(cutoff.occurredAt)}")
+                    Text("本组净变动 ${AmountFormatter.formatCentsPlain(net)}，若已覆盖则余额不变，差额由 ${AmountFormatter.formatCentsPlain(gap)} 变为 ${AmountFormatter.formatCentsPlain(gap-net)}")
+                    Row {
+                        TextButton(onClick = { covered = covered - cutoff.id }) { Text(if (choice == null) "✓ 自动" else "自动") }
+                        TextButton(onClick = { covered = covered + (cutoff.id to true) }) { Text(if (choice == true) "✓ 已覆盖" else "已覆盖") }
+                        TextButton(onClick = { covered = covered + (cutoff.id to false) }) { Text(if (choice == false) "✓ 未覆盖" else "未覆盖") }
+                    }
+                }
+            }
+            items(p.lines) { decision ->
+                val row = decision.row
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            val label = when {
+                                decision.replay -> "已导入，跳过"
+                                decision.matchedId != null -> "核对已有流水"
+                                decision.problem == "当日先后未知" && decision.cutoff?.id in covered.keys -> "按选择补录"
+                                decision.problem != null -> "待核对 · " + decision.problem
+                                decision.cutoff != null && covered[decision.cutoff.id] != false -> "只补历史"
+                                else -> "新增入账"
+                            }
+                            Text(label + " · " + (decision.account?.name ?: "账户待定"), style = MaterialTheme.typography.labelSmall)
                             Text("[${row.type.label}] ${row.merchant}", fontWeight = FontWeight.SemiBold)
                             Text("${AmountFormatter.formatDateTimeShort(row.occurredAt)} · ${row.paymentMethod.ifBlank { row.sourceLabel }}", style = MaterialTheme.typography.bodySmall)
                         }

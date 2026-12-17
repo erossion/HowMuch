@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 import com.howmuch.app.data.local.entity.AccountEntity
+import com.howmuch.app.data.local.entity.LedgerEntry
 import com.howmuch.app.data.local.entity.BalanceCalibrationLogEntity
 import com.howmuch.app.data.local.entity.BudgetEntity
 import com.howmuch.app.data.local.entity.CategoryEntity
@@ -110,6 +111,16 @@ interface TagDao {
 
 @Dao
 interface TransactionDao {
+    @Query("SELECT * FROM ledger_entries WHERE transactionId = :id")
+    suspend fun entries(id: String): List<LedgerEntry>
+    @Query("SELECT * FROM ledger_entries WHERE accountId = :account AND occurredAt > :after")
+    suspend fun entriesAfter(account: String, after: Long): List<LedgerEntry>
+    @Query("DELETE FROM ledger_entries WHERE transactionId = :id")
+    suspend fun removeEntries(id: String)
+    @Query("DELETE FROM ledger_entries")
+    suspend fun clearEntries()
+    @Insert suspend fun addEntries(entries: List<LedgerEntry>)
+
     @Query("DELETE FROM transaction_tags") suspend fun clearRefs()
     @Query("DELETE FROM transactions") suspend fun clearTransactions()
     @Query("DELETE FROM accounts") suspend fun clearAccounts()

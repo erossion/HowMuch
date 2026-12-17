@@ -428,7 +428,7 @@ class RuleParserEngine @Inject constructor() {
             merchant = merchant,
             cardLast4 = last4,
             institution = if (last4 != null) detectBankInstitution(text) ?: "微信" else "微信",
-            accountHint = payMethodHint ?: "微信零钱",
+            accountHint = payMethodHint ?: "微信零钱".takeIf { text.contains("零钱") },
             channelLinkHint = "财付通",
             occurredAt = input.occurredAt,
             confidence = confidence,
@@ -471,7 +471,7 @@ class RuleParserEngine @Inject constructor() {
         val payHint = when {
             text.contains("花呗") -> "支付宝花呗"
             last4 != null -> detectBankInstitution(text)
-            else -> "支付宝余额"
+            else -> "支付宝余额".takeIf { text.contains("支付宝余额") || text.contains("付款方式：余额") }
         }
 
         return ParsedEvent(
