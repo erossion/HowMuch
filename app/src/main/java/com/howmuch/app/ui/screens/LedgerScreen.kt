@@ -152,13 +152,23 @@ fun LedgerScreen(
     val month = if (calendar) YearMonth.parse(monthValue)
         else if (query.period == LedgerPeriod.ALL) YearMonth.from(today) else YearMonth.from(normal.startMs.ledgerDate())
     val effective = if (calendar) query.month(month) else query
-    val result = remember(index,effective,today,budgetDay) { index.search(effective,today,budgetDay) }
+    // Invalidate the previous results immediately so a batch action cannot target an old query.
+    var computed by remember(index,effective,today,budgetDay) { mutableStateOf<LedgerResult?>(null) }
+    LaunchedEffect(index,effective,today,budgetDay) {
+        if (effective.text.isNotBlank()) kotlinx.coroutines.delay(160)
+        computed = withContext(Dispatchers.Default) {
+            index.allocation
+            index.search(effective,today,budgetDay)
+        }
+    }
+    val result = computed ?: LedgerResult(emptyList(),0,effective.range(today,budgetDay))
     val selected = if (calendar) selectedDate?.let { LocalDate.parse(it) } else null
     val filtered = remember(result,selected) {
         if (selected == null) result.rows else result.rows.filter { it.occurredAt.ledgerDate() == selected }
     }
     LaunchedEffect(filtered) { onVisibleIds(filtered.map { it.id }) }
-    val totals = remember(filtered,index) { ledgerTotals(filtered,index.allocation) }
+    val allocation = if (computed == null) emptyMap() else index.allocation
+    val totals = remember(filtered,allocation) { ledgerTotals(filtered,allocation) }
     val uncatExpenses = remember(filtered) { filtered.filter {
         it.type == TransactionType.EXPENSE && it.status == TransactionStatus.BOOKED &&
             it.categoryId == SeedData.CAT_EXPENSE_UNCATEGORIZED
@@ -290,7 +300,7 @@ fun LedgerScreen(
                 }
             }
             if (calendar) item {
-                IncomeCalendar(month,result.rows,index.allocation,selected,today) { selectedDate = it?.toString() }
+                IncomeCalendar(month,result.rows,allocation,selected,today) { selectedDate = it?.toString() }
             }
             item {
                 Surface(shape = MaterialTheme.shapes.large,color=MaterialTheme.colorScheme.secondaryContainer) {
@@ -331,7 +341,10 @@ fun LedgerScreen(
                     }
                 }
             }
-            if (filtered.isEmpty()) item {
+            if (computed == null) item {
+                androidx.compose.material3.LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            if (computed != null && filtered.isEmpty()) item {
                 Column(Modifier.fillMaxWidth().padding(20.dp),horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("当前条件下没有流水")
                     TextButton(onClick={query=LedgerQuery(LedgerPeriod.ALL);calendar=false}) { Text("查看全部历史") }

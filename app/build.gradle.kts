@@ -145,9 +145,9 @@ dependencies {
     implementation(libs.zip4j)
 
     androidTestImplementation(platform(libs.androidx.compose.bom))
-    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
-    androidTestImplementation("androidx.test:runner:1.6.2")
-    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation(libs.compose.test.junit)
+    androidTestImplementation(libs.android.runner)
+    androidTestImplementation(libs.android.test.junit)
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
 }

@@ -194,8 +194,9 @@ class TransactionIngestionCoordinator @Inject constructor(
             val queue = database.historyDao()
             val pending = queue.pending(txId) ?: return@launch
             try {
-                notificationHubManager.dispatchAfterDebounce(txId, pending.fresh, false)
-                queue.delivered(txId, pending.version)
+                if (notificationHubManager.dispatchAfterDebounce(txId, pending.fresh, false)) {
+                    queue.delivered(txId, pending.version)
+                }
             } catch (e: SecurityException) {
                 // Keep the pending item for the next application launch after permission recovery.
             } finally {

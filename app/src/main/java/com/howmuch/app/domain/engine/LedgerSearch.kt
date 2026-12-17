@@ -110,7 +110,9 @@ class LedgerIndex(
     private val accountMap = accounts.associateBy { it.id }
     private val categoryMap = categories.associateBy { it.id }
     private val tagMap = tags.associateBy { it.id }
-    val allocation = refundAllocations(rows)
+    val allocation by lazy { refundAllocations(rows) }
+    private val sourceNames = DataSource.entries.associate { it.name to it.displayName }
+    private val textById = java.util.concurrent.ConcurrentHashMap<String,String>()
 
     fun search(query: LedgerQuery, today: LocalDate, budgetDay: Int): LedgerResult {
         val all = query.text.isNotBlank() && query.searchAll
@@ -151,15 +153,17 @@ class LedgerIndex(
             if (tokens.isNotEmpty()) {
                 val orders = listOfNotNull(tx.externalOrderNo) + tx.evidence.mapNotNull { it.order }
                 val cards = accounts.mapNotNull { it.cardLast4 } + tx.evidence.mapNotNull { it.last4 }
-                val fields = listOfNotNull(tx.title, tx.merchant, tx.userNote, tx.autoNote, tx.channel, categoryMap[tx.categoryId]?.name) +
+                val fields = textById.getOrPut(tx.id) {
+                    (listOfNotNull(tx.title, tx.merchant, tx.userNote, tx.autoNote, tx.channel, categoryMap[tx.categoryId]?.name) +
                     accounts.flatMap { listOf(it.name,it.institution) } + tags.mapNotNull { tagMap[it]?.name } + orders + cards +
-                    tx.evidence.mapNotNull { it.merchant } + sources.mapNotNull { name -> DataSource.entries.find { it.name == name }?.displayName }
+                    tx.evidence.mapNotNull { it.merchant } + sources.mapNotNull { sourceNames[it] }).joinToString("\u0000")
+                }
                 if (!tokens.all { token ->
                     when {
                         token.startsWith("金额=") -> cents(token.drop(3)) == tx.baseAmountCents
                         token.startsWith("尾号=") -> token.drop(3) in cards
                         token.startsWith("单号=") -> token.drop(3) in orders
-                        else -> fields.any { it.contains(token,true) }
+                        else -> fields.contains(token,true)
                     }
                 }) return@filter false
             }

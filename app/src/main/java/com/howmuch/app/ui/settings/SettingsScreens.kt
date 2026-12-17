@@ -741,16 +741,14 @@ private fun PermissionHealthPage(
         item {
             PermissionStatusCard(
                 title = "4. 忽略电池优化（OriginOS 7 防杀后台）",
-                desc = "允许 HowMuch 在后台稳定接收银行通知并准点发送周期汇总。",
+                desc = "系统的电池策略可能影响后台接收和汇总时间，请按需调整。",
                 granted = batteryIgnored,
-                buttonText = "加入白名单"
+                buttonText = "打开电池设置"
             ) {
                 appLockManager.setExternalFlowExempt(true)
-                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:${ctx.packageName}")
-                }
-                runCatching { ctx.startActivity(intent) }.onFailure {
-                    ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                runCatching { ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }.onFailure {
+                    appLockManager.setExternalFlowExempt(false)
+                    Toast.makeText(ctx, "请在系统设置中检查电池优化", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -1574,7 +1572,7 @@ private fun SecuritySettingsPage(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("生物识别锁（指纹 / 面容 / 系统密码）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        "提示：底层复用 OriginOS 系统级 BiometricPrompt，与系统完全兼容。如果您已在 OriginOS 系统“隐私与应用加密”里给 HowMuch 上锁，可关闭此开关以免重复弹窗。",
+                        "提示：底层复用 OriginOS 系统 BiometricPrompt，实际可用性取决于设备安全设置。如果您已在 OriginOS 系统“隐私与应用加密”里给 HowMuch 上锁，可关闭此开关以免重复弹窗。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

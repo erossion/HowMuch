@@ -98,11 +98,12 @@ class NotificationHubManager @Inject constructor(
         txId: String,
         isNewTransaction: Boolean,
         isDelayedBackfill: Boolean
-    ) {
-        if (isDelayedBackfill) return // Delayed backfill silently enriches DB without annoying 2nd alert
+    ): Boolean {
+        if (isDelayedBackfill) return true // Delayed backfill silently enriches DB without annoying 2nd alert
 
-        val tx = store.getTransactionById(txId) ?: return
-        if (tx.status == TransactionStatus.IGNORED) return
+        val tx = store.getTransactionById(txId) ?: return true
+        if (tx.status == TransactionStatus.IGNORED) return true
+        if (!canPostNotifications()) return false
         val settings = preferencesRepository.current()
 
         // Check budget alert regardless of mode when hybrid budget alert is enabled
@@ -112,7 +113,7 @@ class NotificationHubManager @Inject constructor(
 
         when (settings.notificationMode) {
             NotificationMode.SINGLE_MERGE -> {
-                postSingleTransactionNotification(tx, isAlert = budgetAlert != null, budgetAlert = budgetAlert)
+                return postSingleTransactionNotification(tx, isAlert = budgetAlert != null, budgetAlert = budgetAlert)
             }
             NotificationMode.PERIODIC_SUMMARY -> {
                 if (isNewTransaction) {
@@ -136,7 +137,7 @@ class NotificationHubManager @Inject constructor(
                 val isBudgetTrigger = budgetAlert != null
 
                 if (isLargeExpense || isIncome || isLowConf || isBudgetTrigger) {
-                    postSingleTransactionNotification(
+                    return postSingleTransactionNotification(
                         tx = tx,
                         isAlert = true,
                         budgetAlert = budgetAlert
@@ -149,6 +150,7 @@ class NotificationHubManager @Inject constructor(
                 }
             }
         }
+        return true
     }
 
     private suspend fun checkBudgetAlert(settings: AppSettings): String? {
@@ -169,8 +171,8 @@ class NotificationHubManager @Inject constructor(
         tx: TransactionEntity,
         isAlert: Boolean,
         budgetAlert: String?
-    ) {
-        if (!canPostNotifications()) return
+    ): Boolean {
+        if (!canPostNotifications()) return false
         ensureChannels()
 
         val settings = preferencesRepository.current()
@@ -252,7 +254,7 @@ class NotificationHubManager @Inject constructor(
             .addAction(0, "核对账户", contentPi)
             .addAction(0, "忽略", ignorePi)
 
-        NotificationManagerCompat.from(context).notify(tx.id.hashCode(), builder.build())
+        return tryNotify(tx.id.hashCode(), builder.build())
     }
 
     private fun postBudgetAlertOnly(alertMessage: String) {
@@ -273,7 +275,7 @@ class NotificationHubManager @Inject constructor(
             .setContentIntent(pi)
             .setAutoCancel(true)
             .build()
-        NotificationManagerCompat.from(context).notify(9010, notification)
+        tryNotify(9010, notification)
     }
 
     suspend fun sendPeriodicSummaryNow(): Boolean {
@@ -284,7 +286,7 @@ class NotificationHubManager @Inject constructor(
         val sinceMs = if (settings.lastSummarySentAtMs > 0L) {
             settings.lastSummarySentAtMs
         } else {
-            Calendar.getInstance().apply {
+            Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Shanghai")).apply {
                 set(Calendar.HOUR_OF_DAY, 0)
                 set(Calendar.MINUTE, 0)
                 set(Calendar.SECOND, 0)
@@ -293,7 +295,8 @@ class NotificationHubManager @Inject constructor(
         }
 
         val recent = store.getTransactionsInRange(sinceMs, now)
-            .filter { it.status != TransactionStatus.IGNORED }
+            .filter { it.status != TransactionStatus.IGNORED && it.occurredAt > settings.lastSummarySentAtMs &&
+                it.mergedSources.split(",").any { source -> source != "BILL_IMPORT" } }
         if (recent.isEmpty()) {
             preferencesRepository.markSummarySent(now)
             return false
@@ -342,7 +345,7 @@ class NotificationHubManager @Inject constructor(
             .setAutoCancel(true)
             .build()
 
-        NotificationManagerCompat.from(context).notify(SUMMARY_NOTIFICATION_ID, notification)
+        if (!tryNotify(SUMMARY_NOTIFICATION_ID, notification)) return false
         preferencesRepository.markSummarySent(now)
         return true
     }
@@ -376,7 +379,7 @@ class NotificationHubManager @Inject constructor(
             .setContentIntent(pi)
             .setAutoCancel(true)
             .build()
-        NotificationManagerCompat.from(context).notify(LISTENER_ALERT_NOTIFICATION_ID, notification)
+        tryNotify(LISTENER_ALERT_NOTIFICATION_ID, notification)
     }
 
     fun cancelListenerDisconnectedAlert() {
@@ -418,10 +421,21 @@ class NotificationHubManager @Inject constructor(
             .addAction(0, "1秒填金额", pi)
             .addAction(0, "忽略", ignorePi)
             .build()
-        NotificationManagerCompat.from(context).notify(tx.id.hashCode(), notification)
+        tryNotify(tx.id.hashCode(), notification)
+    }
+
+    private fun tryNotify(id: Int, notice: Notification): Boolean {
+        if (!canPostNotifications()) return false
+        return try {
+            NotificationManagerCompat.from(context).notify(id,notice)
+            true
+        } catch (_: SecurityException) {
+            false // permission may have changed between checking and posting
+        }
     }
 
     private fun canPostNotifications(): Boolean {
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
                 context,

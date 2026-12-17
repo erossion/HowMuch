@@ -24,6 +24,9 @@ pdfboxAndroid = "2.0.27.0"
 zip4j = "2.11.5"
 
 [libraries]
+compose-test-junit = { module = "androidx.compose.ui:ui-test-junit4" }
+android-runner = { module = "androidx.test:runner", version = "1.6.2" }
+android-test-junit = { module = "androidx.test.ext:junit", version = "1.2.1" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
 androidx-fragment-ktx = { group = "androidx.fragment", name = "fragment-ktx", version.ref = "fragmentKtx" }
