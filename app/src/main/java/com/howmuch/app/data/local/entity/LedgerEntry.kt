@@ -4,6 +4,9 @@ import androidx.room.Entity
 import androidx.room.Index
 import kotlinx.serialization.Serializable
 
+// v1 debited only the source for a transfer with no recipient. Preserve that effect for manual repair.
+internal const val LEGACY_TRANSFER_REVIEW = "旧版转账缺少转入账户。已保留原账面金额，请核对两端。"
+
 @Serializable
 data class SourceEvidence(
     val source: String,

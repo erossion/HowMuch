@@ -1,6 +1,6 @@
 """Exercise the published APKs and a CI or fixed-signed Beta artifact on a fresh AVD."""
-import hashlib
 import os
+import hashlib
 from pathlib import Path
 import re
 import subprocess
@@ -18,10 +18,8 @@ RELEASES = {
 REPORTS = Path("device-results")
 BETA_FILE = Path("packages/app-beta.apk")
 CANDIDATE = ("2.0.0-beta.1", 6)
-PREVIOUS = ("2.0.0-beta", 5)
-PREVIOUS_FILE = Path("packages/previous.apk")
-PREVIOUS_SHA = "6969c372b4ee11612b9865996f47b15c010cca8de88f874707bb9dee3c42d782"
-UPGRADE = os.environ.get("VERIFY_BETA_UPGRADE") == "1"
+STABLE_CANDIDATE = ("2.0.0", 6)
+STABLE_FILE = Path("app/build/outputs/apk/release/app-release.apk")
 
 
 def require(condition, message):
@@ -34,11 +32,6 @@ def run(*args):
 
 
 def download():
-    if UPGRADE:
-        run("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
-            "https://github.com/erossion/HowMuch/releases/download/beta-2.0.0/HowMuch-2.0.0-beta.apk",
-            "-o", PREVIOUS_FILE)
-        require(hashlib.sha256(PREVIOUS_FILE.read_bytes()).hexdigest() == PREVIOUS_SHA, "Prior Beta digest differs")
     for version, digest in RELEASES.items():
         path = Path(f"packages/v{version}.apk")
         run("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
@@ -92,12 +85,12 @@ def ui(label, package, expected):
     raise RuntimeError(f"{label} missing {expected} in {last[:220]}")
 
 
-def ledger(label, expected):
-    nodes = ui(label + "-home", BETA, ["流水"])
+def ledger(label, expected, package=BETA):
+    nodes = ui(label + "-home", package, ["流水"])
     tab = next(n for n in nodes if n.get("text") == "流水")
     x1, y1, x2, y2 = map(int, re.findall(r"\d+", tab.get("bounds")))
     shell("input", "tap", (x1+x2)//2, (y1+y2)//2)
-    return ui(label, BETA, expected)
+    return ui(label, package, expected)
 
 
 def incoming(number, body):
@@ -130,6 +123,34 @@ def radio_status(label):
                 print("::notice::" + line[:180], flush=True)
 
 
+def stable_upgrade(original_uid):
+    # This CI-only AVD is empty and uses the actual published APKs. No real SMS is sent.
+    shell("pm", "grant", STABLE, "android.permission.RECEIVE_SMS")
+    for _ in range(30):
+        if shell("getprop", "gsm.sim.state").split(",")[0] in ("READY", "LOADED"):
+            break
+        time.sleep(1)
+    incoming("95588", "您尾号4321卡支出(模拟商户甲)18.23元。")
+    time.sleep(5)
+    ledger("v1-record", ["18.23"], STABLE)
+    notice("Synthetic 18.23 visible in installed v1.2.0 before upgrade")
+    shell("am", "force-stop", STABLE)
+    require(install(STABLE_FILE, STABLE, *STABLE_CANDIDATE) == original_uid, "Stable UID changed")
+    launch(STABLE)
+    ledger("stable-upgraded", ["1 笔", "18.23"], STABLE)
+    require("android.permission.RECEIVE_SMS: granted=true" in shell("dumpsys", "package", STABLE),
+            "Stable SMS permission was lost")
+    notice("Upgraded installed 1.2.0 to " + str(STABLE_CANDIDATE) +
+           " with original UID, one 18.23 record and SMS grant; release SHA256 " +
+           hashlib.sha256(STABLE_FILE.read_bytes()).hexdigest())
+    shell("pm", "revoke", STABLE, "android.permission.RECEIVE_SMS")
+    launch(STABLE)
+    incoming("95588", "您尾号4321卡支出(模拟商户丙)27.46元。")
+    time.sleep(5)
+    ledger("stable-revoked", ["1 笔", "18.23"], STABLE)
+    notice("Stable ledger retained after restart and no new 27.46 record after revocation")
+
+
 def check():
     require(os.environ.get("GITHUB_ACTIONS") == "true", "Disposable CI AVD only")
     require(run("adb", "get-serialno").startswith("emulator-") and
@@ -144,11 +165,9 @@ def check():
         launch(STABLE)
     ui("stable", STABLE, ["流水"])
     notice("Installed and launched published 1.0.0 -> 1.1.0 -> 1.2.0 with the same Android UID")
-    if UPGRADE:
-        beta_uid = install(PREVIOUS_FILE, BETA, *PREVIOUS)
-        notice(f"Installed published {PREVIOUS} SHA256 {PREVIOUS_SHA}")
-    else:
-        beta_uid = install(BETA_FILE, BETA, *CANDIDATE)
+    if sys.argv[1:] == ["--stable-upgrade"]:
+        return stable_upgrade(original_uid)
+    beta_uid = install(BETA_FILE, BETA, *CANDIDATE)
     require(beta_uid != original_uid, "Shared UID")
     launch(BETA)
     ledger("empty", ["0 笔 · 待核对 0"])
@@ -183,8 +202,7 @@ def check():
     ledger("reinstalled", ["1 笔 · 待核对 1", "18.23"])
     require("android.permission.RECEIVE_SMS: granted=true" in shell("dumpsys", "package", BETA),
             "Beta SMS permission lost during installation")
-    action = f"Upgraded signed Beta {PREVIOUS} -> {CANDIDATE}" if UPGRADE else "Reinstalled CI build"
-    notice(action + " retaining UID, pending 18.23 and SMS grant")
+    notice("Reinstalled CI build retaining UID, pending 18.23 and SMS grant")
     shell("pm", "revoke", BETA, "android.permission.RECEIVE_SMS")
     time.sleep(2)
     launch(BETA)

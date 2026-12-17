@@ -1,6 +1,9 @@
 package com.howmuch.app.domain.engine
 
 import com.howmuch.app.data.local.entity.AccountEntity
+import com.howmuch.app.data.local.entity.LEGACY_TRANSFER_REVIEW
+import com.howmuch.app.domain.model.TransactionStatus
+import com.howmuch.app.domain.model.TransactionType
 import com.howmuch.app.data.local.entity.BalanceCalibrationLogEntity
 import com.howmuch.app.data.local.entity.BudgetEntity
 import com.howmuch.app.data.local.entity.CategoryEntity
@@ -124,11 +127,12 @@ class LocalEncryptedBackupProvider @Inject constructor(
             // Compare every exported table, including changes without an undo token.
             val before = currentLedger()
             val plainBytes = decryptAesGcm(data, password)
-            val snapshot = try {
+            val decoded = try {
                 portableJson.decodeFromStream(HowMuchBackupSnapshot.serializer(), plainBytes.inputStream())
             } finally {
                 plainBytes.fill(0)
             }
+            val snapshot = decoded.annotateLegacyTransfers()
             validate(snapshot)
             preflight(snapshot)
             store.atomic {
@@ -175,9 +179,10 @@ class LocalEncryptedBackupProvider @Inject constructor(
         }) { "交易金额或账户引用异常" }
         require(s.calibrationLogs.all { it.accountId in accounts }) { "余额基准账户不存在" }
         require(s.transactions.all { tx ->
-            tx.status != com.howmuch.app.domain.model.TransactionStatus.BOOKED ||
-                (tx.baseAmountCents > 0 && (tx.type != com.howmuch.app.domain.model.TransactionType.TRANSFER ||
-                    (tx.targetAccountId != null && tx.targetAccountId != tx.accountId)))
+            tx.status != TransactionStatus.BOOKED ||
+                (tx.baseAmountCents > 0 && (tx.type != TransactionType.TRANSFER ||
+                    (tx.targetAccountId != null && tx.targetAccountId != tx.accountId) ||
+                    (tx.targetAccountId == null && tx.reviewReason == LEGACY_TRANSFER_REVIEW)))
         }) { "已入账交易缺少金额或转账另一方，请修复后再备份" }
         require(s.tagRefs.all { it.transactionId in transactions && it.tagId in tags }) { "标签关联已损坏" }
     }
@@ -222,6 +227,16 @@ class LocalEncryptedBackupProvider @Inject constructor(
         val bytes = factory.generateSecret(spec).encoded
         return SecretKeySpec(bytes, "AES")
     }
+}
+
+internal fun HowMuchBackupSnapshot.annotateLegacyTransfers(): HowMuchBackupSnapshot {
+    if (schemaVersion != 1) return this
+    return copy(transactions = transactions.map { tx ->
+        if (tx.type == TransactionType.TRANSFER && tx.status == TransactionStatus.BOOKED &&
+            tx.targetAccountId == null && tx.deletedAt == null)
+            tx.copy(reviewReason = LEGACY_TRANSFER_REVIEW)
+        else tx
+    })
 }
 
 internal class BackupTooLarge : IllegalArgumentException("备份超过 32 MiB 上限，未生成新副本")

@@ -1,6 +1,7 @@
 package com.howmuch.app.data.local
 
 import androidx.room.migration.Migration
+import com.howmuch.app.data.local.entity.LEGACY_TRANSFER_REVIEW
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 val ledgerMigration = object : Migration(1, 2) {
@@ -8,6 +9,9 @@ val ledgerMigration = object : Migration(1, 2) {
         for (name in listOf("channel", "reviewReason", "candidateId", "coverage")) {
             db.execSQL("ALTER TABLE transactions ADD COLUMN $name TEXT")
         }
+        db.execSQL("""UPDATE transactions SET reviewReason = ?
+            WHERE type='TRANSFER' AND status='BOOKED' AND targetAccountId IS NULL AND deletedAt IS NULL""",
+            arrayOf(LEGACY_TRANSFER_REVIEW))
         db.execSQL("ALTER TABLE transactions ADD COLUMN dateOnly INTEGER NOT NULL DEFAULT 0")
         db.execSQL("ALTER TABLE transactions ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]'")
         db.execSQL("UPDATE transactions SET dateOnly=1 WHERE autoNote LIKE '%纯日期流水%'")

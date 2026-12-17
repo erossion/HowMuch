@@ -105,6 +105,27 @@ class BackupArchiveTest {
         assertEquals(0, out.size())
     }
 
+    @Test fun onlyLegacyTransfersMayKeepOneSidedHistory() = runTest {
+        val store = InMemoryAccountingStore()
+        val row = com.howmuch.app.data.local.entity.TransactionEntity(
+            id = "T", title = "T", type = com.howmuch.app.domain.model.TransactionType.TRANSFER,
+            accountId = store.accounts.keys.first(), baseAmountCents = 500, originalAmountCents = 500,
+            occurredAt = 2, userNote = "keep"
+        )
+        val v1 = HowMuchBackupSnapshot(1, epoch, store.getAccounts(), store.getCategories(),
+            emptyList(), emptyList(), listOf(row), emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+        val marked = v1.annotateLegacyTransfers().transactions.single()
+        assertEquals(row.copy(reviewReason = com.howmuch.app.data.local.entity.LEGACY_TRANSFER_REVIEW), marked)
+        assertEquals(row, v1.copy(schemaVersion = 2).annotateLegacyTransfers().transactions.single())
+        val provider = LocalEncryptedBackupProvider(store, Json)
+        store.upsertTransaction(row)
+        assertTrue(runCatching { provider.exportSnapshot("synthetic-migration") }.isFailure)
+        store.upsertTransaction(marked)
+        val data = provider.exportSnapshot("synthetic-migration")
+        assertTrue(provider.importSnapshot(data, "synthetic-migration").success)
+        assertEquals(marked, store.transactions["T"])
+    }
+
     private class FakeFolder : BackupDirectory {
         val files = mutableMapOf<String, ByteArray>()
         var lostGrant = false

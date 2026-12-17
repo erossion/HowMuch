@@ -146,10 +146,25 @@ class RoomLedgerTest {
                     VALUES ('D','Test','DEBIT_CARD','Test',98000,0,0,'CNY',0,'D',1,1,1)""")
                 db.execSQL("""INSERT INTO transactions(id,ledgerId,type,status,title,originalAmountCents,originalCurrency,exchangeRate,baseAmountCents,accountId,userNote,autoNote,confidence,occurredAt,reconciled,sourceCount,mergedSources,syncId,createdAt,updatedAt,syncVersion)
                     VALUES ('A','default','EXPENSE','BOOKED','A',2000,'CNY',1,2000,'D','','',100,1,0,1,'MANUAL','A',1,1,1)""")
+                // The old engine allowed a transfer without a destination and debited D once.
+                db.execSQL("""INSERT INTO transactions(id,ledgerId,type,status,title,originalAmountCents,originalCurrency,exchangeRate,baseAmountCents,accountId,userNote,autoNote,confidence,occurredAt,reconciled,sourceCount,mergedSources,syncId,createdAt,updatedAt,syncVersion)
+                    VALUES ('T','default','TRANSFER','BOOKED','T',500,'CNY',1,500,'D','keep','',100,2,0,1,'MANUAL','T',2,2,1)""")
+                db.execSQL("UPDATE accounts SET balanceCents=97500 WHERE id='D'")
                 db.version = 1
             }
             withDatabase { db ->
                 val s = store(db)
+                assertEquals(97500L,s.getAccountById("D")!!.balanceCents)
+                val legacy = requireNotNull(s.getTransactionById("T"))
+                assertEquals(LEGACY_TRANSFER_REVIEW, legacy.reviewReason)
+                assertEquals("keep", legacy.userNote)
+                assertEquals(-500L,s.entries("T").single().deltaCents)
+                val provider = LocalEncryptedBackupProvider(s, kotlinx.serialization.json.Json { encodeDefaults = true })
+                val saved = provider.exportSnapshot("synthetic-migration")
+                assertTrue(provider.importSnapshot(saved,"synthetic-migration").success)
+                assertEquals(legacy,s.getTransactionById("T"))
+                assertEquals(97500L,s.getAccountById("D")!!.balanceCents)
+                AccountingEngine(s).softDeleteTransaction("T")
                 assertEquals(98000L,s.getAccountById("D")!!.balanceCents)
                 assertEquals(-2000L,s.entries("A").single().deltaCents)
                 AccountingEngine(s).softDeleteTransaction("A")
