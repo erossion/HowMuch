@@ -118,7 +118,8 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
 
         val content = bodyParts.joinToString(" ").trim()
         val pkg = sbn.packageName
-        diagnostics.recordNotificationSeen(pkg, title.ifBlank { content })
+        diagnostics.recordNotificationSeen(pkg, "")
+        if (isGroupSummary) return
 
         if (title.isBlank() && content.isBlank()) return
 
@@ -156,26 +157,7 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
                     pkg == "com.unionpay" || pkg.startsWith("com.unionpay.") -> DataSource.UNIONPAY_NOTIFY
                     isSmsPkg -> detectSmsSource(title, content)
                     isCustomPkg -> DataSource.GENERIC_BANK_NOTIFY
-                    hasFinancialAnchor -> detectAnchorSource(combined)
-                    else -> {
-                        if (settings.debugCaptureAllNotifications) {
-                            store.upsertRawEvent(
-                                RawEventEntity(
-                                    source = DataSource.GENERIC_BANK_NOTIFY,
-                                    packageName = pkg,
-                                    rawTitle = title,
-                                    rawContent = content.take(600),
-                                    confidence = 0,
-                                    fingerprint = "diag_${pkg}_$postTime",
-                                    occurredAt = postTime,
-                                    isMerged = false,
-                                    ignoreReason = "全量抓包记录 (包名: $pkg)"
-                                )
-                            )
-                            store.trimOldRawEvents(300)
-                        }
-                        return@launch
-                    }
+                    else -> return@launch
                 }
 
                 // Persist & parse BEFORE attempting any notification cancellation
@@ -191,7 +173,7 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
                 )
 
                 if (!result.isFinancialEvent) return@launch
-                if (isGroupSummary) return@launch
+                if (result.outcome == null) return@launch
 
                 val shouldCancel = when {
                     pkg == "com.icbc" || pkg.startsWith("com.icbc.") -> settings.cancelIcbcNotify

@@ -19,10 +19,10 @@ import javax.inject.Inject
 class NotificationActionReceiver : BroadcastReceiver() {
 
     companion object {
-        const val ACTION_MARK_TRANSFER = "com.howmuch.app.ACTION_MARK_TRANSFER"
         const val ACTION_IGNORE_TX = "com.howmuch.app.ACTION_IGNORE_TX"
     }
 
+    @Inject lateinit var prefs: com.howmuch.app.data.preferences.AppPreferencesRepository
     @Inject lateinit var store: AccountingStore
     @Inject lateinit var accountingEngine: AccountingEngine
     @Inject lateinit var notificationHubManager: NotificationHubManager
@@ -32,24 +32,8 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
+                if (prefs.current().biometricLockEnabled) return@launch
                 when (intent.action) {
-                    ACTION_MARK_TRANSFER -> {
-                        val tx = store.getTransactionById(txId)
-                        if (tx != null && tx.type != TransactionType.TRANSFER) {
-                            accountingEngine.applyBalanceEffect(tx, reverse = true)
-                            val updated = tx.copy(
-                                type = TransactionType.TRANSFER,
-                                transferSubType = TransferSubType.GENERAL_TRANSFER,
-                                categoryId = null,
-                                autoNote = "${tx.autoNote} | 通知栏快捷标为内部转账",
-                                updatedAt = System.currentTimeMillis(),
-                                syncVersion = tx.syncVersion + 1
-                            )
-                            store.upsertTransaction(updated)
-                            accountingEngine.applyBalanceEffect(updated, reverse = false)
-                        }
-                        notificationHubManager.cancelTransactionNotification(txId)
-                    }
                     ACTION_IGNORE_TX -> {
                         accountingEngine.changeTransactionStatus(txId, TransactionStatus.IGNORED)
                         notificationHubManager.cancelTransactionNotification(txId)

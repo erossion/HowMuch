@@ -49,7 +49,7 @@ class LlmCategoryClassifier @Inject constructor(
     ): CategoryClassificationResult {
         val localResult = localClassifier.classify(merchant, rawText, type, amountCents)
         val settings = preferencesRepository.current()
-        if (!settings.llmEnabled || settings.llmApiKey.isBlank() || settings.llmBaseUrl.isBlank()) {
+        if (!settings.llmEnabled || settings.llmApiKey.isBlank() || !settings.llmBaseUrl.startsWith("https://", ignoreCase = true)) {
             return localResult
         }
         val isUnknown = localResult.categoryName.startsWith("待分类")

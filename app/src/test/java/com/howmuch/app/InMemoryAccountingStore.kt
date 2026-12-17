@@ -181,6 +181,25 @@ class InMemoryAccountingStore(seedDefaults: Boolean = true) : AccountingStore {
         calibrationLogs[log.id] = log
     }
 
+    override suspend fun <T> atomic(block: suspend () -> T): T {
+        val undo = listOf(accounts, categories, tags, transactions, rawEvents, budgets, parseRules, merchantRules, calibrationLogs)
+            .map { map -> snapshotMap(map) }
+        val before = tagRefs.toList()
+        try {
+            return block()
+        } catch (error: Throwable) {
+            undo.forEach { it() }
+            tagRefs.clear()
+            tagRefs.addAll(before)
+            throw error
+        }
+    }
+
+    private fun <T> snapshotMap(map: MutableMap<String, T>): () -> Unit {
+        val snapshot = map.toMap()
+        return { map.clear(); map.putAll(snapshot) }
+    }
+
     override suspend fun restoreSnapshot(
         accounts: List<AccountEntity>,
         categories: List<CategoryEntity>,
@@ -193,6 +212,9 @@ class InMemoryAccountingStore(seedDefaults: Boolean = true) : AccountingStore {
         merchantRules: List<MerchantCategoryRuleEntity>,
         calibrationLogs: List<BalanceCalibrationLogEntity>
     ) {
+        listOf(this.accounts, this.categories, this.tags, this.transactions, this.rawEvents,
+            this.budgets, this.parseRules, this.merchantRules, this.calibrationLogs).forEach { it.clear() }
+        this.tagRefs.clear()
         accounts.forEach { this.accounts[it.id] = it }
         categories.forEach { this.categories[it.id] = it }
         tags.forEach { this.tags[it.id] = it }

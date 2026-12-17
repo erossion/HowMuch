@@ -77,6 +77,14 @@ class QuickCategorizeActivity : FragmentActivity() {
     @Inject lateinit var notificationHubManager: NotificationHubManager
     @Inject lateinit var appLockManager: AppLockManager
 
+    private var currentId by mutableStateOf("")
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        currentId = intent.getStringExtra(NotificationHubManager.EXTRA_TX_ID) ?: return finish()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val txId = intent.getStringExtra(NotificationHubManager.EXTRA_TX_ID)
@@ -85,10 +93,13 @@ class QuickCategorizeActivity : FragmentActivity() {
             return
         }
 
+        currentId = txId
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
             HowMuchTheme {
+                androidx.compose.runtime.key(currentId) {
                 QuickCategorizeHost(
-                    txId = txId,
+                    txId = currentId,
                     activity = this,
                     store = store,
                     accountingEngine = accountingEngine,
@@ -98,6 +109,7 @@ class QuickCategorizeActivity : FragmentActivity() {
                     appLockManager = appLockManager,
                     onDone = { finish() }
                 )
+                }
             }
         }
     }
@@ -140,16 +152,14 @@ private fun QuickCategorizeHost(
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
         val needsAuth = settings.biometricLockEnabled &&
-            settings.quickSheetRequireAuth &&
-            appLockManager.isLocked.value &&
-            BiometricHelper.canAuthenticate(activity)
+            settings.quickSheetRequireAuth
 
         if (needsAuth) {
             authChecked = true
-            BiometricHelper.prompt(
+            if (BiometricHelper.canAuthenticate(activity)) BiometricHelper.prompt(
                 activity = activity,
                 title = "解锁后快捷修改分类",
-                lockManager = appLockManager,
+                lockManager = null,
                 onSuccess = { authorized = true },
                 onError = { /* allow user to retry via button */ }
             )
@@ -194,10 +204,10 @@ private fun QuickCategorizeHost(
                 Icon(Icons.Default.Lock, contentDescription = null)
                 Text("需验证生物识别以查看交易明细", style = MaterialTheme.typography.titleMedium)
                 Button(onClick = {
-                    BiometricHelper.prompt(
+                    if (BiometricHelper.canAuthenticate(activity)) BiometricHelper.prompt(
                         activity = activity,
                         title = "解锁后快捷修改分类",
-                        lockManager = appLockManager,
+                        lockManager = null,
                         onSuccess = { authorized = true }
                     )
                 }) {

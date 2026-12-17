@@ -39,7 +39,7 @@ class AppLockManager @Inject constructor(
     private val gracePeriodPolicy: LockGracePeriodPolicy,
     private val preferencesRepository: AppPreferencesRepository
 ) {
-    private val _isLocked = MutableStateFlow(false)
+    private val _isLocked = MutableStateFlow(true)
     val isLocked: StateFlow<Boolean> = _isLocked.asStateFlow()
 
     private val _showBackgroundShield = MutableStateFlow(false)
@@ -61,9 +61,7 @@ class AppLockManager @Inject constructor(
         if (hasInitializedLock) return
         hasInitializedLock = true
         val settings = preferencesRepository.current()
-        if (settings.biometricLockEnabled) {
-            _isLocked.value = true
-        }
+        _isLocked.value = settings.biometricLockEnabled
     }
 
     fun setBiometricShowing(showing: Boolean) {
@@ -88,10 +86,10 @@ class AppLockManager @Inject constructor(
     }
 
     suspend fun onResumeForeground() {
-        _showBackgroundShield.value = false
         val settings = preferencesRepository.current()
         if (!settings.biometricLockEnabled) {
             _isLocked.value = false
+            _showBackgroundShield.value = false
             isExternalFlowExempt = false
             return
         }
@@ -103,9 +101,8 @@ class AppLockManager @Inject constructor(
             isExternalFlowExempt = isExternalFlowExempt
         )
         isExternalFlowExempt = false
-        if (shouldLock) {
-            _isLocked.value = true
-        }
+        if (shouldLock) _isLocked.value = true
+        _showBackgroundShield.value = false
     }
 
     fun unlock() {

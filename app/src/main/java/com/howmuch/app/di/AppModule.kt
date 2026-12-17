@@ -29,7 +29,7 @@ object DatabaseAndNetworkModule {
             context,
             HowMuchDatabase::class.java,
             "howmuch.db"
-        ).fallbackToDestructiveMigration(dropAllTables = true)
+        )
             .build()
 
     @Provides

@@ -190,7 +190,7 @@ class AppPreferencesRepository @Inject constructor(
             enabledDashboardCards = cards,
             llmEnabled = prefs[Keys.LLM_ENABLED] ?: false,
             llmBaseUrl = prefs[Keys.LLM_BASE_URL] ?: "https://api.openai.com/v1",
-            llmApiKey = prefs[Keys.LLM_API_KEY] ?: "",
+            llmApiKey = DeviceSecrets.open(prefs[Keys.LLM_API_KEY].orEmpty()),
             llmModel = prefs[Keys.LLM_MODEL] ?: "gpt-4o-mini",
             llmOnlyForUnknown = prefs[Keys.LLM_ONLY_UNKNOWN] ?: true,
             cloudSyncEndpoint = prefs[Keys.CLOUD_SYNC_ENDPOINT] ?: "",
@@ -325,7 +325,7 @@ class AppPreferencesRepository @Inject constructor(
         context.dataStore.edit { prefs ->
             prefs[Keys.LLM_ENABLED] = enabled
             prefs[Keys.LLM_BASE_URL] = baseUrl.trim()
-            prefs[Keys.LLM_API_KEY] = apiKey.trim()
+            prefs[Keys.LLM_API_KEY] = DeviceSecrets.seal(apiKey.trim())
             prefs[Keys.LLM_MODEL] = model.trim()
             prefs[Keys.LLM_ONLY_UNKNOWN] = onlyForUnknown
         }

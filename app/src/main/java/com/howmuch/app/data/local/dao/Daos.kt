@@ -110,6 +110,16 @@ interface TagDao {
 
 @Dao
 interface TransactionDao {
+    @Query("DELETE FROM transaction_tags") suspend fun clearRefs()
+    @Query("DELETE FROM transactions") suspend fun clearTransactions()
+    @Query("DELETE FROM accounts") suspend fun clearAccounts()
+    @Query("DELETE FROM categories") suspend fun clearCategories()
+    @Query("DELETE FROM tags") suspend fun clearTags()
+    @Query("DELETE FROM budgets") suspend fun clearBudgets()
+    @Query("DELETE FROM parse_rules") suspend fun clearParseRules()
+    @Query("DELETE FROM merchant_category_rules") suspend fun clearMerchantRules()
+    @Query("DELETE FROM balance_calibration_logs") suspend fun clearCalibrations()
+
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL ORDER BY occurredAt DESC")
     fun observeAll(): Flow<List<TransactionEntity>>
 

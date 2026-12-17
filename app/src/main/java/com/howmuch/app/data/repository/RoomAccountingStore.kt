@@ -25,6 +25,11 @@ class RoomAccountingStore @Inject constructor(
     private val seeder: DatabaseSeeder
 ) : AccountingStore {
 
+    override suspend fun <T> atomic(block: suspend () -> T): T {
+        seeder.ensureSeeded()
+        return db.withTransaction { block() }
+    }
+
     fun observeAccounts(): Flow<List<AccountEntity>> = db.accountDao().observeActive()
     fun observeCategories(): Flow<List<CategoryEntity>> = db.categoryDao().observeAll()
     fun observeTags(): Flow<List<TagEntity>> = db.tagDao().observeAll()
@@ -213,7 +218,18 @@ class RoomAccountingStore @Inject constructor(
         merchantRules: List<MerchantCategoryRuleEntity>,
         calibrationLogs: List<BalanceCalibrationLogEntity>
     ) {
-        db.withTransaction {
+        atomic {
+            // Delete and reinsert in ONE transaction. A restore is a full replacement.
+            db.transactionDao().clearRefs()
+            db.rawEventDao().deleteAllEvents()
+            db.transactionDao().clearTransactions()
+            db.transactionDao().clearAccounts()
+            db.transactionDao().clearCategories()
+            db.transactionDao().clearTags()
+            db.transactionDao().clearBudgets()
+            db.transactionDao().clearParseRules()
+            db.transactionDao().clearMerchantRules()
+            db.transactionDao().clearCalibrations()
             db.accountDao().upsertAll(accounts)
             db.categoryDao().upsertAll(categories)
             db.tagDao().upsertAllTags(tags)

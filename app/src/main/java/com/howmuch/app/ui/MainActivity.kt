@@ -109,7 +109,7 @@ class MainActivity : FragmentActivity() {
                 }
 
                 Box(modifier = Modifier.fillMaxSize()) {
-                    HowMuchMainShell(
+                    if (!isLocked) HowMuchMainShell(
                         state = state,
                         viewModel = viewModel,
                         appLockManager = appLockManager,
@@ -130,7 +130,7 @@ class MainActivity : FragmentActivity() {
                                         onSuccess = {}
                                     )
                                 } else {
-                                    appLockManager.unlock()
+                                    android.widget.Toast.makeText(this@MainActivity, "系统验证不可用，请检查设备锁屏设置", android.widget.Toast.LENGTH_LONG).show()
                                 }
                             }
                         )

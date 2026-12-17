@@ -47,8 +47,15 @@ class PaymentAccessibilityService : AccessibilityService() {
         )
     }
 
+    @Volatile private var optedIn = false
+    private var preferenceJob: kotlinx.coroutines.Job? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
+        preferenceJob?.cancel()
+        preferenceJob = scope.launch {
+            preferencesRepository.settings.collect { optedIn = it.accessibilityEnabledByUser }
+        }
         diagnostics.setAccessibilityConnected(true)
     }
 
@@ -59,12 +66,13 @@ class PaymentAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         diagnostics.setAccessibilityConnected(false)
+        preferenceJob?.cancel()
         super.onDestroy()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         try {
-            if (event == null) return
+            if (!optedIn || event == null) return
             val pkg = event.packageName?.toString() ?: return
             if (pkg !in ALLOWED_PACKAGES) return
 

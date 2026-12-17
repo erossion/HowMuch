@@ -13,6 +13,7 @@ import com.howmuch.app.data.local.entity.TransactionTagCrossRef
 import com.howmuch.app.domain.model.TransactionType
 
 interface AccountingStore {
+    suspend fun <T> atomic(block: suspend () -> T): T
     suspend fun getAccounts(): List<AccountEntity>
     suspend fun getAccountById(id: String): AccountEntity?
     suspend fun findAccountByLast4(last4: String): AccountEntity?

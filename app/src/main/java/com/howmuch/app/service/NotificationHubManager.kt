@@ -84,6 +84,7 @@ class NotificationHubManager @Inject constructor(
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(context, CHANNEL_KEEP_ALIVE)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("HowMuch 自动记账运行中")
             .setContentText("正在低功耗守候动账通知与汇总调度")
@@ -226,17 +227,6 @@ class NotificationHubManager @Inject constructor(
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val markTransferIntent = Intent(context, NotificationActionReceiver::class.java).apply {
-            action = NotificationActionReceiver.ACTION_MARK_TRANSFER
-            putExtra(EXTRA_TX_ID, tx.id)
-        }
-        val markTransferPi = PendingIntent.getBroadcast(
-            context,
-            tx.id.hashCode() + 2,
-            markTransferIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
         val ignoreIntent = Intent(context, NotificationActionReceiver::class.java).apply {
             action = NotificationActionReceiver.ACTION_IGNORE_TX
             putExtra(EXTRA_TX_ID, tx.id)
@@ -250,6 +240,7 @@ class NotificationHubManager @Inject constructor(
 
         val channelId = if (isAlert || suspect != null) CHANNEL_ALERT else CHANNEL_SINGLE
         val builder = NotificationCompat.Builder(context, channelId)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
             .setContentText(body)
@@ -257,7 +248,7 @@ class NotificationHubManager @Inject constructor(
             .setContentIntent(contentPi)
             .setAutoCancel(true)
             .addAction(0, "改分类/备注", quickCatPi)
-            .addAction(0, "标为转账", markTransferPi)
+            .addAction(0, "核对账户", contentPi)
             .addAction(0, "忽略", ignorePi)
 
         NotificationManagerCompat.from(context).notify(tx.id.hashCode(), builder.build())
@@ -274,6 +265,7 @@ class NotificationHubManager @Inject constructor(
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_ALERT)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("HowMuch 预算预警")
             .setContentText(alertMessage)
@@ -340,6 +332,7 @@ class NotificationHubManager @Inject constructor(
         )
 
         val notification = NotificationCompat.Builder(context, CHANNEL_SUMMARY)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
             .setContentText(body)
@@ -371,6 +364,7 @@ class NotificationHubManager @Inject constructor(
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_ALERT)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("HowMuch 通知监听已与系统断开")
             .setContentText("连续后台巡检均检测到监听未连接，请点此打开权限体检恢复自动记账")
@@ -413,6 +407,7 @@ class NotificationHubManager @Inject constructor(
         )
         val body = "微信通知未携带数额。点此 1 秒填入金额入账；也可留待导入微信账单时自动核销补齐。"
         val notification = NotificationCompat.Builder(context, CHANNEL_ALERT)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(tx.title)
             .setContentText(body)

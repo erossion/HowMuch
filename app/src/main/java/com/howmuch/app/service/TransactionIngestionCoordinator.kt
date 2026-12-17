@@ -42,12 +42,14 @@ class TransactionIngestionCoordinator @Inject constructor(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val debounceJobs = ConcurrentHashMap<String, Job>()
+    private val sensitive = Regex("验证码|动态码|校验码|密码|口令|verification code|\\bOTP\\b", RegexOption.IGNORE_CASE)
     private val placeholderMutex = Mutex()
 
     suspend fun processIncomingEvent(
         input: RawEventInput,
         isMonitoredPackage: Boolean = false
     ): CoordinatorProcessResult {
+        if (sensitive.containsMatchIn(input.rawTitle + " " + input.rawContent)) return CoordinatorProcessResult(false)
         val rules = store.getEnabledParseRules()
         val diag = parserEngine.parseWithDiagnostics(input, rules)
         val parsed = diag.parsed
@@ -116,30 +118,6 @@ class TransactionIngestionCoordinator @Inject constructor(
                 return CoordinatorProcessResult(isFinancialEvent = true)
             }
 
-            val isTrackedPkg = isMonitoredPackage || input.packageName in setOf(
-                "com.icbc", "com.icbc.im", "cmb.pb", "com.cmbchina.pb",
-                "com.cmbchina.ccd.pluto.cmbActivity", "com.tencent.mm",
-                "com.eg.android.AlipayGphone", "com.unionpay", "sms"
-            ) || input.packageName.startsWith("cmb.") ||
-                input.packageName.startsWith("com.icbc.") ||
-                input.packageName.startsWith("com.unionpay.")
-            val hasDigitCue = input.rawTitle.any { it.isDigit() } || input.rawContent.any { it.isDigit() }
-            if (isTrackedPkg || hasDigitCue) {
-                store.upsertRawEvent(
-                    RawEventEntity(
-                        source = input.source,
-                        packageName = input.packageName,
-                        rawTitle = input.rawTitle.take(200),
-                        rawContent = input.rawContent.take(600),
-                        confidence = 0,
-                        fingerprint = "ignored_${input.packageName}_${input.occurredAt}",
-                        occurredAt = input.occurredAt,
-                        isMerged = false,
-                        ignoreReason = diag.ignoreReason ?: "未匹配交易规则"
-                    )
-                )
-                store.trimOldRawEvents(200)
-            }
             return CoordinatorProcessResult(isFinancialEvent = false)
         }
 

@@ -116,7 +116,6 @@ class MainViewModel @Inject constructor(
     private val notificationHubManager: NotificationHubManager,
     private val summaryAlarmScheduler: SummaryAlarmScheduler,
     private val listenerHealthScheduler: ListenerHealthScheduler,
-    private val coordinator: TransactionIngestionCoordinator,
     private val listenerDiagnostics: ListenerDiagnostics
 ) : ViewModel() {
 
@@ -655,27 +654,6 @@ class MainViewModel @Inject constructor(
         )
     }
 
-    fun simulateIncomingEvent(
-        packageName: String,
-        title: String,
-        content: String,
-        onResult: (String) -> Unit
-    ) {
-        viewModelScope.launch {
-            val source = resolveSourceFromPackage(packageName)
-            val res = coordinator.processIncomingEvent(
-                input = RawEventInput(source, packageName, title, content),
-                isMonitoredPackage = true
-            )
-            val msg = if (res.isFinancialEvent) {
-                "模拟入账成功！若为单笔合并模式，将在 ${uiState.value.settings.debounceWindowSeconds} 秒防抖后推送汇总通知。"
-            } else {
-                "未识别为交易（已记录到下方原始日志可供检查）"
-            }
-            onResult(msg)
-        }
-    }
-
     fun bookRawEventManually(
         rawEvent: RawEventEntity,
         type: TransactionType,
@@ -772,8 +750,14 @@ class MainViewModel @Inject constructor(
     suspend fun exportEncryptedBackup(password: String?): ByteArray =
         backupProvider.exportSnapshot(password)
 
-    suspend fun importEncryptedBackup(bytes: ByteArray, password: String?): SyncResult =
-        backupProvider.importSnapshot(bytes, password)
+    suspend fun restoreWithRollback(bytes: ByteArray, password: String, file: java.io.File): SyncResult =
+        backupProvider.restore(bytes, password) { previous ->
+            check(previous.size <= 32 * 1024 * 1024)
+            val tmp = java.io.File(file.parentFile, file.name + ".tmp")
+            tmp.outputStream().use { it.write(previous); it.fd.sync() }
+            check(tmp.readBytes().contentEquals(previous))
+            check(tmp.renameTo(file))
+        }
 
     suspend fun exportCsvText(): String =
         backupProvider.exportCsv()

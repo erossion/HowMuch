@@ -687,7 +687,6 @@ private fun PermissionHealthPage(
                 appLockManager.setExternalFlowExempt(true)
                 val perms = buildList {
                     add(Manifest.permission.RECEIVE_SMS)
-                    add(Manifest.permission.READ_SMS)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         add(Manifest.permission.POST_NOTIFICATIONS)
                     }
@@ -804,7 +803,6 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
     var title by remember { mutableStateOf("招商银行动账提醒") }
     var content by remember { mutableStateOf("您账户0565于12月10日16:37在【拼多多支付-拼多多平台商户】发生快捷支付扣款，人民币47.99") }
     var testResult by remember { mutableStateOf<RuleTestResult?>(null) }
-    var simStatus by remember { mutableStateOf<String?>(null) }
     var showAddRule by remember { mutableStateOf(false) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
     var bookingRawEvent by remember { mutableStateOf<RawEventEntity?>(null) }
@@ -824,14 +822,7 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
                         fontWeight = FontWeight.Bold,
                         color = if (diag.notificationListenerConnected) HowMuchColors.IncomeLight else HowMuchColors.WarningAmber
                     )
-                    ToggleRow("全量抓包排查模式（记录手机收到的每一条通知）", state.settings.debugCaptureAllNotifications) {
-                        viewModel.setDebugCaptureAllNotifications(it)
-                    }
-                    Text(
-                        "开启后让手机收到任意通知，下方收件箱会立刻显示真实包名和完整原文，支持一键「转记账」；未入账噪音默认最多保留 200 条/14 天，已入账流水快照独立保留。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Text("未匹配的通知不保存正文。已入账凭据仅用于账务核对。")
                 }
             }
         }
@@ -901,7 +892,7 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("规则测试沙盒（粘贴任意短信或通知实时验证）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text("离线解析预览 · 不入账、不学习、不推送", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(
                             "cmb.pb" to "招行",
@@ -920,20 +911,11 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
                         Button(onClick = {
                             testResult = viewModel.testParseInSandbox(pkg, title, content)
                         }) { Text("测试解析") }
-                        OutlinedButton(onClick = {
-                            viewModel.simulateIncomingEvent(pkg, title, content) { msg ->
-                                simStatus = msg
-                                Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
-                            }
-                        }) { Text("模拟入账测试") }
                         OutlinedButton(onClick = { showAddRule = true }) {
                             Icon(Icons.Default.Add, null)
                             Spacer(Modifier.width(4.dp))
                             Text("新增自定义规则")
                         }
-                    }
-                    simStatus?.let { msg ->
-                        Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     }
                     testResult?.let { res ->
                         val parsed = res.parsed
@@ -1212,7 +1194,7 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
             isParsing = true
             runCatching {
                 val (bytes, displayName) = withContext(Dispatchers.IO) {
-                    val b = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    val b = ctx.contentResolver.openInputStream(uri)?.use { it.readBounded() }
                         ?: error("无法读取文件流")
                     val name = resolveDisplayName(ctx, uri)
                     b to name
@@ -1621,41 +1603,79 @@ private fun BackupExtensionsPage(
     var llmOnlyUnknown by remember(state.settings.llmOnlyForUnknown) { mutableStateOf(state.settings.llmOnlyForUnknown) }
     var syncEndpoint by remember(state.settings.cloudSyncEndpoint) { mutableStateOf(state.settings.cloudSyncEndpoint) }
 
+    var busy by remember { mutableStateOf(false) }
+    var restoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var restoreLocal by remember { mutableStateOf(false) }
+    var csvConfirm by remember { mutableStateOf(false) }
+    val fallback = remember { java.io.File(ctx.noBackupFilesDir, "pre-restore.hmenc") }
+    fun transfer(action: suspend () -> String) {
+        if (busy) return
+        busy = true
+        statusText = "处理中…"
+        scope.launch {
+            try {
+                statusText = withContext(Dispatchers.IO) { action() }
+            } catch (e: Exception) {
+                statusText = "操作未完成，请核对权限、密码与可用空间。请保留原备份。"
+            } finally {
+                busy = false
+            }
+        }
+    }
     val exportJsonLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
         appLockManager.setExternalFlowExempt(false)
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val bytes = viewModel.exportEncryptedBackup(password.takeIf { it.isNotBlank() })
-            ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-            statusText = "已导出备份文件 (${bytes.size} bytes)"
+        val key = password
+        if (uri != null) transfer {
+            val bytes = viewModel.exportEncryptedBackup(key)
+            check(bytes.size <= 32 * 1024 * 1024) { "超出恢复上限" }
+            ctx.writeVerified(uri, bytes)
+            "加密文件已回读校验，网盘上传状态由文件服务确认"
         }
     }
-
-    val importJsonLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
+    val importJsonLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         appLockManager.setExternalFlowExempt(false)
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@launch
-            val res = viewModel.importEncryptedBackup(bytes, password.takeIf { it.isNotBlank() })
-            statusText = res.message
-        }
+        restoreUri = uri
     }
-
-    val exportCsvLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("text/csv")
-    ) { uri ->
+    if (restoreUri != null || restoreLocal) {
+        AlertDialog(
+            onDismissRequest = { restoreUri = null; restoreLocal = false },
+            title = { Text("替换整个账本？") },
+            text = { Text("将替换当前账目。使用输入的密码保存恢复前的本机副本，请牢记密码。设备权限与解锁设置保持不变。") },
+            confirmButton = { TextButton(enabled = !busy && password.isNotBlank(), onClick = {
+                val uri = restoreUri
+                val key = password
+                val local = restoreLocal
+                restoreLocal = false
+                restoreUri = null
+                transfer {
+                    val data = if (local) fallback.inputStream().use { it.readBounded() }
+                        else ctx.contentResolver.openInputStream(requireNotNull(uri))?.use { it.readBounded() }
+                            ?: error("无法读取备份")
+                    viewModel.restoreWithRollback(data, key, fallback).message
+                }
+            }) { Text("确认替换") } },
+            dismissButton = { TextButton(onClick = { restoreUri = null; restoreLocal = false }) { Text("取消") } }
+        )
+    }
+    val exportCsvLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
         appLockManager.setExternalFlowExempt(false)
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val csv = viewModel.exportCsvText()
-            ctx.contentResolver.openOutputStream(uri)?.use { it.write(csv.toByteArray(Charsets.UTF_8)) }
-            statusText = "CSV 明细导出成功"
+        if (uri != null) transfer {
+            ctx.writeVerified(uri, viewModel.exportCsvText().toByteArray())
+            "CSV 明细已回读校验"
         }
     }
+    if (csvConfirm) AlertDialog(onDismissRequest = { csvConfirm = false },
+        title = { Text("导出未加密的明细？") },
+        text = { Text("CSV 包含交易和备注，无法用于恢复账本。请选择可信位置。") },
+        confirmButton = { TextButton(onClick = {
+            csvConfirm = false
+            appLockManager.setExternalFlowExempt(true)
+            exportCsvLauncher.launch("HowMuch_ledger.csv")
+        }) { Text("明文导出") } },
+        dismissButton = { TextButton(onClick = { csvConfirm = false }) { Text("取消") } }
+    )
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -1668,24 +1688,26 @@ private fun BackupExtensionsPage(
                     OutlinedTextField(
                         value = password,
                         onValueChange = { password = it },
-                        label = { Text("AES-256 加密/解密密码（留空则导出明文 JSON）") },
+                        label = { Text("加密或恢复密码（必填，请另行保管）") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = {
+                        Button(enabled = !busy && password.isNotBlank(), onClick = {
                             appLockManager.setExternalFlowExempt(true)
                             exportJsonLauncher.launch("HowMuch_backup.hmenc")
                         }) { Text("导出加密备份") }
-                        OutlinedButton(onClick = {
+                        OutlinedButton(enabled = !busy && password.isNotBlank(), onClick = {
                             appLockManager.setExternalFlowExempt(true)
                             importJsonLauncher.launch(arrayOf("*/*"))
                         }) { Text("恢复备份") }
-                        OutlinedButton(onClick = {
-                            appLockManager.setExternalFlowExempt(true)
-                            exportCsvLauncher.launch("HowMuch_ledger.csv")
-                        }) { Text("导出CSV") }
+                        OutlinedButton(enabled = !busy, onClick = { csvConfirm = true }) { Text("导出CSV") }
+                    }
+                    if (!busy && fallback.exists()) {
+                        TextButton(enabled = password.isNotBlank(), onClick = { restoreLocal = true }) {
+                            Text("回到上次恢复前的副本")
+                        }
                     }
                     if (statusText.isNotBlank()) {
                         Text(statusText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
@@ -1702,11 +1724,11 @@ private fun BackupExtensionsPage(
                     ToggleRow("仅在本地规则无法识别（待分类）时调用", llmOnlyUnknown) { llmOnlyUnknown = it }
                     OutlinedTextField(value = llmUrl, onValueChange = { llmUrl = it }, label = { Text("OpenAI 兼容 BaseURL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = llmModel, onValueChange = { llmModel = it }, label = { Text("模型名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = llmKey, onValueChange = { llmKey = it }, label = { Text("API Key（本地安全保存）") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = llmKey, onValueChange = { llmKey = it }, label = { Text("API Key（由设备密钥保护）") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
                     Button(onClick = {
                         viewModel.updateLlmSettings(llmEnabled, llmUrl, llmKey, llmModel, llmOnlyUnknown)
                         Toast.makeText(ctx, "LLM 分类接口配置已保存", Toast.LENGTH_SHORT).show()
-                    }) { Text("保存 AI 接口配置") }
+                    }) { Text("保存 AI 配置（仅 HTTPS）") }
                 }
             }
         }

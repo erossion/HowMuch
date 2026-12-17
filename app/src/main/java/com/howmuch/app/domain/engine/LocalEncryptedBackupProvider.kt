@@ -59,42 +59,47 @@ class LocalEncryptedBackupProvider @Inject constructor(
     }
 
     override suspend fun exportSnapshot(password: String?): ByteArray {
-        val snapshot = HowMuchBackupSnapshot(
+        require(!password.isNullOrBlank()) { "加密备份必须输入密码" }
+        val snapshot = store.atomic {
+            val transactions = store.getAllTransactions()
+            val txIds = transactions.mapTo(hashSetOf()) { it.id }
+            HowMuchBackupSnapshot(
             exportedAt = System.currentTimeMillis(),
             accounts = store.getAccounts(),
             categories = store.getCategories(),
             tags = store.getTags(),
-            tagRefs = store.getAllTagCrossRefs(),
-            transactions = store.getAllTransactions(),
+            tagRefs = store.getAllTagCrossRefs().filter { it.transactionId in txIds },
+            transactions = transactions,
             rawEvents = emptyList(),
             budgets = store.getBudgets(),
             parseRules = store.getAllParseRules(),
             merchantRules = store.getMerchantRules(),
             calibrationLogs = store.getCalibrationLogs()
         )
+        }
         val plainBytes = json.encodeToString(HowMuchBackupSnapshot.serializer(), snapshot)
             .toByteArray(Charsets.UTF_8)
-        if (password.isNullOrBlank()) {
-            return plainBytes
-        }
         return encryptAesGcm(plainBytes, password)
     }
 
-    override suspend fun importSnapshot(data: ByteArray, password: String?): SyncResult {
+    override suspend fun importSnapshot(data: ByteArray, password: String?): SyncResult =
+        restore(data, password, null)
+
+    suspend fun restore(data: ByteArray, password: String?, savePrevious: ((ByteArray) -> Unit)?): SyncResult {
         return runCatching {
             val isEncrypted = data.size > MAGIC.size + SALT_LEN + IV_LEN &&
                 data.sliceArray(0 until MAGIC.size).contentEquals(MAGIC)
-            val plainBytes = if (isEncrypted) {
-                require(!password.isNullOrBlank()) { "此备份文件已加密，请输入解密密码" }
-                decryptAesGcm(data, password)
-            } else {
-                data
-            }
+            require(isEncrypted) { "仅支持加密备份。请使用原版先导出加密文件" }
+            require(!password.isNullOrBlank()) { "请输入恢复密码" }
+            val plainBytes = decryptAesGcm(data, password)
             val snapshot = json.decodeFromString(
                 HowMuchBackupSnapshot.serializer(),
                 plainBytes.toString(Charsets.UTF_8)
             )
-            store.restoreSnapshot(
+            validate(snapshot)
+            store.atomic {
+                savePrevious?.invoke(exportSnapshot(password))
+                store.restoreSnapshot(
                 accounts = snapshot.accounts,
                 categories = snapshot.categories,
                 tags = snapshot.tags,
@@ -106,6 +111,7 @@ class LocalEncryptedBackupProvider @Inject constructor(
                 merchantRules = snapshot.merchantRules,
                 calibrationLogs = snapshot.calibrationLogs
             )
+            }
             SyncResult(
                 success = true,
                 message = "成功恢复 ${snapshot.transactions.size} 笔流水、${snapshot.accounts.size} 个账户",
@@ -119,6 +125,23 @@ class LocalEncryptedBackupProvider @Inject constructor(
         }
     }
 
+    private fun validate(s: HowMuchBackupSnapshot) {
+        require(s.schemaVersion == 1) { "不支持此备份版本" }
+        fun ids(values: List<String>) = values.toSet().also {
+            require(it.size == values.size && it.none(String::isBlank)) { "记录编号重复或缺失" }
+        }
+        val accounts = ids(s.accounts.map { it.id })
+        require(accounts.isNotEmpty() && s.categories.isNotEmpty()) { "备份缺少账户或分类" }
+        val transactions = ids(s.transactions.map { it.id })
+        val tags = ids(s.tags.map { it.id })
+        ids(s.categories.map { it.id })
+        require(s.transactions.all { it.accountId in accounts &&
+            (it.targetAccountId == null || it.targetAccountId in accounts) &&
+            it.originalAmountCents >= 0 && it.baseAmountCents >= 0 && it.exchangeRate.isFinite()
+        }) { "交易金额或账户引用异常" }
+        require(s.tagRefs.all { it.transactionId in transactions && it.tagId in tags }) { "标签关联已损坏" }
+    }
+
     override suspend fun syncNow(): SyncResult =
         SyncResult(success = false, message = "当前为纯本地离线模式，云端同步接口已就绪，后续接入后可一键同步")
 
@@ -127,13 +150,14 @@ class LocalEncryptedBackupProvider @Inject constructor(
         val accounts = store.getAccounts().associateBy { it.id }
         val categories = store.getCategories().associateBy { it.id }
         val sb = StringBuilder()
-        sb.appendLine("\uFEFF日期时间,类型,标题,分类,账户,目标账户,金额(元),原币种,原币金额,状态,用户备注,系统细节备注")
+        sb.appendLine("\uFEFF交易ID,日期时间,类型,标题,分类,账户,目标账户,金额(元),原币种,原币金额,状态,用户备注,系统细节备注")
         for (tx in txs) {
             val accName = accounts[tx.accountId]?.name.orEmpty()
             val targetName = tx.targetAccountId?.let { accounts[it]?.name }.orEmpty()
             val catName = tx.categoryId?.let { categories[it]?.name } ?: (tx.transferSubType?.label.orEmpty())
             val row = listOf(
-                AmountFormatter.formatDateTimeShort(tx.occurredAt),
+                tx.id,
+                java.time.Instant.ofEpochMilli(tx.occurredAt).atZone(java.time.ZoneId.systemDefault()).toOffsetDateTime().toString(),
                 tx.type.label,
                 tx.title,
                 catName,
