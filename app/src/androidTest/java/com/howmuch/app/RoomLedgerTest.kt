@@ -103,7 +103,26 @@ class RoomLedgerTest {
                     assertTrue(jobs.info().databaseBytes > 0)
                 } finally { jobs.disable() }
                 assertFalse(jobs.info().enabled)
-                assertTrue(jobs.info().copies.size == 7)
+                assertEquals(7,jobs.info().copies.count { it.name.startsWith("snapshot-") })
+                assertEquals(1,jobs.info().copies.count { it.name.startsWith("before-") })
+                val sql=db.openHelper.readableDatabase
+                val key="synthetic-backup-7"
+                val source=java.io.File(folder,"verified.hmenc")
+                val stamp=PortableLedger.export(sql,source,key)
+                jobs.monthly(true)
+                for(i in 0..12) jobs.archives(source,stamp.rev,null,now=java.time.LocalDate.of(2029,1,1).plusMonths(i.toLong()))
+                val firstYear=jobs.info().copies.first { it.name.startsWith("year-2026-R") }
+                val months=jobs.info().copies.filter { it.name.startsWith("month-") }
+                assertEquals(12,months.size)
+                assertFalse(months.any { it.name.startsWith("month-2029-01") })
+                val tx=live.getAllTransactions().single()
+                live.upsertTransaction(tx.copy(title="changed once"))
+                live.upsertTransaction(tx.copy(title="changed twice"))
+                val revised=java.io.File(folder,"new.hmenc")
+                val newStamp=PortableLedger.export(sql,revised,key)
+                repeat(2) { jobs.archives(revised,newStamp.rev,null,now=java.time.LocalDate.of(2030,1,1)) }
+                assertTrue(firstYear.isFile)
+                assertEquals(2,jobs.info().copies.count { it.name.startsWith("year-2026-R") })
                 assertFalse(isolated.getSharedPreferences("backup_schedule_v1", 0).contains("sealed"))
             }
         } finally {

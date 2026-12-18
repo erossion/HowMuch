@@ -49,11 +49,16 @@ internal class TimeEditor(private val store:RoomAccountingStore,private val dao:
         for((old,time) in items) {
             require(old.status==TransactionStatus.BOOKED) { "待确认流水请单独编辑" }
             if(old.type==TransactionType.TRANSFER) store.getRelatedTransactions(old.id).filter { it.categoryId==SeedData.CAT_EXPENSE_FEE }.forEach {
-                require(entries[it]==null || entries[it]==time)
-                entries[it]=time
+                if(undo.isNotEmpty()) require(entries.containsKey(it)) { "关联手续费已变更，请先核对" }
+                else {
+                    require(entries[it]==null || entries[it]==time)
+                    entries[it]=time
+                }
             }
         }
         for((old,time) in entries) {
+            if(old.categoryId==SeedData.CAT_EXPENSE_FEE && old.relatedTransactionId!=null)
+                require(entries.keys.any { it.id==old.relatedTransactionId }) { "请与关联转账一起调整手续费" }
             check(store.getTransactionById(old.id)==old) { "流水已变化，请刷新" }
             val restore=undo.firstOrNull { Json.decodeFromString<TransactionEntity>(it.afterJson).id==old.id }
             val edited=if(restore!=null) Json.decodeFromString<TransactionEntity>(restore.beforeJson) else old.retime(time)

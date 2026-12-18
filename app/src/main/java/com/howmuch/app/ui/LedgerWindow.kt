@@ -28,9 +28,10 @@ suspend fun TimelineDao.window(query:LedgerQuery,state:MainUiState,today:LocalDa
     var totals=LedgerTotals(0,0,0,0,0,0)
     var after=0L
     val radius = if(!all && query.period==LedgerPeriod.CUSTOM) 86400000L else 0L
+    var start=range.startMs-radius
     while(true) {
         ensureActive()
-        val rows=page(range.startMs-radius,range.endMs+radius,after)
+        val rows=page(start,range.endMs+radius,after)
         if(rows.isEmpty()) break
         val result=LedgerIndex(rows,state.accounts,state.categories,state.tags,state.txTagMap,suspects,state.refunds)
             .search(query,today,day)
@@ -47,6 +48,7 @@ suspend fun TimelineDao.window(query:LedgerQuery,state:MainUiState,today:LocalDa
             }
         }
         if(rows.size<400) break
+        start=rows.last().occurredAt
         after=position(rows.last().id) ?: break
     }
     val sort=when(query.sort) {

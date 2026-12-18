@@ -191,11 +191,16 @@ class MainViewModel @Inject constructor(
     }
 
     val plans=timeline.watch().stateIn(viewModelScope,SharingStarted.WhileSubscribed(5000),emptyList())
-    suspend fun suggestions(plan:Schedule):List<TransactionEntity> {
+    suspend fun suggestions(plan:Schedule,entire:Boolean=false):List<TransactionEntity> {
+        if(entire) {
+            val draft=plan.template()
+            return timeline.findPayment(draft.originalCurrency,draft.originalAmountCents,draft.accountId)
+                .filter { draft.samePayment(it) && timeline.linked(it.id)==null }
+        }
         val span=3*86400000L
-        return plan.candidates(store.byProof(plan.due-span,plan.due+span))
+        return plan.candidates(store.byProof(plan.due-span,plan.due+span)).filter { timeline.linked(it.id)==null && !it.unknownAccount }
     }
-    fun resolve(plan:Schedule, match:TransactionEntity?=null, action:String="link")=feedback {
+    fun resolve(plan:Schedule, match:TransactionEntity?=null, action:String="link", companion:TransactionEntity?=null)=feedback {
         store.atomic {
             require(timeline.plan(plan.id)==plan && !plan.closed) { "计划已更新" }
             val draft=plan.template()
@@ -215,6 +220,13 @@ class MainViewModel @Inject constructor(
                 else -> {
                     val row=requireNotNull(match)
                     require(store.getTransactionById(row.id)==row && draft.samePayment(row) && timeline.linked(row.id)==null) { "流水已变化、账户不符或已关联其他计划" }
+                    if(companion!=null) {
+                        require(store.getTransactionById(companion.id)==companion && timeline.linked(companion.id)==null)
+                        val merged=fusionEngine.mergeTransactionsManually(row.id,companion.id)
+                        require(merged!=null && merged.status==TransactionStatus.BOOKED && draft.samePayment(merged)) { "请先核对两份来源和资金账户" }
+                        timeline.save(plan.copy(linked=merged.id,closed=true))
+                        return@atomic
+                    }
                     if(row.status!=TransactionStatus.BOOKED) {
                         require(row.candidateId==null && row.reviewReason==null) { "请先在流水页核对重复、金额和资金账户" }
                         accountingEngine.confirmIndependent(row.id,row.accountId,row.targetAccountId)
@@ -454,6 +466,16 @@ class MainViewModel @Inject constructor(
             val timed=old.retime(time?:old.bookTime())
             if(timed!=old) {
                 editor.checkLinks(timed,emptyMap())
+                require(timed.categoryId!=SeedData.CAT_EXPENSE_FEE || timed.relatedTransactionId==null) { "请在关联转账中调整" }
+                if(timed.type==TransactionType.TRANSFER) for(fee in store.getRelatedTransactions(timed.id)) {
+                    if(fee.categoryId!=SeedData.CAT_EXPENSE_FEE) continue
+                    val next=fee.retime(timed.bookTime()).copy(updatedAt=System.currentTimeMillis(),syncVersion=fee.syncVersion+1)
+                    if(next.postings()!=fee.postings()) {
+                        accountingEngine.applyBalanceEffect(fee,true)
+                        accountingEngine.applyBalanceEffect(next)
+                    }
+                    store.upsertTransaction(next)
+                }
                 require(timed.fundsAt!=null || !timed.dateOnly || store.getCalibrationLogs().none {
                     it.accountId in listOf(newAccountId,newTargetAccountId) && it.occurredAt.ledgerDate()==timed.occurredAt.ledgerDate()
                 }) { "当天有校准，请选实际时分" }
@@ -968,8 +990,8 @@ class MainViewModel @Inject constructor(
             billImportReconciler.applyReconciliation(preview, localClassifier, importMissing = true, covered = covered, feeIncluded = feeIncluded, progress = progress)
         }
 
-    suspend fun restoreWithRollback(input:java.io.InputStream, password:String,file:java.io.File,approve:suspend (String)->Boolean) =
-        input.use { restoreGuard.restore(it,password,file,approve) }
+    suspend fun restoreWithRollback(input:java.io.InputStream, password:String,file:java.io.File,migration:Boolean=false,approve:suspend (String)->Boolean) =
+        input.use { restoreGuard.restore(it,password,file,migration,approve) }
 
     suspend fun exportCsvText(): String =
         backupProvider.exportCsv()

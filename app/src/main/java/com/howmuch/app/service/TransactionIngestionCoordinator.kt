@@ -22,6 +22,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
+import com.howmuch.app.domain.model.ParsedEvent
+import com.howmuch.app.data.preferences.PendingSecret
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.encodeToString
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -33,6 +37,7 @@ data class CoordinatorProcessResult(
 
 @Singleton
 class TransactionIngestionCoordinator @Inject constructor(
+    @dagger.hilt.android.qualifiers.ApplicationContext context: android.content.Context,
     private val store: AccountingStore,
     private val database: com.howmuch.app.data.local.HowMuchDatabase,
     private val optionalClassifier: com.howmuch.app.domain.engine.LlmCategoryClassifier,
@@ -42,6 +47,8 @@ class TransactionIngestionCoordinator @Inject constructor(
     private val preferencesRepository: AppPreferencesRepository,
     private val notificationHubManager: NotificationHubManager
 ) {
+    private val inbox = context.getSharedPreferences("pending-receipts",0)
+    private val receiptLock=Mutex()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val debounceJobs = ConcurrentHashMap<String, Job>()
     private val sensitive = Regex("验证码|动态码|校验码|密码|口令|verification code|\\bOTP\\b", RegexOption.IGNORE_CASE)
@@ -123,8 +130,27 @@ class TransactionIngestionCoordinator @Inject constructor(
             return CoordinatorProcessResult(isFinancialEvent = false)
         }
 
+        // Keep only the structured receipt in this device-bound journal. A Room write may be
+        // waiting for a restore. A process restart can replay it without posting twice.
+        val token=UUID.randomUUID().toString()
+        return receiptLock.withLock {
+            val queued=runCatching {
+                val sealed=PendingSecret.seal(Json.encodeToString(parsed.copy(rawTitle="",rawContent="")))
+                inbox.edit().putString(token,sealed).commit()
+            }.getOrDefault(false)
+            accept(parsed,token,queued)
+        }
+    }
+
+    private suspend fun accept(parsed:ParsedEvent,token:String,queued:Boolean):CoordinatorProcessResult {
         val settings = preferencesRepository.current()
         val outcome = store.atomic {
+            if(queued) {
+                val sql=database.openHelper.writableDatabase
+                if(sql.query("SELECT 1 FROM received_event WHERE id=?",arrayOf(token)).use { it.moveToFirst() })
+                    return@atomic IngestionOutcome.DuplicateIgnored
+                sql.execSQL("INSERT INTO received_event VALUES (?,?)",arrayOf(token,System.currentTimeMillis()))
+            }
             val result = fusionEngine.ingestParsedEvent(
             parsed = parsed,
             classifier = classifier,
@@ -144,6 +170,9 @@ class TransactionIngestionCoordinator @Inject constructor(
                     new || queue.pending(tx.id)?.fresh == true))
             }
             result
+        }
+        if(queued && inbox.edit().remove(token).commit()) {
+            database.openHelper.writableDatabase.execSQL("DELETE FROM received_event WHERE id=?",arrayOf(token))
         }
         store.trimOldRawEvents(200)
         if (settings.llmEnabled && outcome is IngestionOutcome.Created) {
@@ -183,6 +212,14 @@ class TransactionIngestionCoordinator @Inject constructor(
     }
 
     suspend fun recoverNotifications() {
+        receiptLock.withLock {
+            for((key,value) in inbox.all) {
+                runCatching {
+                    val parsed=Json.decodeFromString<ParsedEvent>(PendingSecret.open(value as String))
+                    accept(parsed,key,true)
+                }
+            }
+        }
         database.historyDao().pending().forEach { scheduleDebouncedNotify(it.transactionId,1000L) }
     }
 

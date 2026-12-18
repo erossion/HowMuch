@@ -33,6 +33,13 @@ internal fun ManagedBackupPanel(
     var external by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf("") }
     var showHistory by remember { mutableStateOf(false) }
+    var remove by remember { mutableStateOf<java.io.File?>(null) }
+    remove?.let { file ->
+        AlertDialog(onDismissRequest={remove=null},title={Text("删除这份旧的恢复保护副本？")},
+            text={Text("${date(file.lastModified())} · ${size(file.length())}，删除后无法找回。保留当前账本和最近一次保护副本。")},
+            confirmButton={TextButton(onClick={remove=null;transfer { backups.discardProtection(file.name) }}){Text("删除该副本")}},
+            dismissButton={TextButton(onClick={remove=null}){Text("取消")}})
+    }
     var clean by remember { mutableStateOf(false) }
     var readError by remember { mutableStateOf(false) }
     LaunchedEffect(refresh, busy) {
@@ -120,13 +127,24 @@ internal fun ManagedBackupPanel(
                         external = true; setup = true
                     }) { Text("本机与目录") }
                 }
+                TextButton(enabled=!busy && password.isNotBlank(),onClick={
+                    val key=password
+                    transfer { backups.archiveNow(key) }
+                }) { Text("立即归档往年变更到本机") }
                 if (state.copies.isNotEmpty()) TextButton(onClick = { showHistory = !showHistory }) {
                     Text(if (showHistory) "收起历史副本" else "查看 ${state.copies.size} 份本机副本")
                 }
                 if (showHistory) state.copies.forEach { file ->
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("${file.name.substringBeforeLast('-').take(13)} · ${date(file.lastModified())} · ${size(file.length())}", Modifier.weight(1f),
+                        val label=when {
+                            file.name.startsWith("year-") -> file.name.split("-").let { p -> p[1]+" 年 · "+if(p[2]=="R0") "原档" else p[2] }
+                            file.name.startsWith("month-") -> "月度 "+file.name.substring(6,13)
+                            file.name.startsWith("before-") -> "恢复前"
+                            else -> "日常"
+                        }
+                        Text("$label · ${date(file.lastModified())} · ${size(file.length())}", Modifier.weight(1f),
                             style = MaterialTheme.typography.bodySmall)
+                        if(file.name.startsWith("before-")) TextButton(enabled=!busy,onClick={remove=file}){ Text("删除") }
                         TextButton(enabled = !busy && password.isNotBlank(), onClick = { restore(file.name) }) { Text("恢复") }
                     }
                 }

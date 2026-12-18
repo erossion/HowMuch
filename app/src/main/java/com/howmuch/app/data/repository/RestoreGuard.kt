@@ -24,7 +24,7 @@ class RestoreGuard @Inject constructor(
     private val mutex = Mutex()
 
     suspend fun restore(input: InputStream, password: String, previous: File,
-                        approve:suspend (String)->Boolean): SyncResult = withContext(Dispatchers.IO) {
+                        migration:Boolean=false, approve:suspend (String)->Boolean): SyncResult = withContext(Dispatchers.IO) {
         mutex.withLock {
             val root = context.noBackupFilesDir
             val file = File(root,"trial-${UUID.randomUUID()}.db")
@@ -36,9 +36,13 @@ class RestoreGuard @Inject constructor(
                 stream.mark(4)
                 val magic = DataInputStream(stream).readInt()
                 stream.reset()
+                val readKey=if(migration) {
+                    val secret=context.getSharedPreferences("upgrade-guard",0).getString("protected",null).orEmpty()
+                    com.howmuch.app.data.preferences.MigrationSecret.open(secret)
+                } else password
                 val stamp = if(magic == StreamEnvelope.MAGIC) {
                     stage.withTransaction {
-                        PortableLedger.read(stage.openHelper.writableDatabase,stream,password,root.usableSpace/2,true)
+                        PortableLedger.read(stage.openHelper.writableDatabase,stream,readKey,root.usableSpace/2,true)
                     }
                 } else {
                     val snapshot = provider.decodeLegacy(stream.readBounded(),password)
@@ -47,6 +51,34 @@ class RestoreGuard @Inject constructor(
                 }
                 val trial = stage.openHelper.writableDatabase
                 PortableLedger.validate(trial)
+                stage.accountDao().getAllRaw()
+                stage.categoryDao().getAllRaw()
+                stage.parseRuleDao().getAllRaw()
+                stage.merchantCategoryRuleDao().getAllRaw()
+                stage.balanceCalibrationDao().getAllRaw()
+                stage.budgetDao().getAllRaw()
+                stage.tagDao().getAllRaw()
+                var cursor=0L
+                var time=Long.MIN_VALUE
+                while(true) {
+                    val page=stage.timeline().page(time,Long.MAX_VALUE,cursor)
+                    if(page.isEmpty()) break
+                    time=page.last().occurredAt
+                    cursor=requireNotNull(stage.timeline().position(page.last().id))
+                }
+                val json=kotlinx.serialization.json.Json
+                for(plan in stage.timeline().allPlans()) {
+                    val tx=plan.template()
+                    require(tx.id==plan.id && tx.occurredAt==plan.due && tx.baseAmountCents>0)
+                    json.decodeFromString<List<String>>(plan.tags)
+                }
+                trial.query("SELECT beforeJson,afterJson FROM time_changes").use { rows ->
+                    while(rows.moveToNext()) {
+                        val before=json.decodeFromString<com.howmuch.app.data.local.entity.TransactionEntity>(rows.getString(0))
+                        val after=json.decodeFromString<com.howmuch.app.data.local.entity.TransactionEntity>(rows.getString(1))
+                        require(before.id==after.id && before.baseAmountCents==after.baseAmountCents && before.accountId==after.accountId)
+                    }
+                }
                 check(trial.number("SELECT count(*) FROM transactions WHERE deletedAt IS NULL")==stamp.count)
                 val summary = "备份时间 ${java.util.Date(stamp.time)}，共 ${stamp.count} 笔。将整账替换，包括其他年份。原账将用本次密码另存。"
                 if(!approve(summary)) return@withLock SyncResult(false,"已取消，账本未变")

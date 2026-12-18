@@ -639,7 +639,7 @@ fun TransactionDetailSheet(
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
                 if (position > 0) TextButton(onClick = { onNavigate(visibleIds[position-1]) }) { Text("上一笔") }
                 tx.relatedTransactionId?.let { id ->
-                    if (state.transactions.any { it.id == id }) TextButton(onClick = { onNavigate(id) }) { Text("查看关联流水") }
+                    TextButton(onClick = { onNavigate(id) }) { Text("查看关联流水") }
                 }
                 if (position >= 0 && position+1 < visibleIds.size)
                     TextButton(onClick = { onNavigate(visibleIds[position+1]) }) { Text("下一笔") }
@@ -672,9 +672,12 @@ fun TransactionDetailSheet(
                     Text(if (tx.relatedTransactionId == null) "选择退款原单" else "更改退款原单")
                 }
                 if (showOriginals) {
-                    val candidates = remember(state.transactions,tx) {
+                    val available by androidx.compose.runtime.produceState(emptyList<TransactionEntity>(),tx,state.revision) {
+                        value=vm.timeline.refundCandidates(tx.occurredAt,tx.originalCurrency,tx.baseAmountCents)
+                    }
+                    val candidates = remember(available,state.transactions,tx) {
                         val allocation = refundAllocations(state.transactions.filterNot { it.id == tx.id })
-                        state.transactions.filter { x ->
+                        available.filter { x ->
                             x.status == TransactionStatus.BOOKED && x.type == TransactionType.EXPENSE &&
                             x.occurredAt <= tx.occurredAt && x.originalCurrency == tx.originalCurrency &&
                             x.baseAmountCents - (allocation[x.id] ?: 0L) >= tx.baseAmountCents
@@ -701,11 +704,12 @@ fun TransactionDetailSheet(
             }
             tx.evidence.forEach { proof ->
                 Text(listOfNotNull(proof.source, proof.channel, proof.merchant, proof.last4?.let { "尾号 $it" },
-                    proof.order?.let { "单号 $it" }, if (proof.dateOnly) "仅日期" else AmountFormatter.formatDateTimeShort(proof.time),
+                    proof.order?.let { "单号 $it" }, BookTime(proof.time,proof.dateOnly).display(),
                     AmountFormatter.formatCentsPlain(proof.amount)).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
             }
             tx.candidateId?.let { id ->
-                state.transactions.singleOrNull { it.id == id && it.status == TransactionStatus.BOOKED }?.let { candidate ->
+                val found by androidx.compose.runtime.produceState<TransactionEntity?>(null,id,state.revision) { value=vm.fetch(id) }
+                found?.takeIf { it.status==TransactionStatus.BOOKED }?.let { candidate ->
                     Text("已有记录 · ${candidate.title} · ${state.accounts.find { it.id == candidate.accountId }?.name} · ${AmountFormatter.formatCentsPlain(candidate.baseAmountCents)}")
                     if (candidate.type == tx.type && candidate.baseAmountCents == tx.baseAmountCents && tx.type != TransactionType.TRANSFER) {
                         OutlinedButton(onClick = { onSame(id); onDismiss() }) { Text("同一笔，合并来源，余额不变") }

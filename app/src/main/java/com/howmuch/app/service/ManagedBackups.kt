@@ -86,6 +86,14 @@ class ManagedBackups @Inject constructor(
 
     fun monthly(on:Boolean) { prefs.edit().putBoolean("monthly",on).apply() }
 
+    suspend fun discardProtection(name:String):String=withContext(Dispatchers.IO) {
+        lock.withLock {
+            val file=copies().single { it.name==name && name.startsWith("before-") }
+            check(file.delete())
+            "已删除选定的旧恢复保护副本"
+        }
+    }
+
     suspend fun read(name:String) = withContext(Dispatchers.IO) {
         lock.withLock { copies().single { it.name==name }.inputStream() }
     }
@@ -108,23 +116,36 @@ class ManagedBackups @Inject constructor(
         check(requireNotNull(resolver.openInputStream(uri)).use { it.streamDigest() }==hash)
     }
 
-    private fun archives(file: File, rev:Long, directory:Uri?):Boolean {
+    suspend fun archiveNow(password:String):String = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val file=File(context.noBackupFilesDir,"export-${UUID.randomUUID()}.partial")
+            try {
+                val stamp=PortableLedger.export(db.openHelper.readableDatabase,file,password)
+                val count=copies().size
+                archives(file,stamp.rev,null,annualOnly=true)
+                if(copies().size>count) "已生成本机年度快照" else "暂无待归档的往年变更"
+            } finally { file.delete() }
+        }
+    }
+
+    internal fun archives(file:File,rev:Long,directory:Uri?,annualOnly:Boolean=false,now:LocalDate=LocalDate.now(ZoneId.of("Asia/Shanghai"))):Boolean {
         val sql = db.openHelper.readableDatabase
-        val now = LocalDate.now(ZoneId.of("Asia/Shanghai"))
         var ok = true
         fun saveAs(label:String, bucket:String, keep:Int) {
+            check(daily.usableSpace>file.length()+4194304L)
             val next = File(daily,"$label-${System.currentTimeMillis()}-${UUID.randomUUID()}.hmenc")
             val part = File(daily,next.name+".partial")
             try {
                 file.copyTo(part)
                 check(part.inputStream().use { it.streamDigest() }==file.inputStream().use { it.streamDigest() })
+                if(annualOnly) check(prefs.edit().putBoolean("private-"+next.name,true).commit())
                 check(part.renameTo(next))
-                if(directory!=null) ok = mirror(directory,next,bucket,keep) && ok
+
                 if(keep!=Int.MAX_VALUE) copies().filter { it.name.startsWith(bucket+"-") }.drop(keep).forEach { it.delete() }
             } finally { part.delete() }
         }
         val month = YearMonth.from(now).toString()
-        if(prefs.getBoolean("monthly",false) && prefs.getString("month","")!=month) {
+        if(!annualOnly && prefs.getBoolean("monthly",false) && prefs.getString("month","")!=month) {
             saveAs("month-$month","month",12)
             prefs.edit().putString("month",month).apply()
         }
@@ -133,10 +154,25 @@ class ManagedBackups @Inject constructor(
                 val year = c.getString(0) ?: continue
                 val version = c.getLong(1)
                 val key = "year-$year"
-                if(version>rev || version<=prefs.getLong(key,-1)) continue
+                if(version>rev || version<=prefs.getLong(key,-1) || (annualOnly && version<=prefs.getLong("local-$key",-1))) continue
                 val number = daily.listFiles().orEmpty().count { it.name.startsWith("$key-R") && it.name.endsWith(".hmenc") }
                 saveAs("$key-R$number","year",Int.MAX_VALUE)
-                prefs.edit().putLong(key,version).apply()
+                if(!annualOnly) prefs.edit().putLong(key,version).apply() else prefs.edit().putLong("local-$key",version).apply()
+            }
+        }
+        if(directory!=null) {
+            val folder=digestOf(directory.toString().toByteArray())
+            val local=copies()
+            val months=local.filter { it.name.startsWith("month-") }.take(12)
+            val years=local.filter { it.name.startsWith("year-") }
+            for(item in (months+years).sortedBy { it.lastModified() }) {
+                if(prefs.getBoolean("private-"+item.name,false)) continue
+                val marker="mirrored-$folder-"+item.name
+                if(!prefs.getBoolean(marker,false)) {
+                    val monthly=item.name.startsWith("month-")
+                    ok=mirror(directory,item,if(monthly) "month" else "year",if(monthly) 12 else Int.MAX_VALUE) && ok
+                    check(prefs.edit().putBoolean(marker,true).commit())
+                }
             }
         }
         return ok
@@ -151,7 +187,16 @@ class ManagedBackups @Inject constructor(
     }
 
     suspend fun resume() = withContext(Dispatchers.IO) {
-        lock.withLock { if (enabled) schedule() }
+        lock.withLock {
+            val cutoff=System.currentTimeMillis()-86400000L
+            val dir=context.noBackupFilesDir
+            for(folder in listOf(dir,daily)) folder.listFiles().orEmpty().filter {
+                it.isFile && it.lastModified() in 1..cutoff && it.name.endsWith(".partial") &&
+                    listOf("export-","migration-","year-","month-").any { prefix -> it.name.startsWith(prefix) }
+            }.forEach { it.delete() }
+            staleImports(context.cacheDir,System.currentTimeMillis()).forEach { it.delete() }
+            if(enabled) schedule()
+        }
     }
 
     suspend fun enable(password: String, directory: Uri?): String = withContext(Dispatchers.IO) {

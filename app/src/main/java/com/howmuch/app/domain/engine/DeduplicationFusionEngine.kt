@@ -705,7 +705,7 @@ class DeduplicationFusionEngine @Inject constructor(
             store.setTransactionTags(primary.id,(store.getTagIdsForTransaction(primary.id)+store.getTagIdsForTransaction(secondary.id)).distinct())
             accountingEngine.applyBalanceEffect(primary,true)
             store.relink(secondary.id,primary.id)
-        accountingEngine.softDeleteTransaction(secondary.id)
+            accountingEngine.softDeleteTransaction(secondary.id)
             store.upsertTransaction(updated)
             accountingEngine.applyBalanceEffect(updated)
             return@atomic updated

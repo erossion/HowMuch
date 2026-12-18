@@ -26,9 +26,14 @@ interface TimelineDao {
     @Query("SELECT * FROM transactions t WHERE t.deletedAt IS NULL AND t.status<>'IGNORED' AND t.baseAmountCents>0 AND EXISTS(SELECT 1 FROM transactions b WHERE b.id<>t.id AND b.deletedAt IS NULL AND b.status<>'IGNORED' AND b.baseAmountCents=t.baseAmountCents AND b.occurredAt BETWEEN t.occurredAt-129600000 AND t.occurredAt+129600000)")
     suspend fun suspects():List<TransactionEntity>
     @Query("SELECT * FROM transactions WHERE id IN (:ids) AND deletedAt IS NULL") suspend fun load(ids:List<String>):List<TransactionEntity>
-    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND occurredAt BETWEEN :start AND :end AND rowid>:after ORDER BY rowid LIMIT 400")
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND occurredAt BETWEEN :start AND :end AND (occurredAt>:start OR rowid>:after) ORDER BY occurredAt,rowid LIMIT 400")
     suspend fun page(start:Long,end:Long,after:Long):List<TransactionEntity>
     @Query("SELECT rowid FROM transactions WHERE id=:id") suspend fun position(id:String):Long?
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND originalCurrency=:currency AND originalAmountCents=:amount AND accountId=:account AND status='BOOKED' ORDER BY occurredAt DESC")
+    suspend fun findPayment(currency:String,amount:Long,account:String):List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND type='EXPENSE' AND status='BOOKED' AND occurredAt<=:time AND originalCurrency=:currency AND baseAmountCents>=:amount ORDER BY occurredAt DESC")
+    suspend fun refundCandidates(time:Long,currency:String,amount:Long):List<TransactionEntity>
+    @Query("SELECT * FROM schedules") suspend fun allPlans():List<Schedule>
     @Query("SELECT * FROM schedules WHERE closed=0 ORDER BY due") fun watch(): Flow<List<Schedule>>
     @Query("SELECT * FROM schedules WHERE id=:id") suspend fun plan(id:String): Schedule?
     @Query("SELECT * FROM transactions WHERE id IN (SELECT linked FROM schedules WHERE linked IS NOT NULL) AND deletedAt IS NULL AND mergedSources='MANUAL'") suspend fun manualPlans():List<TransactionEntity>
@@ -80,12 +85,13 @@ val timeMigration = object:Migration(5,6) {
 
 val timelineCallback = object: RoomDatabase.Callback() {
     override fun onOpen(db:SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS received_event (id TEXT PRIMARY KEY, processed INTEGER NOT NULL)")
         installRollups(db)
         db.execSQL("CREATE INDEX IF NOT EXISTS hm_amount_time ON transactions(baseAmountCents,occurredAt)")
         db.execSQL("CREATE TABLE IF NOT EXISTS book_stamp (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL)")
         db.execSQL("INSERT OR IGNORE INTO book_stamp VALUES (1,0)")
         db.execSQL("CREATE TABLE IF NOT EXISTS year_stamp (year TEXT PRIMARY KEY, rev INTEGER NOT NULL)")
-        db.execSQL("INSERT OR IGNORE INTO year_stamp SELECT DISTINCT strftime('%Y',occurredAt/1000,'unixepoch','+8 hours'),0 FROM transactions")
+        if(db.number("SELECT COUNT(*) FROM year_stamp")==0L) db.execSQL("INSERT OR IGNORE INTO year_stamp SELECT DISTINCT strftime('%Y',occurredAt/1000,'unixepoch','+8 hours'),0 FROM transactions")
         for (t in portableTables) for (op in listOf("INSERT","UPDATE","DELETE")) {
             db.execSQL("CREATE TRIGGER IF NOT EXISTS stamp_${t}_$op AFTER $op ON $t BEGIN UPDATE book_stamp SET rev=rev+1; END")
         }

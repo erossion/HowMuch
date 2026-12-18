@@ -1770,6 +1770,7 @@ private fun BackupExtensionsPage(
     var managedCopy by remember { mutableStateOf<String?>(null) }
     var restoreLocal by remember { mutableStateOf(false) }
     var csvConfirm by remember { mutableStateOf(false) }
+    val upgradeFile=remember { java.io.File(ctx.noBackupFilesDir,"upgrade-5.hmenc") }
     val fallback = remember { java.io.File(ctx.noBackupFilesDir, "pre-restore.hmenc") }
     fun transfer(action: suspend () -> String) {
         if (busy) return
@@ -1821,11 +1822,11 @@ private fun BackupExtensionsPage(
                 restoreLocal = false
                 restoreUri = null
                 transfer {
-                    val data = if (copy != null) viewModel.managedBackups.read(copy)
+                    val data = if(copy=="upgrade-5.hmenc") upgradeFile.inputStream() else if (copy != null) viewModel.managedBackups.read(copy)
                         else if (local) fallback.inputStream()
                         else ctx.contentResolver.openInputStream(requireNotNull(uri))
                             ?: error("无法读取备份")
-                    viewModel.restoreWithRollback(data,key,fallback) { summary ->
+                    viewModel.restoreWithRollback(data,key,fallback,copy=="upgrade-5.hmenc") { summary ->
                         val response = kotlinx.coroutines.CompletableDeferred<Boolean>()
                         withContext(Dispatchers.Main) { approval=summary to response }
                         response.await()
@@ -1879,6 +1880,10 @@ private fun BackupExtensionsPage(
                             importJsonLauncher.launch(arrayOf("*/*"))
                         }) { Text("恢复备份") }
                         OutlinedButton(enabled = !busy, onClick = { csvConfirm = true }) { Text("导出CSV") }
+                    }
+                    if(!busy && upgradeFile.exists()) {
+                        TextButton(enabled=password.isNotBlank(),onClick={managedCopy=upgradeFile.name}) { Text("恢复升级前账本 · 仅限本机") }
+                        Text("此副本由设备密钥保护，输入的密码用于另存当前账本。",style=MaterialTheme.typography.bodySmall)
                     }
                     if (!busy && fallback.exists()) {
                         TextButton(enabled = password.isNotBlank(), onClick = { restoreLocal = true }) {
