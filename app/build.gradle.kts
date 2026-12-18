@@ -1,4 +1,5 @@
 import java.io.File
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -9,6 +10,10 @@ plugins {
     alias(libs.plugins.hilt)
 }
 
+val appVersion = Properties().apply {
+    file("version.properties").inputStream().use { load(it) }
+}
+
 android {
     namespace = "com.howmuch.app"
     compileSdk = 35
@@ -17,8 +22,8 @@ android {
         applicationId = "com.howmuch.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 7
-        versionName = "2.0.1"
+        versionCode = appVersion.getProperty("versionCode").toInt()
+        versionName = appVersion.getProperty("versionName")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

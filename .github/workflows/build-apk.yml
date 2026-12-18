@@ -3,7 +3,6 @@ name: Build & Release HowMuch APK
 on:
   push:
     branches: [main, feat/**]
-    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -11,9 +10,13 @@ on:
 permissions:
   contents: read
 
+# Serialize official releases so two pushes cannot reserve the same version.
+concurrency:
+  group: howmuch-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'production' || github.run_id }}
+  cancel-in-progress: false
+
 jobs:
   beta:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -112,8 +115,12 @@ jobs:
     # Named repository pushes only. Pull requests never use the release signer.
     if: >-
       github.event_name == 'push' && github.repository == 'erossion/HowMuch' &&
-      (github.ref == 'refs/heads/feat/howmuch-2.0' || github.ref == 'refs/heads/main' ||
-       startsWith(github.ref, 'refs/tags/v'))
+      (github.ref == 'refs/heads/feat/howmuch-2.0' || github.ref == 'refs/heads/main')
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    env:
+      RELEASE_CERT: 60ceae1e9318e936a2c5702def0804aa267901cd48b4216f4a00bfeca2cef779
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -125,9 +132,27 @@ jobs:
           distribution: temurin
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v4
-      - name: Test and build debug APK for a version tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+      - name: Check release numbering
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_release_version.py'
+      - name: Select the next version from the last signed production APK
+        id: version
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$last" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          apk="$RUNNER_TEMP/previous.apk"
+          gh release download "$last" --repo "$GITHUB_REPOSITORY" -p app-release.apk -O "$apk"
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/previous-cert.txt"
+          grep -Fx "Signer #1 certificate SHA-256 digest: $RELEASE_CERT" "$RUNNER_TEMP/previous-cert.txt"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/previous-info.txt"
+          python3 .github/scripts/release_version.py "$last" "$RUNNER_TEMP/previous-info.txt" | tee -a "$GITHUB_OUTPUT"
+      - name: Test the production version configuration
+        if: github.ref == 'refs/heads/main'
+        run: ./gradlew testDebugUnitTest --no-daemon
       - name: Verify original certificate and sign the production APK
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -146,7 +171,7 @@ jobs:
           trap 'rm -f "$KEYSTORE_PATH"' EXIT
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
           unset KEYSTORE_BASE64
-          expected=60ceae1e9318e936a2c5702def0804aa267901cd48b4216f4a00bfeca2cef779
+          expected="$RELEASE_CERT"
           if ! keytool -exportcert -keystore "$KEYSTORE_PATH" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" | sha256sum | grep -q "^$expected "; then
             echo "::error::Repository release certificate does not match published 1.0.0 through 1.2.0"
             exit 1
@@ -174,18 +199,21 @@ jobs:
           arch: x86_64
           disable-animations: true
           script: python3 .github/scripts/test_packages.py --stable-upgrade
+      - name: Record the digest of the tested APK
+        if: github.ref == 'refs/heads/main'
+        id: package
+        run: echo "sha256=$(sha256sum app/build/outputs/apk/release/app-release.apk | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.ref == 'refs/heads/main'
         with:
           name: HowMuch-signed-release
+          retention-days: 2
           if-no-files-found: error
-          path: |
-            app/build/outputs/apk/release/app-release.apk
-            app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/release/app-release.apk
 
   publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'erossion/HowMuch'
+    needs: [build, beta, room, install]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -193,11 +221,41 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: HowMuch-signed-release
-      - name: Publish on version tags only
+      - name: Publish the verified APK as the latest stable release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          DIGEST: ${{ needs.build.outputs.sha256 }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --repo "$GITHUB_REPOSITORY" \
-            release/app-release.apk debug/app-debug.apk \
-            --title "HowMuch $GITHUB_REF_NAME" \
-            --notes "正式版请使用 app-release.apk，安装前请先备份账本。调试包为独立应用。"
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ && "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  app-release.apk\n' "$DIGEST" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          api="repos/$GITHUB_REPOSITORY"
+          if [[ "$(gh api "$api/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "A newer commit is on main. Skipping this outdated build."
+            exit 0
+          fi
+          latest=$(gh api "$api/releases/latest" --jq .tag_name)
+          if [[ "$(gh api "$api/commits/$latest" --jq .sha)" == "$GITHUB_SHA" ]]; then
+            echo "This commit was already released as $latest."
+            exit 0
+          fi
+          refs=$(gh api "$api/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
+            echo "::error::Tag $TAG is already in use."
+            exit 1
+          fi
+          {
+            echo '请下载 **app-release.apk**。安装前请将加密备份另存到应用外，并保管密码。正式版沿用原签名，可以直接覆盖升级。'
+            echo
+            echo 'Beta 和正式版使用独立账本。若从 Beta 切换，请先备份两个账本，恢复备份会替换目标账本。'
+            if [[ "$TAG" == v2.0.1 ]]; then
+              echo
+              echo '本版新增银行卡绑定、跨来源合并核对、历史修复预览与撤回。修正微信退款方向，减少重复导入和批量写入。'
+            fi
+            echo
+            echo "[查看代码变更](https://github.com/$GITHUB_REPOSITORY/compare/$latest...$GITHUB_SHA)"
+          } > notes.md
+          gh release create "$TAG" app-release.apk SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "HowMuch $TAG" --notes-file notes.md --latest

@@ -1,6 +1,6 @@
 # HowMuch · Android
 
-适用于 Android 10 及以上。正式版包名为 `com.howmuch.app`。请从 [正式版发布页](https://github.com/erossion/HowMuch/releases/latest) 下载 **app-release.apk**。主分支代码可能领先于已发布版本。
+适用于 Android 10 及以上。正式版包名为 `com.howmuch.app`。请从 [正式版发布页](https://github.com/erossion/HowMuch/releases/latest) 下载 **app-release.apk**。也可以[直接下载最新正式 APK](https://github.com/erossion/HowMuch/releases/latest/download/app-release.apk)。
 
 ## 版本升级
 
@@ -28,7 +28,7 @@
 
 第二条命令需要全新模拟器。测试使用独立应用和临时证书。Actions 的 Emulator-Only 工件只用于 CI。
 
-正式包使用原仓库的 KEYSTORE_BASE64、KEYSTORE_PASSWORD、KEY_ALIAS、KEY_PASSWORD 配置。工作流会先核验证书，再检查实际签出的 APK，在全新 Android 15 模拟器上从公开旧版升级。分支推送只验证，不创建 Release。正式版本标签 `v*` 触发单独发布流程。请勿提交密钥或把调试包作为正式升级包。
+正式包使用原仓库的 KEYSTORE_BASE64、KEYSTORE_PASSWORD、KEY_ALIAS、KEY_PASSWORD 配置。工作流会先核验证书，再检查实际签出的 APK，在全新 Android 15 模拟器上从公开旧版升级。推送到 `main` 后，单元测试、设备测试、安装与覆盖升级检查全部通过，GitHub Actions 自动创建正式 Release，并上传验证过的 `app-release.apk` 与 `SHA256SUMS.txt`。其他分支、PR 与手动运行不发布。无需手动打标签。请勿提交密钥或把调试包作为正式升级包。
 
 详见[测试说明](docs/beta-verification.md)和[八份测试账单来源](docs/fixtures.md)。
 
@@ -78,22 +78,11 @@
 
 ---
 
-## GitHub Actions 自动构建与固定签名（强烈建议配置）
+## 正式发布与固定签名
 
-仓库已内置 [`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml)，推送代码或打 Tag（如 `v1.0.0`）会自动生成 Debug 与 Release APK。
+[`build-apk.yml`](.github/workflows/build-apk.yml) 从上一个正式 Release 读取 APK，核对包名、签名和版本。[`app/version.properties`](app/version.properties) 定义本地构建版本及发布版本下限。若上次已发布相同或更高版本，CI 在临时工作区递增补丁号。正式版本码至少比上次高 1。需要升级主版本或次版本时，直接提高配置中的版本号。
 
-为保证以后在 iQOO 15 上每次都能**直接覆盖安装新版而不丢失本地账本数据**，建议在本机生成一次固定签名密钥并添加到 GitHub 仓库的 **Settings → Secrets and variables → Actions**：
-
-```bash
-keytool -genkey -v -keystore howmuch-release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias howmuch
-base64 -w0 howmuch-release.jks
-```
-
-添加以下 4 个 Secrets 后即可自动用固定密钥签名发布：
-- `KEYSTORE_BASE64`
-- `KEYSTORE_PASSWORD`
-- `KEY_ALIAS`
-- `KEY_PASSWORD`
+同一提交重跑不会重复发布。若已有更新提交进入主分支，旧构建会跳过发布。正式签名继续使用仓库现有密钥，切勿重新生成或提交私钥。
 
 ---
 

@@ -8,6 +8,8 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
+from release_version import read_version
+
 STABLE = "com.howmuch.app"
 BETA = "com.howmuch.app.beta"
 RELEASES = {
@@ -17,8 +19,8 @@ RELEASES = {
 }
 REPORTS = Path("device-results")
 BETA_FILE = Path("packages/app-beta.apk")
-CANDIDATE = ("2.0.1-beta.1", 7)
-STABLE_CANDIDATE = ("2.0.1", 7)
+STABLE_CANDIDATE = read_version()
+CANDIDATE = (STABLE_CANDIDATE[0] + "-beta.1", STABLE_CANDIDATE[1])
 STABLE_FILE = Path("app/build/outputs/apk/release/app-release.apk")
 
 
