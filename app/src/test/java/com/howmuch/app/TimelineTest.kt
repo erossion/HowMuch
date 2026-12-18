@@ -30,6 +30,8 @@ class TimelineTest {
         val edited=bank.retime(whenEdited)
         assertEquals(bank.postings(),edited.postings())
         assertEquals(bank.evidence,edited.evidence)
+        assertEquals(whenEdited,edited.displayDate(false).bookTime())
+        assertEquals(bank.bookTime(),edited.displayDate(true).bookTime())
         val old=DuplicateDetector.keepBoth(bank,tx)
         assertTrue(DuplicateDetector.detectSuspects(listOf(old.retime(whenEdited),tx.retime(whenEdited))).isEmpty())
     }

@@ -69,7 +69,7 @@ import kotlin.math.roundToLong
 fun StatsScreen(
     state: MainUiState,
     onChangeCycleOffset: (Int) -> Unit,
-    onViewCategory: (String,TransactionType) -> Unit,
+    onViewCategory: (String,TransactionType,Boolean) -> Unit,
     onSetCycleStartDay: (Int) -> Unit,
     onUpsertBudget: (BudgetEntity) -> Unit,
     onDeleteBudget: (BudgetEntity) -> Unit
@@ -234,7 +234,7 @@ fun StatsScreen(
                             val pct = ((item.netCents * 100.0) / totalForTab.toDouble()).toInt()
                             val barColor = parseHexColor(item.category.colorHex)
                             Row(
-                                modifier = Modifier.fillMaxWidth().clickable { onViewCategory(item.category.id,selectedTab) },
+                                modifier = Modifier.fillMaxWidth().clickable { onViewCategory(item.category.id,selectedTab,cash) },
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text("${item.category.name} · $pct% (${item.count}笔)", style = MaterialTheme.typography.bodySmall)

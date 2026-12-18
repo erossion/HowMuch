@@ -125,15 +125,15 @@ private fun compact(cents: Long): String {
 @Composable
 internal fun IncomeCalendar(
     month: YearMonth, rows: List<TransactionEntity>, allocation: Map<String,Long>,
-    selected: LocalDate?, today: LocalDate, onDay: (LocalDate?) -> Unit
+    selected: LocalDate?, today: LocalDate, net:Boolean, toggle:()->Unit, onDay: (LocalDate?) -> Unit
 ) {
     val byDay = remember(rows,allocation) { rows.groupBy { it.occurredAt.ledgerDate() }.mapValues { ledgerTotals(it.value,allocation) } }
     val offset = month.atDay(1).dayOfWeek.value - 1
-    var net by remember { mutableStateOf(false) }
+
     Column {
         Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
             Text("收支日历",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
-            TextButton(onClick = { net = !net }) { Text(if (net) "消费净额 ▾" else "实际收支 ▾") }
+            TextButton(onClick = toggle) { Text(if (net) "消费净额 ▾" else "实际收支 ▾") }
         }
         Row(Modifier.fillMaxWidth()) {
             "一二三四五六日".forEach { day ->

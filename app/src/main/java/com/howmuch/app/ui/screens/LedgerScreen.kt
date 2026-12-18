@@ -152,7 +152,8 @@ fun LedgerScreen(
     val normal = query.range(today,budgetDay)
     val month = if (calendar) YearMonth.parse(monthValue)
         else if (query.period == LedgerPeriod.ALL) YearMonth.from(today) else YearMonth.from(normal.startMs.ledgerDate())
-    val effective = if (calendar) query.month(month) else query
+    var netCalendar by rememberSaveable { mutableStateOf(false) }
+    val effective = if (calendar) query.month(month).copy(cashDates=!netCalendar) else query
     val selected = if(calendar) selectedDate?.let(LocalDate::parse) else null
     LaunchedEffect(selected) { onDay(selected) }
     var computed by remember(state.revision,effective,today,budgetDay,calendar,state.txTagMap) { mutableStateOf<com.howmuch.app.ui.LedgerWindow?>(null) }
@@ -166,8 +167,9 @@ fun LedgerScreen(
         val window=computed ?: return@LaunchedEffect
         rows=vm.timeline.ordered(if(calendar) window.ids else window.ids.take(limit))
     }
-    val result=LedgerResult(rows,computed?.excluded?:0,computed?.range?:normal)
-    val filtered=remember(rows,selected) { if(selected==null) rows else rows.filter { it.occurredAt.ledgerDate()==selected } }
+    val displayRows=remember(rows,effective.cashDates) { rows.map { it.displayDate(effective.cashDates) } }
+    val result=LedgerResult(displayRows,computed?.excluded?:0,computed?.range?:normal)
+    val filtered=remember(displayRows,selected) { if(selected==null) displayRows else displayRows.filter { it.occurredAt.ledgerDate()==selected } }
     val allIds=remember(computed,selected,filtered) { if(selected==null) computed?.ids.orEmpty() else filtered.map { it.id } }
     LaunchedEffect(allIds) { onVisibleIds(allIds) }
     val allocation=state.refunds
@@ -215,7 +217,7 @@ fun LedgerScreen(
     }
     if (confirmExport) AlertDialog(onDismissRequest={confirmExport=false},title={Text("导出明文 CSV")},
         text={Text("$scopeLabel · ${allIds.size} 笔，包含备注、账户和订单号。请妥善保管。")},
-        confirmButton={TextButton(onClick={confirmExport=false; scope.launch { exportRows=vm.timeline.ordered(allIds); exporter.launch("HowMuch-$today.csv") }}){Text("选择位置")}},
+        confirmButton={TextButton(onClick={confirmExport=false; scope.launch { exportRows=vm.timeline.ordered(allIds).map { it.displayDate(effective.cashDates) }; exporter.launch("HowMuch-$today.csv") }}){Text("选择位置")}},
         dismissButton={TextButton(onClick={confirmExport=false}){Text("取消")}})
     if (panel) LedgerFilters(state,query,today,month,{panel=false}, { q ->
         saved = saved + Json.encodeToString(LedgerQuery.serializer(),q)
@@ -303,7 +305,7 @@ fun LedgerScreen(
                 }
             }
             if (calendar) item {
-                IncomeCalendar(month,result.rows,allocation,selected,today) { selectedDate = it?.toString() }
+                IncomeCalendar(month,result.rows,allocation,selected,today,netCalendar,{netCalendar=!netCalendar}) { selectedDate = it?.toString() }
             }
             item {
                 Surface(shape = MaterialTheme.shapes.large,color=MaterialTheme.colorScheme.secondaryContainer) {
@@ -322,6 +324,9 @@ fun LedgerScreen(
             }
             item {
                 LazyRow(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                    if (!calendar && query.cashDates) item {
+                        AssistChip(onClick={query=query.copy(cashDates=false)},label={Text("资金日期 · 切回发生时间")})
+                    }
                     if (uncatExpenses.isNotEmpty()) item {
                         AssistChip(onClick={showBatchSheet=true},label={Text("批量归类 ${uncatExpenses.size}")})
                     }
@@ -380,7 +385,7 @@ fun LedgerScreen(
                                 }
                             } else {
                                 rememberSearch()
-                                onOpenTransaction(tx)
+                                onOpenTransaction(rows.first { it.id==tx.id })
                             }
                         })
                 }
@@ -400,7 +405,7 @@ fun LedgerScreen(
         )
     }
 
-    if(batchTime) com.howmuch.app.ui.components.BatchTimeDialog(vm,filtered.filter { it.id in mergeSelectedIds }) {
+    if(batchTime) com.howmuch.app.ui.components.BatchTimeDialog(vm,rows.filter { it.id in mergeSelectedIds }) {
         batchTime=false;mergeSelectMode=false;mergeSelectedIds=emptyList()
     }
     if (showBatchSheet) {

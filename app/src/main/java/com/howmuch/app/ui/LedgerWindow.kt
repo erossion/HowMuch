@@ -31,7 +31,8 @@ suspend fun TimelineDao.window(query:LedgerQuery,state:MainUiState,today:LocalDa
     var start=range.startMs-radius
     while(true) {
         ensureActive()
-        val rows=page(start,range.endMs+radius,after)
+        val rows=if(query.cashDates) cashPage(start,range.endMs+radius,after).map { it.displayDate(true) }
+            else page(start,range.endMs+radius,after)
         if(rows.isEmpty()) break
         val result=LedgerIndex(rows,state.accounts,state.categories,state.tags,state.txTagMap,suspects,state.refunds)
             .search(query,today,day)

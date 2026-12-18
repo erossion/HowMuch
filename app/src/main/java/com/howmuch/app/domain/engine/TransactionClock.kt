@@ -20,6 +20,9 @@ data class BookTime(val ms:Long,val dayOnly:Boolean=false) {
     fun future(now:Long=System.currentTimeMillis()) = if(dayOnly) ms.ledgerDate()>now.ledgerDate() else ms>now
     fun display()=local.format(DateTimeFormatter.ofPattern(if(dayOnly) "yyyy-MM-dd" else "yyyy-MM-dd HH:mm"))
 }
+fun TransactionEntity.displayDate(cash:Boolean):TransactionEntity =
+    if(cash && fundsAt!=null) copy(occurredAt=fundsAt,dateOnly=sourceDateOnly?:dateOnly) else this
+
 fun TransactionEntity.bookTime()=BookTime(occurredAt,dateOnly)
 fun TransactionEntity.retime(time:BookTime):TransactionEntity {
     if(bookTime()==time) return this

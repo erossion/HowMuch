@@ -28,6 +28,8 @@ interface TimelineDao {
     @Query("SELECT * FROM transactions WHERE id IN (:ids) AND deletedAt IS NULL") suspend fun load(ids:List<String>):List<TransactionEntity>
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND occurredAt BETWEEN :start AND :end AND (occurredAt>:start OR rowid>:after) ORDER BY occurredAt,rowid LIMIT 400")
     suspend fun page(start:Long,end:Long,after:Long):List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND coalesce(fundsAt,occurredAt) BETWEEN :start AND :end AND (coalesce(fundsAt,occurredAt)>:start OR rowid>:after) ORDER BY coalesce(fundsAt,occurredAt),rowid LIMIT 400")
+    suspend fun cashPage(start:Long,end:Long,after:Long):List<TransactionEntity>
     @Query("SELECT rowid FROM transactions WHERE id=:id") suspend fun position(id:String):Long?
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND originalCurrency=:currency AND originalAmountCents=:amount AND accountId=:account AND status='BOOKED' ORDER BY occurredAt DESC")
     suspend fun findPayment(currency:String,amount:Long,account:String):List<TransactionEntity>

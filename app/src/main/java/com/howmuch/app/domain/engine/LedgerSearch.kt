@@ -36,7 +36,8 @@ data class LedgerQuery(
     val min: String = "",
     val max: String = "",
     val sort: LedgerSort = LedgerSort.NEW,
-    val groups: Map<String, Set<String>> = emptyMap()
+    val groups: Map<String, Set<String>> = emptyMap(),
+    val cashDates:Boolean=false
 ) {
     fun toggle(group: String, choice: String): LedgerQuery {
         val before = groups[group].orEmpty()

@@ -345,11 +345,11 @@ private fun HowMuchMainShell(
 
                 MainTab.STATS -> StatsScreen(
                     state = state,
-                    onViewCategory = { category, type ->
+                    onViewCategory = { category, type,cash ->
                         state.cycleStats?.cycle?.let { cycle ->
                             ledgerHolder.removeState("ledger")
                             ledgerQuery = LedgerQuery(LedgerPeriod.CUSTOM,
-                                cycle.startMs.ledgerDate().toString(),cycle.endMs.ledgerDate().toString())
+                                cycle.startMs.ledgerDate().toString(),cycle.endMs.ledgerDate().toString(),cashDates=cash)
                                 .toggle("分类",category).toggle("类型",type.name).toggle("状态","BOOKED")
                             activeTab = MainTab.LEDGER
                         }

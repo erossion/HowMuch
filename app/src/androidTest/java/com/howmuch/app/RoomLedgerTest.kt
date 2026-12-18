@@ -1,6 +1,8 @@
 package com.howmuch.app
 
 import androidx.room.Room
+import com.howmuch.app.ui.window
+import com.howmuch.app.ui.MainUiState
 import androidx.test.platform.app.InstrumentationRegistry
 import com.howmuch.app.data.local.*
 import com.howmuch.app.data.local.entity.*
@@ -235,6 +237,12 @@ class RoomLedgerTest {
                 edit.apply(mapOf(tx to tx.bookTime().shift(-65,0)))
                 val shifted=s.getTransactionById(tx.id)!!
                 assertEquals(tx.occurredAt,shifted.fundsAt)
+                val period=LedgerQuery().month(java.time.YearMonth.from(tx.occurredAt.ledgerDate()))
+                val state=MainUiState()
+                assertTrue(dao.window(period,state,tx.occurredAt.ledgerDate(),1).ids.isEmpty())
+                val cash=dao.window(period.copy(cashDates=true),state,tx.occurredAt.ledgerDate(),1)
+                assertEquals(listOf(tx.id),cash.ids)
+                assertEquals(2000L,cash.totals.expense)
                 assertEquals(tx.postings(),s.entries(tx.id))
                 assertEquals(shifted,s.byProof(proof.time,proof.time).single())
                 val plan=Schedule("plan",proof.time,kotlinx.serialization.json.Json.encodeToString(TransactionEntity.serializer(),tx),"[]")
@@ -285,6 +293,9 @@ class RoomLedgerTest {
                 assertTrue(live.getAllTransactions().isEmpty())
                 assertTrue(guard.restore(before.inputStream(),"large-test",before) { true }.success)
                 assertEquals(520,db.timeline().pending().first())
+                val window=db.timeline().window(LedgerQuery(LedgerPeriod.ALL),MainUiState(),event.occurredAt.ledgerDate(),1)
+                assertEquals(520,window.totals.pending)
+                assertEquals(520,window.ids.distinct().size)
                 assertEquals(note,live.getTransactionById(rows.last().id)!!.userNote)
                 assertFalse(guard.restore(legacy.inputStream(),"large-test",before) {
                     db.transactionDao().upsert(rows.first().copy(title="concurrent"))
