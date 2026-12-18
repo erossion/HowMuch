@@ -35,6 +35,31 @@ class HowMuchApplication : Application(), Configuration.Provider {
             .setWorkerFactory(workerFactory)
             .build()
 
+    enum class Startup { OPENING, READY, RETRY }
+    private val state = kotlinx.coroutines.flow.MutableStateFlow(Startup.OPENING)
+    val startup: kotlinx.coroutines.flow.StateFlow<Startup> get() = state
+
+    fun retryOpening() {
+        if (state.compareAndSet(Startup.RETRY, Startup.OPENING)) openLedger()
+    }
+
+    private fun openLedger() {
+        appScope.launch {
+            try {
+                seeder.ensureSeeded()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                state.value = Startup.RETRY
+                return@launch
+            }
+            state.value = Startup.READY
+            runCatching { ingestion.recoverNotifications() }
+            runCatching { summaryAlarmScheduler.scheduleNext() }
+            runCatching { listenerHealthScheduler.syncSchedule() }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         runCatching { PDFBoxResourceLoader.init(applicationContext) }
@@ -44,11 +69,6 @@ class HowMuchApplication : Application(), Configuration.Provider {
         }
         com.howmuch.app.service.schedulePlans(this)
         appScope.launch { runCatching { backups.resume() } }
-        appScope.launch {
-            seeder.ensureSeeded()
-            ingestion.recoverNotifications()
-            summaryAlarmScheduler.scheduleNext()
-            listenerHealthScheduler.syncSchedule()
-        }
+        openLedger()
     }
 }

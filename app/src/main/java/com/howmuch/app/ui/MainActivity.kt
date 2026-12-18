@@ -1,6 +1,8 @@
 package com.howmuch.app.ui
 
 import android.content.Intent
+import androidx.compose.ui.unit.dp
+import com.howmuch.app.HowMuchApplication
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.setContent
@@ -86,6 +88,21 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             HowMuchTheme {
+                val app = application as HowMuchApplication
+                val startup by app.startup.collectAsStateWithLifecycle()
+                if (startup != HowMuchApplication.Startup.READY) {
+                    androidx.compose.material3.Surface(Modifier.fillMaxSize()) {
+                        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                            if (startup == HowMuchApplication.Startup.RETRY) {
+                                androidx.compose.foundation.layout.Column {
+                                    Text("暂时无法打开账本。请保留应用和数据，检查可用空间并解锁设备后重试。请勿卸载或清除应用数据。")
+                                    androidx.compose.material3.Button(onClick = app::retryOpening) { Text("重试打开账本") }
+                                }
+                            } else Text("正在打开账本，升级前会先保护已有流水。大账本可能需要一些时间。")
+                        }
+                    }
+                    return@HowMuchTheme
+                }
                 val viewModel: MainViewModel = hiltViewModel()
                 val state by viewModel.uiState.collectAsStateWithLifecycle()
                 val isLocked by appLockManager.isLocked.collectAsStateWithLifecycle()

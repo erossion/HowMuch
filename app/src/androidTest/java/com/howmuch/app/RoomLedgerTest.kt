@@ -201,8 +201,31 @@ class RoomLedgerTest {
                 db.execSQL("UPDATE accounts SET balanceCents=97500 WHERE id='D'")
                 db.version = 1
             }
-            withDatabase { db ->
+            // Force the protected migration to fail before schema changes, then retry.
+            val dir = java.io.File(context.noBackupFilesDir, name)
+            val app = context
+            val isolated = object : android.content.ContextWrapper(app) {
+                override fun getNoBackupFilesDir() = dir
+                override fun getSharedPreferences(key: String, mode: Int) = app.getSharedPreferences("$name-$key", mode)
+            }
+            fun guarded() = Room.databaseBuilder(context, HowMuchDatabase::class.java, name)
+                .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration, protectedMigration(isolated))
+                .addCallback(timelineCallback).build()
+            dir.writeText("synthetic blocker")
+            val blocked = guarded()
+            try {
+                assertTrue(runCatching { DatabaseSeeder(blocked).ensureSeeded() }.isFailure)
+            } finally { blocked.close() }
+            context.openOrCreateDatabase(name,0,null).use { db ->
+                assertEquals(1,db.version)
+                assertEquals(2L,android.database.DatabaseUtils.queryNumEntries(db,"transactions"))
+            }
+            check(dir.delete() && dir.mkdir())
+            val db = guarded()
+            try {
                 val s = store(db)
+                DatabaseSeeder(db).ensureSeeded()
+                assertTrue(java.io.File(dir,"upgrade-5.hmenc").length()>21L)
                 assertEquals(97500L,s.getAccountById("D")!!.balanceCents)
                 val legacy = requireNotNull(s.getTransactionById("T"))
                 assertEquals(LEGACY_TRANSFER_REVIEW, legacy.reviewReason)
@@ -218,7 +241,7 @@ class RoomLedgerTest {
                 assertEquals(-2000L,s.entries("A").single().deltaCents)
                 AccountingEngine(s).softDeleteTransaction("A")
                 assertEquals(100000L,s.getAccountById("D")!!.balanceCents)
-            }
+            } finally { db.close(); dir.deleteRecursively() }
         } finally { context.deleteDatabase(name) }
     }
     @Test fun movedEvidenceUndoAndPlan() = runBlocking {
