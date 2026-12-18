@@ -155,6 +155,7 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.pdfbox.android)
     implementation(libs.zip4j)
+    implementation("com.google.crypto.tink:tink-android:1.18.0")
 
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.compose.test.junit)

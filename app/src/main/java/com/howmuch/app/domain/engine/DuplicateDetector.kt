@@ -26,7 +26,7 @@ object DuplicateDetector {
     private fun decisionKey(a: TransactionEntity, b: TransactionEntity): String {
         val values = listOf(a,b).sortedBy { it.id }.map {
             listOf(it.id,it.type,it.accountId,it.targetAccountId,it.originalCurrency,it.baseAmountCents,
-                it.occurredAt,it.externalOrderNo,it.merchant,it.channel,it.evidence.map { e -> e.order })
+                it.sourceAt ?: it.occurredAt,it.externalOrderNo,it.merchant,it.channel,it.evidence.map { e -> e.order })
         }
         return digestOf(values.toString().toByteArray())
     }

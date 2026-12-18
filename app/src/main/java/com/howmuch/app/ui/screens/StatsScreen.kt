@@ -78,8 +78,8 @@ fun StatsScreen(
     var showAddBudgetDialog by remember { mutableStateOf(false) }
     var showCycleStartDialog by remember { mutableStateOf(false) }
 
-    val stats = state.cycleStats
     var cash by remember { mutableStateOf(false) }
+    val stats = if(cash) state.cashStats else state.cycleStats
     val allocated = remember(state.transactions) { com.howmuch.app.domain.engine.refundAllocations(state.transactions) }
     val breakdown: List<CategoryBreakdownItem> = remember(stats, selectedTab,cash) {
         if (selectedTab == TransactionType.INCOME) stats?.incomeByCategory.orEmpty()
@@ -87,23 +87,7 @@ fun StatsScreen(
     }
     val totalForTab = remember(breakdown) { breakdown.sumOf { it.netCents } }
 
-    // Build 6-cycle Expense vs Income trend directly from transactions
-    val trendData = remember(state.transactions, state.settings.budgetCycleStartDay, state.cycleOffset,cash) {
-        (-5..0).map { delta ->
-            val range = BudgetCycleCalculator.cycleForOffset(
-                state.settings.budgetCycleStartDay,
-                state.cycleOffset + delta
-            )
-            val inRange = state.transactions.filter {
-                it.status == TransactionStatus.BOOKED && it.occurredAt in range.startMs..range.endMs
-            }
-            val grossExp = inRange.filter { it.type == TransactionType.EXPENSE }.sumOf { it.baseAmountCents }
-            val refSum = inRange.filter { it.type == TransactionType.EXPENSE }.sumOf { allocated[it.id] ?: 0L }
-            val exp = if (cash) grossExp else grossExp - refSum
-            val inc = inRange.filter { it.type == TransactionType.INCOME || (cash && it.type == TransactionType.REFUND) }.sumOf { it.baseAmountCents }
-            Triple(range.label.takeLast(5), exp, inc)
-        }
-    }
+    val trendData = state.trends.map { if(cash) it.second else it.first }
 
     LazyColumn(
         modifier = Modifier

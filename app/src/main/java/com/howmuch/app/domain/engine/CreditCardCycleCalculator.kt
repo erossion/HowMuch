@@ -21,7 +21,7 @@ object CreditCardCycleCalculator {
         billingDay: Int,
         repaymentDay: Int,
         nowMs: Long = System.currentTimeMillis(),
-        zoneId: ZoneId = ZoneId.systemDefault()
+        zoneId: ZoneId = ledgerZone
     ): CreditCardStatementInfo {
         val today = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
         val safeBill = billingDay.coerceIn(1, 31)

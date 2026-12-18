@@ -42,6 +42,7 @@ class HowMuchApplication : Application(), Configuration.Provider {
         if (NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)) {
             HowMuchNotificationListenerService.requestRebindSafe(this)
         }
+        com.howmuch.app.service.schedulePlans(this)
         appScope.launch { runCatching { backups.resume() } }
         appScope.launch {
             seeder.ensureSeeded()

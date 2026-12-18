@@ -193,6 +193,16 @@ private fun HowMuchMainShell(
     deepLinkSettingsPage: SettingsSubPage?,
     onClearDeepLinkSettings: () -> Unit
 ) {
+    val plans by viewModel.plans.collectAsStateWithLifecycle()
+    var planOpen by remember { mutableStateOf(false) }
+    if(planOpen) com.howmuch.app.ui.components.PlanDialog(viewModel,state,plans) { planOpen=false }
+    viewModel.undoPreview?.let { preview ->
+        androidx.compose.material3.AlertDialog(onDismissRequest={viewModel.finishUndo(false)},
+            title={Text("撤销批量改时？")},
+            text={Text("可恢复 ${preview.proposed.size} 笔，跳过 ${preview.conflicts} 笔冲突。将重新计算余额和统计。")},
+            confirmButton={androidx.compose.material3.TextButton(onClick={viewModel.finishUndo(true)}){Text("确认恢复")}},
+            dismissButton={androidx.compose.material3.TextButton(onClick={viewModel.finishUndo(false)}){Text("取消")}})
+    }
     val latest by viewModel.lastOperation.collectAsStateWithLifecycle()
     var undoing by remember { mutableStateOf<String?>(null) }
     undoing?.let { token ->
@@ -210,13 +220,15 @@ private fun HowMuchMainShell(
     var activeTab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(MainTab.HOME) }
     var showSettings by remember { mutableStateOf(false) }
     var initialSettingsSubPage by remember { mutableStateOf<SettingsSubPage?>(null) }
+    val navigationScope = androidx.compose.runtime.rememberCoroutineScope()
+    var chosenDay by remember { mutableStateOf<java.time.LocalDate?>(null) }
     var showAddSheet by remember { mutableStateOf(false) }
     var selectedTx by remember { mutableStateOf<TransactionEntity?>(null) }
     var ledgerInitialFilter by remember { mutableStateOf(LedgerFilter.ALL) }
 
     LaunchedEffect(deepLinkTxId, state.transactions) {
         if (!deepLinkTxId.isNullOrBlank()) {
-            val found = state.transactions.firstOrNull { it.id == deepLinkTxId }
+            val found = viewModel.fetch(deepLinkTxId)
             if (found != null) {
                 selectedTx = found
                 onClearDeepLink()
@@ -252,6 +264,7 @@ private fun HowMuchMainShell(
             TopAppBar(
                 title = { Text("HowMuch") },
                 actions = {
+                    androidx.compose.material3.TextButton(onClick={planOpen=true}) { Text(if(plans.isEmpty()) "计划" else "计划 ${plans.size}") }
                     if (latest != null) IconButton(onClick = { undoing = latest }) { Icon(Icons.Default.Undo, "撤销最近一次账务操作") }
                     IconButton(onClick = {
                         initialSettingsSubPage = null
@@ -316,6 +329,7 @@ private fun HowMuchMainShell(
 
                 MainTab.LEDGER -> ledgerHolder.SaveableStateProvider("ledger") {
                     LedgerScreen(
+                    vm = viewModel, onDay={ chosenDay=it },
                     state = state,
                     initialQuery = ledgerQuery,
                     onVisibleIds = { visibleIds = it },
@@ -368,12 +382,13 @@ private fun HowMuchMainShell(
 
     if (showAddSheet) {
         AddTransactionSheet(
+            initialDay=chosenDay.takeIf { activeTab==MainTab.LEDGER },
             accounts = state.accounts,
             categories = state.categories,
             tags = state.tags,
             activeAutoTagId = state.settings.activeAutoTagId,
             onDismiss = { showAddSheet = false },
-            onSave = { type, title, origCents, cur, rate, accId, targetId, catId, tagIds, note ->
+            onSave = { type, title, origCents, cur, rate, accId, targetId, catId, tagIds, note,time ->
                 viewModel.addManualTransaction(
                     type = type,
                     title = title,
@@ -384,7 +399,7 @@ private fun HowMuchMainShell(
                     targetAccountId = targetId,
                     categoryId = catId,
                     tagIds = tagIds,
-                    userNote = note
+                    userNote = note,occurredAt=time.ms,dayOnly=time.dayOnly
                 )
                 showAddSheet = false
             }
@@ -394,13 +409,14 @@ private fun HowMuchMainShell(
     selectedTx?.let { tx ->
         androidx.compose.runtime.key(tx.id) {
         TransactionDetailSheet(
+            vm=viewModel,
             tx = tx,
             visibleIds = if (activeTab == MainTab.LEDGER) visibleIds else emptyList(),
-            onNavigate = { id -> selectedTx = state.transactions.find { it.id == id } },
+            onNavigate = { id -> navigationScope.launch { selectedTx=viewModel.fetch(id) } },
             state = state,
             loadRawEvents = { viewModel.getRawEventsForTransaction(it) },
             onDismiss = { selectedTx = null },
-            onSave = { newType, newTitle, newCatId, newAccId, newTargetId, newNote, newTagIds, learn, newAmountCents ->
+            onSave = { newType, newTitle, newCatId, newAccId, newTargetId, newNote, newTagIds, learn, newAmountCents,time ->
                 viewModel.updateTransactionDetails(
                     txId = tx.id,
                     expectedVersion = tx.syncVersion,
@@ -412,7 +428,7 @@ private fun HowMuchMainShell(
                     newUserNote = newNote,
                     newTagIds = newTagIds,
                     learnMerchant = learn,
-                    newAmountCents = newAmountCents
+                    newAmountCents = newAmountCents,time=time
                 )
             },
             onConfirmPending = { viewModel.confirmPendingTransaction(tx.id) },

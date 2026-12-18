@@ -105,12 +105,13 @@ class LedgerIndex(
     categories: List<CategoryEntity>,
     tags: List<TagEntity>,
     private val refs: Map<String,List<String>>,
-    private val suspects: Set<String>
+    private val suspects: Set<String>,
+    private val linkedRefunds:Map<String,Long>?=null
 ) {
     private val accountMap = accounts.associateBy { it.id }
     private val categoryMap = categories.associateBy { it.id }
     private val tagMap = tags.associateBy { it.id }
-    val allocation by lazy { refundAllocations(rows) }
+    val allocation by lazy { linkedRefunds ?: refundAllocations(rows) }
     private val sourceNames = DataSource.entries.associate { it.name to it.displayName }
     private val textById = java.util.concurrent.ConcurrentHashMap<String,String>()
 

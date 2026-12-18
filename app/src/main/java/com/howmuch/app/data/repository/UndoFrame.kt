@@ -39,7 +39,10 @@ internal suspend fun HowMuchDatabase.revertLatest(token: String): List<String> {
                 tagDao().clearTagsForTransaction(id)
                 transactionDao().removeEntries(id)
                 history.cancel(id)
+                timeline().clearProof(id)
                 val previous = old.transaction
+                timeline().linked(id)?.let { timeline().save(it.copy(linked=null,closed=false,reminded=true)) }
+                previous?.let { tx -> timeline().index(tx.evidence.map { com.howmuch.app.data.local.ProofIndex(id,it.time) }.distinct()) }
                 if (previous == null) history.removeTransaction(id)
                 else {
                     transactionDao().upsert(previous)

@@ -86,7 +86,7 @@ data class TransactionTagCrossRef(
         Index("occurredAt"),
         Index("accountId"),
         Index("categoryId"),
-        Index("status"),
+        Index("status"), Index(value=["baseAmountCents","occurredAt"],name="hm_amount_time"), Index("sourceAt"), Index("fundsAt"),
         Index("relatedTransactionId"),
         Index("externalOrderNo"),
         Index("accountId","baseAmountCents","occurredAt")
@@ -95,6 +95,9 @@ data class TransactionTagCrossRef(
 data class TransactionEntity(
     @PrimaryKey @EncodeDefault val id: String = UUID.randomUUID().toString(),
     val ledgerId: String = "default",
+    val sourceAt: Long? = null,
+    val fundsAt: Long? = null,
+    val sourceDateOnly: Boolean? = null,
     val channel: String? = null,
     val reviewReason: String? = null,
     val candidateId: String? = null,
@@ -135,9 +138,9 @@ data class TransactionEntity(
         val outgoing = type == TransactionType.EXPENSE || type == TransactionType.TRANSFER
         val amount = if (outgoing) -baseAmountCents else baseAmountCents
         return buildList {
-            add(LedgerEntry(id, accountId, amount, occurredAt))
+            add(LedgerEntry(id, accountId, amount, fundsAt ?: occurredAt))
             if (type == TransactionType.TRANSFER && targetAccountId != null && targetAccountId != accountId) {
-                add(LedgerEntry(id, targetAccountId, baseAmountCents, occurredAt))
+                add(LedgerEntry(id, targetAccountId, baseAmountCents, fundsAt ?: occurredAt))
             }
         }
     }

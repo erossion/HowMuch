@@ -83,6 +83,8 @@ import com.howmuch.app.domain.model.AmountFormatter
 import com.howmuch.app.domain.model.TransactionStatus
 import com.howmuch.app.domain.model.TransactionType
 import com.howmuch.app.ui.MainUiState
+import com.howmuch.app.ui.window
+import com.howmuch.app.ui.ordered
 import com.howmuch.app.ui.components.TransactionRowCard
 import com.howmuch.app.ui.theme.colorForTransactionType
 import com.howmuch.app.ui.theme.tabularNumberStyle
@@ -102,7 +104,9 @@ enum class LedgerFilter(val label: String) {
 
 @Composable
 fun LedgerScreen(
+    vm:com.howmuch.app.ui.MainViewModel,
     state: MainUiState,
+    onDay:(LocalDate?)->Unit,
     initialFilter: LedgerFilter = LedgerFilter.ALL,
     initialQuery: LedgerQuery? = null,
     onVisibleIds: (List<String>) -> Unit = {},
@@ -138,43 +142,42 @@ fun LedgerScreen(
     var history by remember { mutableStateOf(prefs.getStringSet("recent",emptySet()).orEmpty().toSet()) }
     var mergeSelectMode by remember { mutableStateOf(false) }
     var mergeSelectedIds by remember(query,selectedDate) { mutableStateOf<List<String>>(emptyList()) }
+    var batchTime by remember { mutableStateOf(false) }
     var showBatchSheet by remember { mutableStateOf(false) }
     var showDuplicateDialog by remember { mutableStateOf(false) }
     val accountMap = remember(state.accounts) { state.accounts.associateBy { it.id } }
     val categoryMap = remember(state.categories) { state.categories.associateBy { it.id } }
     val tagMap = remember(state.tags) { state.tags.associateBy { it.id } }
-    val index = remember(state.transactions,accountMap,categoryMap,tagMap,state.txTagMap,state.duplicateSuspects) {
-        LedgerIndex(state.transactions,state.accounts,state.categories,state.tags,state.txTagMap,
-            state.duplicateSuspects.flatMap { listOf(it.primary.id,it.duplicate.id) }.toSet())
-    }
     val budgetDay = state.settings.budgetCycleStartDay
     val normal = query.range(today,budgetDay)
     val month = if (calendar) YearMonth.parse(monthValue)
         else if (query.period == LedgerPeriod.ALL) YearMonth.from(today) else YearMonth.from(normal.startMs.ledgerDate())
     val effective = if (calendar) query.month(month) else query
-    // Invalidate the previous results immediately so a batch action cannot target an old query.
-    var computed by remember(index,effective,today,budgetDay) { mutableStateOf<LedgerResult?>(null) }
-    LaunchedEffect(index,effective,today,budgetDay) {
-        if (effective.text.isNotBlank()) kotlinx.coroutines.delay(160)
-        computed = withContext(Dispatchers.Default) {
-            index.allocation
-            index.search(effective,today,budgetDay)
-        }
+    val selected = if(calendar) selectedDate?.let(LocalDate::parse) else null
+    LaunchedEffect(selected) { onDay(selected) }
+    var computed by remember(state.revision,effective,today,budgetDay,calendar,state.txTagMap) { mutableStateOf<com.howmuch.app.ui.LedgerWindow?>(null) }
+    var rows by remember(computed) { mutableStateOf(emptyList<TransactionEntity>()) }
+    var limit by remember(effective,calendar) { mutableStateOf(100) }
+    LaunchedEffect(state.revision,effective,today,budgetDay,calendar,state.txTagMap) {
+        if(effective.text.isNotBlank()) kotlinx.coroutines.delay(160)
+        computed=vm.timeline.window(effective,state,today,budgetDay)
     }
-    val result = computed ?: LedgerResult(emptyList(),0,effective.range(today,budgetDay))
-    val selected = if (calendar) selectedDate?.let { LocalDate.parse(it) } else null
-    val filtered = remember(result,selected) {
-        if (selected == null) result.rows else result.rows.filter { it.occurredAt.ledgerDate() == selected }
+    LaunchedEffect(computed,limit) {
+        val window=computed ?: return@LaunchedEffect
+        rows=vm.timeline.ordered(if(calendar) window.ids else window.ids.take(limit))
     }
-    LaunchedEffect(filtered) { onVisibleIds(filtered.map { it.id }) }
-    val allocation = if (computed == null) emptyMap() else index.allocation
-    val totals = remember(filtered,allocation) { ledgerTotals(filtered,allocation) }
-    val uncatExpenses = remember(filtered) { filtered.filter {
-        it.type == TransactionType.EXPENSE && it.status == TransactionStatus.BOOKED &&
-            it.categoryId == SeedData.CAT_EXPENSE_UNCATEGORIZED
-    } }
-    val suspects = remember(filtered,state.duplicateSuspects) {
-        val ids = filtered.mapTo(hashSetOf()) { it.id }
+    val result=LedgerResult(rows,computed?.excluded?:0,computed?.range?:normal)
+    val filtered=remember(rows,selected) { if(selected==null) rows else rows.filter { it.occurredAt.ledgerDate()==selected } }
+    val allIds=remember(computed,selected,filtered) { if(selected==null) computed?.ids.orEmpty() else filtered.map { it.id } }
+    LaunchedEffect(allIds) { onVisibleIds(allIds) }
+    val allocation=state.refunds
+    val totals=if(selected==null) computed?.totals?:ledgerTotals(emptyList(),allocation) else ledgerTotals(filtered,allocation)
+    val uncatExpenses=remember(computed,selected,allIds) {
+        if(selected==null) computed?.uncategorized.orEmpty() else computed?.uncategorized.orEmpty().intersect(allIds.toSet()).toList()
+    }
+    val uncatSum=if(selected==null) computed?.uncatSum?:0 else filtered.filter { it.id in uncatExpenses }.sumOf { it.baseAmountCents }
+    val suspects=remember(allIds,state.duplicateSuspects) {
+        val ids=allIds.toHashSet()
         state.duplicateSuspects.filter { it.primary.id in ids && it.duplicate.id in ids }
     }
     val listState = rememberLazyListState()
@@ -211,8 +214,8 @@ fun LedgerScreen(
         }
     }
     if (confirmExport) AlertDialog(onDismissRequest={confirmExport=false},title={Text("导出明文 CSV")},
-        text={Text("$scopeLabel · ${filtered.size} 笔，包含备注、账户和订单号。请妥善保管。")},
-        confirmButton={TextButton(onClick={confirmExport=false; exportRows=filtered; exporter.launch("HowMuch-$today.csv")}){Text("选择位置")}},
+        text={Text("$scopeLabel · ${allIds.size} 笔，包含备注、账户和订单号。请妥善保管。")},
+        confirmButton={TextButton(onClick={confirmExport=false; scope.launch { exportRows=vm.timeline.ordered(allIds); exporter.launch("HowMuch-$today.csv") }}){Text("选择位置")}},
         dismissButton={TextButton(onClick={confirmExport=false}){Text("取消")}})
     if (panel) LedgerFilters(state,query,today,month,{panel=false}, { q ->
         saved = saved + Json.encodeToString(LedgerQuery.serializer(),q)
@@ -305,7 +308,7 @@ fun LedgerScreen(
             item {
                 Surface(shape = MaterialTheme.shapes.large,color=MaterialTheme.colorScheme.secondaryContainer) {
                     Column(Modifier.fillMaxWidth().padding(14.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
-                        Text("$scopeLabel · ${filtered.size} 笔 · 待核对 ${totals.pending}",style=MaterialTheme.typography.labelMedium)
+                        Text("$scopeLabel · ${allIds.size} 笔 · 待核对 ${totals.pending}",style=MaterialTheme.typography.labelMedium)
                         Text("支出 ${format(totals.expense)}   收入 ${format(totals.income)}",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.Bold)
                         Text("退款到账 ${format(totals.refunds)}   转账 ${format(totals.transfers)}",style=MaterialTheme.typography.bodySmall)
                         Text("消费净额 ${format(totals.netExpense)} · 仅汇总已入账", style=MaterialTheme.typography.bodySmall)
@@ -328,9 +331,13 @@ fun LedgerScreen(
                     if (filtered.isNotEmpty()) item {
                         AssistChip(onClick={confirmExport=true},label={Text("导出结果")})
                     }
-                    if (filtered.size>=2) item {
+                    item { AssistChip(onClick={vm.previewUndoTimes()},label={Text("撤销批量改时")}) }
+                    if (filtered.isNotEmpty()) item {
                         AssistChip(onClick={mergeSelectMode=!mergeSelectMode;mergeSelectedIds=emptyList()},
-                            label={Text(if (mergeSelectMode) "取消合并" else "手动合并")})
+                            label={Text(if (mergeSelectMode) "取消多选" else "多选 · 合并或改时")})
+                    }
+                    if(mergeSelectMode && mergeSelectedIds.isNotEmpty()) item {
+                        Button(onClick={batchTime=true}) { Text("批量改时 ${mergeSelectedIds.size}") }
                     }
                     if (mergeSelectMode && mergeSelectedIds.size==2) item {
                         Button(onClick={
@@ -351,6 +358,7 @@ fun LedgerScreen(
                 }
             }
             itemsIndexed(filtered,key={_,tx->tx.id}) { position,tx ->
+                if(!calendar && position==filtered.size-1 && limit<allIds.size) LaunchedEffect(position) { limit+=100 }
                 Column {
                     if (position==0 || filtered[position-1].occurredAt.ledgerDate()!=tx.occurredAt.ledgerDate()) {
                         Text(tx.occurredAt.ledgerDate().toString(),style=MaterialTheme.typography.labelLarge,
@@ -368,8 +376,7 @@ fun LedgerScreen(
                             if (mergeSelectMode) {
                                 mergeSelectedIds=when {
                                     isSelected -> mergeSelectedIds-tx.id
-                                    mergeSelectedIds.size < 2 -> mergeSelectedIds+tx.id
-                                    else -> listOf(mergeSelectedIds[1],tx.id)
+                                    else -> mergeSelectedIds+tx.id
                                 }
                             } else {
                                 rememberSearch()
@@ -393,6 +400,9 @@ fun LedgerScreen(
         )
     }
 
+    if(batchTime) com.howmuch.app.ui.components.BatchTimeDialog(vm,filtered.filter { it.id in mergeSelectedIds }) {
+        batchTime=false;mergeSelectMode=false;mergeSelectedIds=emptyList()
+    }
     if (showBatchSheet) {
         val expCats = state.categories.filter { it.type == TransactionType.EXPENSE && !it.isUncategorized }
         var chosenCatId by remember { mutableStateOf(expCats.firstOrNull()?.id.orEmpty()) }
@@ -401,7 +411,7 @@ fun LedgerScreen(
             title = { Text("一键批量归类 (${uncatExpenses.size} 笔待分类支出)") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("$scopeLabel · 合计 ${format(uncatExpenses.sumOf { it.baseAmountCents })} · 仅本次筛选内的待分类支出，不学习商户")
+                    Text("$scopeLabel · 合计 ${format(uncatSum)} · 仅本次筛选内的待分类支出，不学习商户")
                     expCats.forEach { cat ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -420,7 +430,7 @@ fun LedgerScreen(
                 TextButton(
                     enabled = chosenCatId.isNotBlank(),
                     onClick = {
-                        onBatchCategorize(uncatExpenses.map { it.id }, chosenCatId)
+                        onBatchCategorize(uncatExpenses, chosenCatId)
                         showBatchSheet = false
                     }
                 ) { Text("全部归类") }
@@ -533,6 +543,7 @@ fun DuplicateReviewDialog(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TransactionDetailSheet(
+    vm:com.howmuch.app.ui.MainViewModel,
     tx: TransactionEntity,
     state: MainUiState,
     loadRawEvents: suspend (String) -> List<RawEventEntity>,
@@ -546,7 +557,7 @@ fun TransactionDetailSheet(
         newUserNote: String,
         newTagIds: List<String>,
         learnMerchant: Boolean,
-        newAmountCents: Long?
+        newAmountCents: Long?, time:BookTime
     ) -> Unit,
     onConfirmPending: () -> Unit,
     onRefund: (String?) -> Unit,
@@ -573,6 +584,7 @@ fun TransactionDetailSheet(
     var userNote by remember { mutableStateOf(tx.userNote) }
     var selectedTagIds by remember { mutableStateOf(state.txTagMap[tx.id].orEmpty().toSet()) }
     var learnMerchant by remember { mutableStateOf(true) }
+    var time by remember(tx) { mutableStateOf(tx.bookTime()) }
     var rawEvents by remember { mutableStateOf<List<RawEventEntity>>(emptyList()) }
 
     val needsFee = tx.status == TransactionStatus.PENDING_REVIEW &&
@@ -711,6 +723,11 @@ fun TransactionDetailSheet(
                 )
             }
 
+            Text("发生时间 · 中国标准时间")
+            com.howmuch.app.ui.components.TimeField(time) { time=it }
+            if(time!=tx.bookTime()) Text(vm.impact(tx,time))
+            tx.fundsAt?.let { Text("实际资金时间  "+BookTime(it,tx.sourceDateOnly?:false).display()) }
+            tx.sourceAt?.let { Text("原记录  "+BookTime(it,tx.sourceDateOnly?:false).display()) }
             OutlinedTextField(
                 value = titleText,
                 onValueChange = { titleText = it },
@@ -874,7 +891,7 @@ fun TransactionDetailSheet(
                                 userNote,
                                 selectedTagIds.toList(),
                                 learnMerchant,
-                                if (isZeroPlaceholder) resolvedAmountCents else null
+                                if (isZeroPlaceholder) resolvedAmountCents else null,time
                             )
                             onDismiss()
                         }

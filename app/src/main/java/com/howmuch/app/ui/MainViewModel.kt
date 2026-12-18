@@ -53,6 +53,16 @@ import com.howmuch.app.service.TransactionIngestionCoordinator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.encodeToString
+import com.howmuch.app.domain.engine.*
+import com.howmuch.app.data.local.TimeChange
+import com.howmuch.app.data.local.Schedule
+import com.howmuch.app.data.local.HowMuchDatabase
+import com.howmuch.app.data.local.revision
+import com.howmuch.app.data.local.trends
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -95,6 +105,10 @@ data class MainUiState(
     val calibrationLogs: List<BalanceCalibrationLogEntity> = emptyList(),
     val cycleOffset: Int = 0,
     val cycleStats: CycleStats? = null,
+    val trends:List<Pair<Triple<String,Long,Long>,Triple<String,Long,Long>>> = emptyList(),
+    val cashStats: CycleStats? = null,
+    val revision:Long = -1,
+    val refunds:Map<String,Long> = emptyMap(),
     val budgetProgresses: List<BudgetProgress> = emptyList(),
     val pendingUncategorizedCount: Int = 0,
     val pendingReviewCount: Int = 0,
@@ -105,6 +119,7 @@ data class MainUiState(
 @HiltViewModel
 class MainViewModel @Inject constructor(
     @ApplicationContext private val appContext: Context,
+    private val database:HowMuchDatabase,
     private val store: RoomAccountingStore,
     private val preferencesRepository: AppPreferencesRepository,
     private val accountingEngine: AccountingEngine,
@@ -121,6 +136,97 @@ class MainViewModel @Inject constructor(
     private val listenerHealthScheduler: ListenerHealthScheduler,
     private val listenerDiagnostics: ListenerDiagnostics
 ) : ViewModel() {
+
+    val timeline = database.timeline()
+    suspend fun fetch(id:String) = store.getTransactionById(id)
+    private val editor=TimeEditor(store,timeline,accountingEngine)
+    var undoPreview by androidx.compose.runtime.mutableStateOf<UndoTimes?>(null)
+        private set
+    data class UndoTimes(val proposed:Map<TransactionEntity,BookTime>, val records:List<TimeChange>,val conflicts:Int)
+
+    fun feedback(action:suspend ()->String) {
+        viewModelScope.launch {
+            val text=try { action() }
+            catch(e:kotlinx.coroutines.CancellationException) { throw e }
+            catch(e:IllegalArgumentException) { e.message?:"数据无效，已回滚" }
+            catch(_:Exception) { "账本已变化或存在冲突，请刷新核对。未修改账本。" }
+            if(text.isNotBlank()) android.widget.Toast.makeText(appContext,text,android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+    fun impact(tx:TransactionEntity,time:BookTime):String {
+        val after=runCatching { tx.retime(time) }.getOrElse { return it.message.orEmpty() }
+        if(after.fundsAt!=null) return "保留资金日期和原始凭据，重算消费归属与预算"
+        val logs=uiState.value.calibrationLogs
+        val info=tx.postings().mapNotNull { entry ->
+            val accountLogs=logs.filter { it.accountId==entry.accountId }
+            if(time.dayOnly && accountLogs.any { it.occurredAt.ledgerDate()==time.ms.ledgerDate() }) return "同日有余额校准，请选实际时间"
+            val before=accountLogs.filter { it.occurredAt>=entry.occurredAt || tx.coverage=="BEFORE:"+it.id }.minByOrNull { it.occurredAt }?.takeUnless { tx.coverage=="AFTER:"+it.id }
+            val following=accountLogs.filter { it.occurredAt>=time.ms }.minByOrNull { it.occurredAt }
+            if(before==following) return@mapNotNull null
+            val delta=(if(following==null) entry.deltaCents else 0L)-(if(before==null) entry.deltaCents else 0L)
+            val name=uiState.value.accounts.find { it.id==entry.accountId }?.name.orEmpty()
+            "$name 跨校准，余额变动 ${AmountFormatter.formatCentsPlain(delta)}，同步重算差额"
+        }
+        return info.joinToString(" · ").ifBlank { "资金时间同步调整，重新计算账期与预算" }
+    }
+
+    fun moveTimes(items:Map<TransactionEntity,BookTime>)=feedback { "已修改 ${editor.apply(items)} 笔" }
+    fun previewUndoTimes()=feedback {
+        val records=timeline.last()
+        val changes=linkedMapOf<TransactionEntity,BookTime>()
+        val safe=records.filter {
+            val after=Json.decodeFromString<TransactionEntity>(it.afterJson)
+            if(store.getTransactionById(after.id)!=after) false else {
+                changes[after]=Json.decodeFromString<TransactionEntity>(it.beforeJson).bookTime()
+                true
+            }
+        }
+        if(safe.isEmpty()) "没有可安全撤销的批次，已保护后续修改"
+        else { undoPreview=UndoTimes(changes,safe,records.size-safe.size); "" }
+    }
+    fun finishUndo(accept:Boolean) {
+        val preview=undoPreview?:return
+        undoPreview=null
+        if(accept) feedback { "已撤销 ${editor.apply(preview.proposed,preview.records)} 笔" }
+    }
+
+    val plans=timeline.watch().stateIn(viewModelScope,SharingStarted.WhileSubscribed(5000),emptyList())
+    suspend fun suggestions(plan:Schedule):List<TransactionEntity> {
+        val span=3*86400000L
+        return plan.candidates(store.byProof(plan.due-span,plan.due+span))
+    }
+    fun resolve(plan:Schedule, match:TransactionEntity?=null, action:String="link")=feedback {
+        store.atomic {
+            require(timeline.plan(plan.id)==plan && !plan.closed) { "计划已更新" }
+            val draft=plan.template()
+            val update=when(action) {
+                "cancel" -> plan.copy(closed=true)
+                "enable" -> plan.copy(reminded=false)
+                "reject" -> plan.copy(rejected=plan.rejected+","+requireNotNull(match).id)
+                "book" -> {
+                    require(!draft.bookTime().future() && suggestions(plan).isEmpty()) { "请先核对日期和候选流水" }
+                    require(store.getTransactionById(draft.id)==null)
+                    val tx=draft.copy(userConfirmed=true,createdAt=System.currentTimeMillis(),updatedAt=System.currentTimeMillis())
+                    store.upsertTransaction(tx)
+                    accountingEngine.applyBalanceEffect(tx)
+                    store.setTransactionTags(tx.id,Json.decodeFromString<List<String>>(plan.tags))
+                    plan.copy(linked=tx.id,closed=true)
+                }
+                else -> {
+                    val row=requireNotNull(match)
+                    require(store.getTransactionById(row.id)==row && draft.samePayment(row) && timeline.linked(row.id)==null) { "流水已变化、账户不符或已关联其他计划" }
+                    if(row.status!=TransactionStatus.BOOKED) {
+                        require(row.candidateId==null && row.reviewReason==null) { "请先在流水页核对重复、金额和资金账户" }
+                        accountingEngine.confirmIndependent(row.id,row.accountId,row.targetAccountId)
+                    }
+                    plan.copy(linked=row.id,closed=true)
+                }
+            }
+            timeline.save(update)
+        }
+        "计划已更新"
+    }
+
 
     val lastOperation = store.undoToken().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
     fun undo(token: String) {
@@ -146,7 +252,7 @@ class MainViewModel @Inject constructor(
     }
 
     private val ledgerCollectionsFlow = combine(
-        store.observeTransactions(),
+        timeline.pending(),
         store.observeRawEvents(),
         store.observeBudgets(),
         store.observeParseRules(),
@@ -162,17 +268,19 @@ class MainViewModel @Inject constructor(
         cycleOffsetFlow
     ) { core, ledger, offset ->
         val cycle = BudgetCycleCalculator.cycleForOffset(core.settings.budgetCycleStartDay, offset)
-        val stats = accountingEngine.computeCycleStats(cycle, ledger.transactions)
+        val recentStart = BudgetCycleCalculator.cycleForOffset(core.settings.budgetCycleStartDay,0).startMs - 100L*86400000
+        val trendStart = cycle.startMs
+        val refundRows=timeline.refundRows()
+        val transactions = (timeline.latest()+timeline.range(trendStart,cycle.endMs)+timeline.range(recentStart,Long.MAX_VALUE)+refundRows)
+            .distinctBy { it.id }.sortedByDescending { it.occurredAt }
+        val stats = accountingEngine.computeCycleStats(cycle,transactions)
+        val cashStats = accountingEngine.computeCycleStats(cycle,transactions.map { t -> t.fundsAt?.let { t.copy(occurredAt=it) } ?: t })
         val progresses = accountingEngine.computeBudgetProgress(cycle, stats)
         val txTagMap = ledger.tagRefsOrEmpty(core.tagRefs)
-        val uncatCount = ledger.transactions.count {
-            it.status == TransactionStatus.BOOKED &&
-                (it.categoryId == SeedData.CAT_EXPENSE_UNCATEGORIZED ||
-                    it.categoryId == SeedData.CAT_INCOME_UNCATEGORIZED)
-        }
-        val reviewCount = ledger.transactions.count { it.status == TransactionStatus.PENDING_REVIEW }
+        val uncatCount = timeline.unclassified(listOf(SeedData.CAT_EXPENSE_UNCATEGORIZED,SeedData.CAT_INCOME_UNCATEGORIZED))
+        val reviewCount = ledger.pending
         val suspects = withContext(Dispatchers.Default) {
-            reviewIndex.update(ledger.transactions, core.settings.dismissedDuplicatePairs)
+            reviewIndex.update(timeline.suspects(), core.settings.dismissedDuplicatePairs)
         }
 
         MainUiState(
@@ -181,7 +289,11 @@ class MainViewModel @Inject constructor(
             categories = core.categories,
             tags = core.tags,
             txTagMap = txTagMap,
-            transactions = ledger.transactions,
+            transactions = transactions,
+            cashStats = cashStats,
+            trends=database.trends(core.settings.budgetCycleStartDay,offset,refundRows),
+            revision = database.openHelper.readableDatabase.revision(),
+            refunds = com.howmuch.app.domain.engine.refundAllocations(transactions),
             rawEvents = ledger.rawEvents,
             budgets = ledger.budgets,
             parseRules = ledger.rules,
@@ -208,7 +320,7 @@ class MainViewModel @Inject constructor(
     )
 
     private data class LedgerTuple(
-        val transactions: List<TransactionEntity>,
+        val pending:Int,
         val rawEvents: List<RawEventEntity>,
         val budgets: List<BudgetEntity>,
         val rules: List<ParseRuleEntity>,
@@ -233,9 +345,9 @@ class MainViewModel @Inject constructor(
         categoryId: String?,
         tagIds: List<String>,
         userNote: String,
-        occurredAt: Long = System.currentTimeMillis()
+        occurredAt: Long = System.currentTimeMillis(), dayOnly:Boolean=false
     ) {
-        viewModelScope.launch {
+        feedback {
             store.atomic {
             val now = System.currentTimeMillis()
             val baseCents = if (originalCurrency.equals("CNY", true)) {
@@ -282,11 +394,17 @@ class MainViewModel @Inject constructor(
                 userNote = userNote.trim(),
                 autoNote = autoNote,
                 confidence = 100,
-                occurredAt = occurredAt,
+                occurredAt = occurredAt,dateOnly=dayOnly,
                 mergedSources = DataSource.MANUAL.name,
                 createdAt = now,
                 updatedAt = now
             )
+            if(tx.bookTime().future()) {
+                timeline.save(Schedule(tx.id,tx.occurredAt,Json.encodeToString(tx),Json.encodeToString(tagIds)))
+                return@atomic
+            }
+            require(!dayOnly || store.getCalibrationLogs().none { it.accountId in listOf(accountId,targetAccountId) &&
+                it.occurredAt.ledgerDate()==occurredAt.ledgerDate() }) { "当天有校准，请选实际时分" }
             store.upsertTransaction(tx)
             accountingEngine.applyBalanceEffect(tx)
             if (tx.type == TransactionType.REFUND) {
@@ -296,6 +414,7 @@ class MainViewModel @Inject constructor(
             val finalTags = (tagIds + listOfNotNull(settings.activeAutoTagId)).distinct()
             store.setTransactionTags(tx.id, finalTags)
             }
+            ""
         }
     }
 
@@ -310,9 +429,9 @@ class MainViewModel @Inject constructor(
         newTagIds: List<String>,
         learnMerchant: Boolean,
         expectedVersion: Long,
-        newAmountCents: Long? = null
+        newAmountCents: Long? = null,time:BookTime?=null
     ) {
-        viewModelScope.launch {
+        feedback {
             store.atomic {
             val old = store.getTransactionById(txId) ?: return@atomic
             if (old.syncVersion != expectedVersion || old.deletedAt != null || newAccountId.isBlank()) {
@@ -332,7 +451,14 @@ class MainViewModel @Inject constructor(
             } else {
                 rawTitle
             }
-            val updated = old.copy(
+            val timed=old.retime(time?:old.bookTime())
+            if(timed!=old) {
+                editor.checkLinks(timed,emptyMap())
+                require(timed.fundsAt!=null || !timed.dateOnly || store.getCalibrationLogs().none {
+                    it.accountId in listOf(newAccountId,newTargetAccountId) && it.occurredAt.ledgerDate()==timed.occurredAt.ledgerDate()
+                }) { "当天有校准，请选实际时分" }
+            }
+            val updated = timed.copy(
                 userConfirmed = true,
                 type = newType,
                 transferSubType = if (newType == TransactionType.TRANSFER) {
@@ -368,6 +494,7 @@ class MainViewModel @Inject constructor(
                 localClassifier.learnMerchantMapping(updated.merchant, newType, newCategoryId)
             }
             }
+            ""
         }
     }
 
@@ -841,11 +968,8 @@ class MainViewModel @Inject constructor(
             billImportReconciler.applyReconciliation(preview, localClassifier, importMissing = true, covered = covered, feeIncluded = feeIncluded, progress = progress)
         }
 
-    suspend fun exportEncryptedBackup(password: String?): ByteArray =
-        backupProvider.exportSnapshot(password)
-
-    suspend fun restoreWithRollback(bytes: ByteArray, password: String, file: java.io.File): SyncResult =
-        restoreGuard.restore(bytes, password, file)
+    suspend fun restoreWithRollback(input:java.io.InputStream, password:String,file:java.io.File,approve:suspend (String)->Boolean) =
+        input.use { restoreGuard.restore(it,password,file,approve) }
 
     suspend fun exportCsvText(): String =
         backupProvider.exportCsv()

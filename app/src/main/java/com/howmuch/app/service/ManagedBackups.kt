@@ -9,7 +9,9 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.hilt.work.HiltWorker
 import androidx.work.*
-import com.howmuch.app.data.local.HowMuchDatabase
+import com.howmuch.app.data.local.*
+import java.util.UUID
+import java.time.*
 import com.howmuch.app.data.preferences.BackupSecret
 import com.howmuch.app.domain.engine.*
 import dagger.assisted.Assisted
@@ -31,7 +33,7 @@ data class BackupInfo(
     val enabled: Boolean, val external: Boolean, val message: String, val lastLocal: Long,
     val lastExternal: Long, val copies: List<File>, val databaseBytes: Long, val journalBytes: Long,
     val reusableBytes: Long, val cacheBytes: Long, val cleanableBytes: Long,
-    val rollbackBytes: Long, val availableBytes: Long
+    val rollbackBytes: Long, val availableBytes: Long, val monthly:Boolean=false, val changed:Boolean=false
 )
 
 private const val PERIODIC = "encrypted-ledger-backup"
@@ -62,12 +64,12 @@ class ManagedBackups @Inject constructor(
         val cache = context.cacheDir
         BackupInfo(
             enabled, tree != null, prefs.getString("status", "").orEmpty(),
-            prefs.getLong("local", 0), prefs.getLong("external", 0), archive.copies(),
+            prefs.getLong("local", 0), prefs.getLong("external", 0), copies(),
             main.length(), listOf("-wal","-shm","-journal").sumOf { File(main.path + it).length() },
             scalar("PRAGMA page_size") * scalar("PRAGMA freelist_count"),
             cache.walkTopDown().filter { it.isFile }.sumOf { it.length() },
             staleImports(cache, System.currentTimeMillis()).sumOf { it.length() },
-            File(context.noBackupFilesDir, "pre-restore.hmenc").length(), main.usableSpace
+            File(context.noBackupFilesDir, "pre-restore.hmenc").length(), main.usableSpace, prefs.getBoolean("monthly",false), prefs.getLong("rev",-1L)!=db.openHelper.readableDatabase.revision()
         )
     }
 
@@ -77,8 +79,67 @@ class ManagedBackups @Inject constructor(
         "已清理 $count 个过期导入临时文件或空目录"
     }
 
-    suspend fun read(name: String): ByteArray = withContext(Dispatchers.IO) {
-        lock.withLock { archive.load(name) }
+    private val daily get() = File(context.noBackupFilesDir,"daily").apply { mkdirs() }
+    private fun copies() = (archive.copies() + daily.listFiles().orEmpty().filter {
+        it.isFile && (it.name.startsWith("year-") || it.name.startsWith("month-")) && it.name.endsWith(".hmenc")
+    } + context.noBackupFilesDir.listFiles().orEmpty().filter { it.name.startsWith("before-") && it.name.endsWith(".hmenc") }).sortedByDescending { it.lastModified() }
+
+    fun monthly(on:Boolean) { prefs.edit().putBoolean("monthly",on).apply() }
+
+    suspend fun read(name:String) = withContext(Dispatchers.IO) {
+        lock.withLock { copies().single { it.name==name }.inputStream() }
+    }
+
+    suspend fun manual(key:String,uri:Uri):String = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val file = File(context.noBackupFilesDir,"export-${UUID.randomUUID()}.partial")
+            try {
+                PortableLedger.export(db.openHelper.readableDatabase,file,key)
+                writeFile(file,uri)
+                "HME2 加密文件已回读校验，网盘上传状态由文件服务确认"
+            } finally { file.delete() }
+        }
+    }
+
+    private fun writeFile(file:File,uri:Uri) {
+        val hash = file.inputStream().use { it.streamDigest() }
+        check(requireNotNull(resolver.openInputStream(uri)).use { it.read()==-1 }) { "目标已存在" }
+        requireNotNull(resolver.openOutputStream(uri,"wt")).use { out -> file.inputStream().use { it.copyTo(out) } }
+        check(requireNotNull(resolver.openInputStream(uri)).use { it.streamDigest() }==hash)
+    }
+
+    private fun archives(file: File, rev:Long, directory:Uri?):Boolean {
+        val sql = db.openHelper.readableDatabase
+        val now = LocalDate.now(ZoneId.of("Asia/Shanghai"))
+        var ok = true
+        fun saveAs(label:String, bucket:String, keep:Int) {
+            val next = File(daily,"$label-${System.currentTimeMillis()}-${UUID.randomUUID()}.hmenc")
+            val part = File(daily,next.name+".partial")
+            try {
+                file.copyTo(part)
+                check(part.inputStream().use { it.streamDigest() }==file.inputStream().use { it.streamDigest() })
+                check(part.renameTo(next))
+                if(directory!=null) ok = mirror(directory,next,bucket,keep) && ok
+                if(keep!=Int.MAX_VALUE) copies().filter { it.name.startsWith(bucket+"-") }.drop(keep).forEach { it.delete() }
+            } finally { part.delete() }
+        }
+        val month = YearMonth.from(now).toString()
+        if(prefs.getBoolean("monthly",false) && prefs.getString("month","")!=month) {
+            saveAs("month-$month","month",12)
+            prefs.edit().putString("month",month).apply()
+        }
+        sql.query("SELECT year,rev FROM year_stamp WHERE year<'${now.year}'").use { c ->
+            while(c.moveToNext()) {
+                val year = c.getString(0) ?: continue
+                val version = c.getLong(1)
+                val key = "year-$year"
+                if(version>rev || version<=prefs.getLong(key,-1)) continue
+                val number = daily.listFiles().orEmpty().count { it.name.startsWith("$key-R") && it.name.endsWith(".hmenc") }
+                saveAs("$key-R$number","year",Int.MAX_VALUE)
+                prefs.edit().putLong(key,version).apply()
+            }
+        }
+        return ok
     }
 
     private fun schedule() {
@@ -138,13 +199,16 @@ class ManagedBackups @Inject constructor(
         val result = try {
             val secret = BackupSecret.open(prefs.getString("sealed", null).orEmpty())
             check(secret.isNotBlank())
-            val bytes = provider.exportSnapshot(secret)
-            val copy = archive.save(bytes)
+            val copy = File(daily,"snapshot-${System.currentTimeMillis()}-${UUID.randomUUID()}.hmenc")
+            val stamp = PortableLedger.export(db.openHelper.readableDatabase,copy,secret)
+            archive.copies().filterNot { it==copy }.drop(6).forEach { it.delete() }
+            prefs.edit().putLong("rev",stamp.rev).apply()
             localVerified = true
             prefs.edit().putLong("local", System.currentTimeMillis()).apply()
             val destination = tree
+            val kept = archives(copy,stamp.rev,destination)
             if (destination != null) {
-                val rotated = mirror(destination, copy.name, bytes)
+                val rotated = mirror(destination, copy,"daily",7) && kept
                 prefs.edit().putLong("external", System.currentTimeMillis()).apply()
                 alert = !rotated
                 if (rotated) "本机及所选目录已回读校验。网盘上传状态由文件服务确认。"
@@ -181,30 +245,26 @@ class ManagedBackups @Inject constructor(
     }
 
     // Only rotate documents created by this installation and still byte-identical to our original.
-    private fun mirror(directory: Uri, name: String, bytes: ByteArray): Boolean {
-        val parent = DocumentsContract.buildDocumentUriUsingTree(directory, DocumentsContract.getTreeDocumentId(directory))
-        val key = "copies-" + digestOf(directory.toString().toByteArray())
-        val records = Json.decodeFromString<List<OwnedDocument>>(prefs.getString(key, null) ?: "[]")
-        val destination = object : BackupDirectory {
-            private fun checked(id: String): Uri = Uri.parse(id).also {
-                require(it.authority == directory.authority &&
-                    DocumentsContract.getTreeDocumentId(it) == DocumentsContract.getTreeDocumentId(directory))
-            }
-
-            override fun create(name: String): String =
-                requireNotNull(DocumentsContract.createDocument(resolver, parent, "application/octet-stream", name)).toString()
-
-            override fun write(id: String, bytes: ByteArray) {
-                requireNotNull(resolver.openOutputStream(checked(id), "wt")).use { it.write(bytes) }
-            }
-
-            override fun read(id: String) = requireNotNull(resolver.openInputStream(checked(id)))
-
-            override fun remove(id: String) = DocumentsContract.deleteDocument(resolver, checked(id))
-        }
-        return destination.addVerified(name, bytes, records) {
-            check(prefs.edit().putString(key, Json.encodeToString(it)).commit())
-        }
+    @kotlinx.serialization.Serializable
+    private data class Document(val id:String,val digest:String)
+    private fun mirror(directory:Uri,file:File,bucket:String,keep:Int):Boolean {
+        val parent = DocumentsContract.buildDocumentUriUsingTree(directory,DocumentsContract.getTreeDocumentId(directory))
+        val key = "owned-$bucket-"+digestOf(directory.toString().toByteArray())
+        val old = Json.decodeFromString<List<Document>>(prefs.getString(key,null)?:"[]")
+        val uri = requireNotNull(DocumentsContract.createDocument(resolver,parent,"application/octet-stream",file.name))
+        check(old.none { it.id==uri.toString() })
+        writeFile(file,uri)
+        val docs = old + Document(uri.toString(),file.inputStream().use { it.streamDigest() })
+        fun save(records:List<Document>) = check(prefs.edit().putString(key,Json.encodeToString(records)).commit())
+        save(docs)
+        val stale = docs.dropLast(keep)
+        val failed = stale.filterNot { doc -> runCatching {
+            val path = Uri.parse(doc.id)
+            path.authority==directory.authority && DocumentsContract.getTreeDocumentId(path)==DocumentsContract.getTreeDocumentId(directory) &&
+                resolver.openInputStream(path)?.use { it.streamDigest() }==doc.digest && DocumentsContract.deleteDocument(resolver,path)
+        }.getOrDefault(false) }
+        save(failed+docs.takeLast(keep))
+        return failed.isEmpty()
     }
 }
 

@@ -34,7 +34,7 @@ def run(*args):
 
 
 def download():
-    for version, digest in RELEASES.items():
+    for version, digest in (RELEASES | {"2.0.1":"a6627c5c4287cb568eb58c579b8ead7a1f085c6c3a7f0ebcdbea839708e2757d"}).items():
         path = Path(f"packages/v{version}.apk")
         run("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
             f"https://github.com/erossion/HowMuch/releases/download/v{version}/app-release.apk", "-o", path)
@@ -137,12 +137,16 @@ def stable_upgrade(original_uid):
     ledger("v1-record", ["18.23"], STABLE)
     notice("Synthetic 18.23 visible in installed v1.2.0 before upgrade")
     shell("am", "force-stop", STABLE)
+    require(install("packages/v2.0.1.apk", STABLE,"2.0.1",7)==original_uid,"2.0.1 UID changed")
+    launch(STABLE)
+    ledger("v201-retained", ["1 笔","18.23"],STABLE)
+    shell("am","force-stop",STABLE)
     require(install(STABLE_FILE, STABLE, *STABLE_CANDIDATE) == original_uid, "Stable UID changed")
     launch(STABLE)
     ledger("stable-upgraded", ["1 笔", "18.23"], STABLE)
     require("android.permission.RECEIVE_SMS: granted=true" in shell("dumpsys", "package", STABLE),
             "Stable SMS permission was lost")
-    notice("Upgraded installed 1.2.0 to " + str(STABLE_CANDIDATE) +
+    notice("Upgraded installed 1.2.0 through 2.0.1 to " + str(STABLE_CANDIDATE) +
            " with original UID, one 18.23 record and SMS grant; release SHA256 " +
            hashlib.sha256(STABLE_FILE.read_bytes()).hexdigest())
     shell("pm", "revoke", STABLE, "android.permission.RECEIVE_SMS")

@@ -198,6 +198,7 @@ fun TransactionRowCard(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AddTransactionSheet(
+    initialDay:java.time.LocalDate?=null,
     accounts: List<AccountEntity>,
     categories: List<CategoryEntity>,
     tags: List<TagEntity>,
@@ -213,11 +214,12 @@ fun AddTransactionSheet(
         targetAccountId: String?,
         categoryId: String?,
         tagIds: List<String>,
-        userNote: String
+        userNote: String, time:com.howmuch.app.domain.engine.BookTime
     ) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedType by remember { mutableStateOf(TransactionType.EXPENSE) }
+    var bookTime by remember { mutableStateOf(com.howmuch.app.domain.engine.BookTime(System.currentTimeMillis()).let { t -> initialDay?.let { t.date(it) }?:t }) }
     var amountText by remember { mutableStateOf("") }
     var titleText by remember { mutableStateOf("") }
     var noteText by remember { mutableStateOf("") }
@@ -252,6 +254,8 @@ fun AddTransactionSheet(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            TimeField(bookTime) { bookTime=it }
+            if(bookTime.future()) Text("未来日期将保存为计划，确认实际发生后才入账。")
             Text("手动记一笔", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -411,11 +415,11 @@ fun AddTransactionSheet(
                             selectedTargetAccountId,
                             selectedCategoryId,
                             selectedTagIds.toList(),
-                            noteText
+                            noteText,bookTime
                         )
                     }
                 ) {
-                    Text("入账保存")
+                    Text(if(bookTime.future()) "保存为计划" else "入账保存")
                 }
             }
         }

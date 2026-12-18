@@ -18,7 +18,7 @@ class RoomLedgerTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val name = "room-check-" + UUID.randomUUID() + ".db"
     private fun open() = Room.databaseBuilder(context, HowMuchDatabase::class.java, name)
-        .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration).build()
+        .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration, timeMigration).addCallback(timelineCallback).build()
     private suspend fun withDatabase(block: suspend (HowMuchDatabase) -> Unit) {
         val database = open()
         try { block(database) } finally { database.close() }
@@ -69,7 +69,7 @@ class RoomLedgerTest {
                 val id = SeedData.ACC_CMB_DEBIT
                 live.upsertAccount(live.getAccountById(id)!!.copy(balanceCents=100000,cardLast4="4321"))
                 val provider = LocalEncryptedBackupProvider(live, kotlinx.serialization.json.Json { encodeDefaults = true })
-                val guard = com.howmuch.app.data.repository.RestoreGuard(isolated, provider)
+                val guard = com.howmuch.app.data.repository.RestoreGuard(isolated, provider,db)
                 val jobs = com.howmuch.app.service.ManagedBackups(isolated,provider,db)
                 val fallback = java.io.File(folder, "pre-restore.hmenc")
                 try {
@@ -81,22 +81,24 @@ class RoomLedgerTest {
                         .get(10, java.util.concurrent.TimeUnit.SECONDS)
                     assertTrue(work.any { it.state == androidx.work.WorkInfo.State.ENQUEUED })
                     val first = jobs.info().copies.single()
-                    assertTrue(first.readBytes().take(4).toByteArray().decodeToString() == "HME1")
+                    assertTrue(first.readBytes().take(4).toByteArray().decodeToString() == "HME2")
                     assertFalse(isolated.getSharedPreferences("backup_schedule_v1", 0).all.toString().contains("synthetic-backup-7"))
-                    val clean = jobs.read(first.name)
+                    val clean = jobs.read(first.name).use { it.readBytes() }
                     DeduplicationFusionEngine(live, AccountingEngine(live)).ingestParsedEvent(event, LocalRuleCategoryClassifier(live))
                     assertEquals(98000L, live.getAccountById(id)!!.balanceCents)
-                    assertFalse(guard.restore(clean, "wrong", fallback).success)
+                    assertFalse(guard.restore(clean.inputStream(), "wrong", fallback) { true }.success)
                     assertFalse(fallback.exists())
                     assertEquals(98000L, live.getAccountById(id)!!.balanceCents)
-                    assertTrue(guard.restore(clean, "synthetic-backup-7", fallback).success)
+                    assertFalse(guard.restore(clean.inputStream(),"synthetic-backup-7",fallback) { false }.success)
+                    assertFalse(fallback.exists())
+                    assertTrue(guard.restore(clean.inputStream(), "synthetic-backup-7", fallback) { true }.success)
                     assertEquals(100000L, live.getAccountById(id)!!.balanceCents)
                     assertTrue(live.getAllTransactions().isEmpty())
-                    assertTrue(guard.restore(fallback.readBytes(), "synthetic-backup-7", fallback).success)
+                    assertTrue(guard.restore(fallback.inputStream(), "synthetic-backup-7", fallback) { true }.success)
                     assertEquals(98000L, live.getAccountById(id)!!.balanceCents)
                     assertEquals(-2000L, live.entries(live.getAllTransactions().single().id).single().deltaCents)
                     repeat(7) { jobs.runScheduled() }
-                    assertEquals(7, jobs.info().copies.size)
+                    assertEquals(7, jobs.info().copies.count { it.name.startsWith("snapshot-") })
                     assertFalse(first.exists())
                     assertTrue(jobs.info().databaseBytes > 0)
                 } finally { jobs.disable() }
@@ -197,5 +199,80 @@ class RoomLedgerTest {
                 assertEquals(100000L,s.getAccountById("D")!!.balanceCents)
             }
         } finally { context.deleteDatabase(name) }
+    }
+    @Test fun movedEvidenceUndoAndPlan() = runBlocking {
+        try {
+            withDatabase { db ->
+                val s=store(db)
+                val engine=AccountingEngine(s)
+                val dao=db.timeline()
+                val edit=TimeEditor(s,dao,engine)
+                val proof=SourceEvidence("BILL_IMPORT","CMB",null,event.occurredAt,2000,null,"4321",null,true,"day-row")
+                val acct=SeedData.ACC_CMB_DEBIT
+                val tx=TransactionEntity(type=TransactionType.EXPENSE,title="合成支出",originalAmountCents=2000,
+                    baseAmountCents=2000,accountId=acct,dateOnly=true,occurredAt=proof.time,mergedSources="BILL_IMPORT",evidence=listOf(proof))
+                s.atomic { s.upsertTransaction(tx); engine.applyBalanceEffect(tx) }
+                val balance=s.getAccountById(acct)!!.balanceCents
+                edit.apply(mapOf(tx to tx.bookTime().shift(-65,0)))
+                val shifted=s.getTransactionById(tx.id)!!
+                assertEquals(tx.occurredAt,shifted.fundsAt)
+                assertEquals(tx.postings(),s.entries(tx.id))
+                assertEquals(shifted,s.byProof(proof.time,proof.time).single())
+                val plan=Schedule("plan",proof.time,kotlinx.serialization.json.Json.encodeToString(TransactionEntity.serializer(),tx),"[]")
+                dao.save(plan)
+                assertEquals(listOf(shifted),plan.candidates(listOf(shifted)))
+                dao.save(plan.copy(linked=tx.id,closed=true))
+                assertTrue(dao.watch().first().isEmpty())
+                assertEquals(balance,s.getAccountById(acct)!!.balanceCents)
+                db.trends(1,0,emptyList())
+                val sql=db.openHelper.readableDatabase
+                assertEquals(2000L,sql.number("SELECT sum(cents) FROM month_total WHERE cash=0"))
+                assertEquals(2000L,sql.number("SELECT sum(cents) FROM day_total WHERE cash=1"))
+                assertEquals(2L,sql.number("SELECT count(DISTINCT day) FROM day_total"))
+            }
+            withDatabase { db ->
+                val s=store(db)
+                val dao=db.timeline()
+                val edit=TimeEditor(s,dao,AccountingEngine(s))
+                val records=dao.last()
+                val old=kotlinx.serialization.json.Json.decodeFromString<TransactionEntity>(records.single().beforeJson)
+                val changed=s.getTransactionById(old.id)!!
+                edit.apply(mapOf(changed to old.bookTime()),records)
+                assertEquals(old.occurredAt,s.getTransactionById(old.id)!!.occurredAt)
+                assertTrue(dao.last().isEmpty())
+                assertTrue(runCatching { edit.apply(mapOf(changed to old.bookTime()),records) }.isFailure)
+                AccountingEngine(s).softDeleteTransaction(old.id)
+                assertEquals("plan",dao.watch().first().single().id)
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
+    @Test fun hugeLedgerProtectionAndOldBackup() = runBlocking {
+        val dir=java.io.File(context.noBackupFilesDir,name).apply { mkdirs() }
+        try {
+            withDatabase { db ->
+                val live=store(db)
+                val provider=LocalEncryptedBackupProvider(live,kotlinx.serialization.json.Json { encodeDefaults=true })
+                val legacy=provider.exportSnapshot("large-test")
+                val guard=com.howmuch.app.data.repository.RestoreGuard(context,provider,db)
+                val before=java.io.File(dir,"pre-restore.hmenc")
+                val note="x".repeat(65536)
+                val rows=(1..520).map { i -> TransactionEntity(type=TransactionType.EXPENSE,title="sample-$i",
+                    originalAmountCents=100,baseAmountCents=100,accountId=SeedData.ACC_CMB_DEBIT,occurredAt=event.occurredAt+i,
+                    status=TransactionStatus.PENDING_REVIEW,userNote=note) }
+                db.transactionDao().upsertAll(rows)
+                assertTrue(runCatching { provider.exportSnapshot("large-test") }.isFailure)
+                assertTrue(guard.restore(legacy.inputStream(),"large-test",before) { true }.success)
+                assertTrue(live.getAllTransactions().isEmpty())
+                assertTrue(guard.restore(before.inputStream(),"large-test",before) { true }.success)
+                assertEquals(520,db.timeline().pending().first())
+                assertEquals(note,live.getTransactionById(rows.last().id)!!.userNote)
+                assertFalse(guard.restore(legacy.inputStream(),"large-test",before) {
+                    db.transactionDao().upsert(rows.first().copy(title="concurrent"))
+                    true
+                }.success)
+                assertEquals("concurrent",live.getTransactionById(rows.first().id)!!.title)
+            }
+        } finally { context.deleteDatabase(name);dir.deleteRecursively() }
     }
 }

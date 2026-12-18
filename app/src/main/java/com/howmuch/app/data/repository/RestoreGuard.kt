@@ -2,59 +2,72 @@ package com.howmuch.app.data.repository
 
 import android.content.Context
 import androidx.room.Room
-import com.howmuch.app.data.local.DatabaseSeeder
-import com.howmuch.app.data.local.HowMuchDatabase
+import androidx.room.withTransaction
+import com.howmuch.app.data.local.*
 import com.howmuch.app.domain.engine.*
 import com.howmuch.app.domain.interfaces.SyncResult
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import java.io.File
+import java.io.*
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/** Reject changes made during the trial. Once the final write starts, Room serializes new receipts. */
 @Singleton
 class RestoreGuard @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val provider: LocalEncryptedBackupProvider
+    private val provider: LocalEncryptedBackupProvider,
+    private val db: HowMuchDatabase
 ) {
     private val mutex = Mutex()
 
-    suspend fun restore(data: ByteArray, password: String, previous: File): SyncResult =
-        withContext(Dispatchers.IO) {
-            mutex.withLock {
-                provider.restore(data, password, preflight = ::trial) { old ->
-                    val temp = File(previous.parentFile, previous.name + ".tmp")
-                    try {
-                        temp.outputStream().use { it.write(old); it.fd.sync() }
-                        check(temp.inputStream().use { it.matchesContent(old.size, digestOf(old)) })
-                        check(temp.renameTo(previous))
-                    } finally {
-                        temp.delete()
+    suspend fun restore(input: InputStream, password: String, previous: File,
+                        approve:suspend (String)->Boolean): SyncResult = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val root = context.noBackupFilesDir
+            val file = File(root,"trial-${UUID.randomUUID()}.db")
+            val stage = Room.databaseBuilder(context.applicationContext,HowMuchDatabase::class.java,file.absolutePath).build()
+            try {
+                val live = db.openHelper.writableDatabase
+                val revision = live.revision()
+                val stream = input.buffered()
+                stream.mark(4)
+                val magic = DataInputStream(stream).readInt()
+                stream.reset()
+                val stamp = if(magic == StreamEnvelope.MAGIC) {
+                    stage.withTransaction {
+                        PortableLedger.read(stage.openHelper.writableDatabase,stream,password,root.usableSpace/2,true)
                     }
+                } else {
+                    val snapshot = provider.decodeLegacy(stream.readBounded(),password)
+                    snapshot.replaceLedger(RoomAccountingStore(stage,DatabaseSeeder(stage)))
+                    Stamp(snapshot.exportedAt,0,snapshot.transactions.count { it.deletedAt==null }.toLong())
                 }
+                val trial = stage.openHelper.writableDatabase
+                PortableLedger.validate(trial)
+                check(trial.number("SELECT count(*) FROM transactions WHERE deletedAt IS NULL")==stamp.count)
+                val summary = "备份时间 ${java.util.Date(stamp.time)}，共 ${stamp.count} 笔。将整账替换，包括其他年份。原账将用本次密码另存。"
+                if(!approve(summary)) return@withLock SyncResult(false,"已取消，账本未变")
+                check(live.revision()==revision)
+                val next = File(root,"before-${UUID.randomUUID()}.hmenc")
+                check(PortableLedger.export(live,next,password).rev==revision)
+                if(previous.exists()) check(previous.renameTo(File(root,"before-${UUID.randomUUID()}.hmenc")))
+                check(next.renameTo(previous))
+                currentCoroutineContext().ensureActive()
+                db.withTransaction {
+                    check(live.revision()==revision)
+                    PortableLedger.copy(trial,live)
+                    live.execSQL("UPDATE schedules SET reminded=1 WHERE closed=0")
+                }
+                SyncResult(true,"恢复完成，共 ${stamp.count} 笔。请在计划页核对后恢复提醒。",importedCount=stamp.count.toInt())
+            } catch(e:CancellationException) { throw e }
+            catch(_:Exception) { SyncResult(false,"未替换账本。请检查密码、文件、可用空间或核对期间的新流水。") }
+            finally {
+                stage.close()
+                android.database.sqlite.SQLiteDatabase.deleteDatabase(file)
             }
-        }
-
-    private suspend fun trial(snapshot: HowMuchBackupSnapshot) {
-        val sandbox = Room.inMemoryDatabaseBuilder(context, HowMuchDatabase::class.java).build()
-        try {
-            snapshot.replaceLedger(RoomAccountingStore(sandbox, DatabaseSeeder(sandbox)))
-            check(sandbox.accountDao().getAllRaw().toSet() == snapshot.accounts.toSet())
-            check(sandbox.transactionDao().getAllRaw().toSet() == snapshot.transactions.toSet())
-            check(sandbox.transactionDao().allEntries().toSet() == snapshot.transactions.flatMap { it.postings() }.toSet())
-            check(sandbox.tagDao().getAllCrossRefs().toSet() == snapshot.tagRefs.toSet())
-            check(sandbox.categoryDao().getAllRaw().toSet() == snapshot.categories.toSet())
-            check(sandbox.tagDao().getAllRaw().toSet() == snapshot.tags.toSet())
-            check(sandbox.budgetDao().getAllRaw().toSet() == snapshot.budgets.toSet())
-            check(sandbox.balanceCalibrationDao().getAllRaw().toSet() == snapshot.calibrationLogs.toSet())
-            check(sandbox.parseRuleDao().getAllRaw().toSet() == snapshot.parseRules.toSet())
-            check(sandbox.merchantCategoryRuleDao().getAllRaw().toSet() == snapshot.merchantRules.toSet())
-        } finally {
-            sandbox.close()
         }
     }
 }

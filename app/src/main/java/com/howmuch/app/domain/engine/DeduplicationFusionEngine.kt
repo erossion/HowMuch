@@ -52,7 +52,7 @@ class DeduplicationFusionEngine @Inject constructor(
             val proof = parsed.proof()
             val account = accountingEngine.verifiedAccount(parsed)
             val radius = maxOf(delayedBackfillWindowMs, 10 * 60_000L)
-            val candidates = store.getTransactionsInRange(parsed.occurredAt - radius, parsed.occurredAt + radius)
+            val candidates = store.byProof(parsed.occurredAt - radius, parsed.occurredAt + radius)
                 .filter { it.status != TransactionStatus.IGNORED && it.deletedAt == null }
             if (proof.order != null && candidates.any { it.type == parsed.direction && proof in it.evidence }) {
                 return@atomic IngestionOutcome.DuplicateIgnored
@@ -69,17 +69,22 @@ class DeduplicationFusionEngine @Inject constructor(
                         setOf(side.type, account.type) == setOf(com.howmuch.app.domain.model.AccountType.DEBIT_CARD,
                             com.howmuch.app.domain.model.AccountType.CREDIT_CARD) &&
                         tx.originalCurrency == parsed.originalCurrency && tx.baseAmountCents == parsed.baseAmountCents &&
-                        abs(tx.occurredAt - parsed.occurredAt) <= delayedBackfillWindowMs
+                        abs((tx.sourceAt ?: tx.occurredAt) - parsed.occurredAt) <= delayedBackfillWindowMs
                 }
                 if (other.size == 1) return@atomic handleCreditCardRepayMerge(parsed, other.single(), realtimeDebounceWindowMs)
             }
             val match = matchSource(parsed, account?.id, candidates.filter {
-                abs(it.occurredAt - parsed.occurredAt) <= maxOf(realtimeDebounceWindowMs, delayedBackfillWindowMs)
+                abs((it.sourceAt ?: it.occurredAt) - parsed.occurredAt) <= maxOf(realtimeDebounceWindowMs, delayedBackfillWindowMs)
             })
             match.confirmed?.let {
                 return@atomic mergeIntoExistingTransaction(parsed, it, classifier, realtimeDebounceWindowMs)
             }
-            createNewTransaction(parsed, classifier, autoTagId, match.possible)
+            val paid=store.bookedPlans().filter {
+                it.accountId==account?.id && it.type==parsed.direction && it.originalCurrency==parsed.originalCurrency &&
+                it.originalAmountCents==parsed.originalAmountCents &&
+                java.time.temporal.ChronoUnit.DAYS.between(it.occurredAt.ledgerDate(),parsed.occurredAt.ledgerDate()) in -2L..2L
+            }
+            createNewTransaction(parsed, classifier, autoTagId, (match.possible+paid).distinctBy { it.id })
         }
     }
 
@@ -659,13 +664,14 @@ class DeduplicationFusionEngine @Inject constructor(
         val tx = store.getTransactionById(transactionId) ?: return@atomic emptyList()
         if (tx.evidence.size < 2 || tx.type == TransactionType.TRANSFER) return@atomic emptyList()
         // Extra messages are evidence, never new debits until reviewed independently.
+        store.relink(tx.id,null)
         val first = tx.evidence.first()
         store.upsertTransaction(tx.copy(evidence = listOf(first), sourceCount = 1, mergedSources = first.source,
             externalOrderNo = first.order, channel = first.channel, syncVersion = tx.syncVersion + 1))
         tx.evidence.drop(1).map { proof ->
             val pending = tx.copy(id = UUID.randomUUID().toString(), syncId = UUID.randomUUID().toString(),
                 status = TransactionStatus.PENDING_REVIEW, reviewReason = "拆分来源，请核实是否独立记账",
-                occurredAt = proof.time, sourceCount = 1, mergedSources = proof.source, channel = proof.channel,
+                occurredAt = proof.time, fundsAt=null,sourceAt=null,sourceDateOnly=null,dateOnly=proof.dateOnly, sourceCount = 1, mergedSources = proof.source, channel = proof.channel,
                 merchant = proof.merchant, externalOrderNo = proof.order, evidence = listOf(proof),
                 baseAmountCents = proof.amount, originalAmountCents = proof.amount, userNote = "",
                 relatedTransactionId = null, candidateId = tx.id, reconciled = false, autoNote = "拆分待核对")
@@ -683,6 +689,7 @@ class DeduplicationFusionEngine @Inject constructor(
             (a.unknownAccount && !b.unknownAccount)
         val primary = if (swap) b else a
         val secondary = if (swap) a else b
+        if(store.attachedPlan(primary.id)!=null && store.attachedPlan(secondary.id)!=null) return@atomic null
         if (store.getRelatedTransactions(secondary.id).isNotEmpty()) return@atomic null
         if (statementPair(primary,secondary)) {
             if (store.getRelatedTransactions(primary.id).isNotEmpty() || primary.coverage != null ||
@@ -697,7 +704,8 @@ class DeduplicationFusionEngine @Inject constructor(
                 return@atomic null
             store.setTransactionTags(primary.id,(store.getTagIdsForTransaction(primary.id)+store.getTagIdsForTransaction(secondary.id)).distinct())
             accountingEngine.applyBalanceEffect(primary,true)
-            accountingEngine.softDeleteTransaction(secondary.id)
+            store.relink(secondary.id,primary.id)
+        accountingEngine.softDeleteTransaction(secondary.id)
             store.upsertTransaction(updated)
             accountingEngine.applyBalanceEffect(updated)
             return@atomic updated
@@ -717,13 +725,14 @@ class DeduplicationFusionEngine @Inject constructor(
         for (ev in secondaryEvents) {
             store.upsertRawEvent(ev.copy(transactionId = primary.id, isMerged = true, updatedAt = now))
         }
+        store.relink(secondary.id,primary.id)
         accountingEngine.softDeleteTransaction(secondary.id)
 
         val primaryDateOnly = DuplicateDetector.isLikelyDateOnly(primary)
         val secondaryDateOnly = DuplicateDetector.isLikelyDateOnly(secondary)
         val preferSecondaryMeta = primaryDateOnly && !secondaryDateOnly
 
-        val resolvedOccurredAt = if (preferSecondaryMeta) secondary.occurredAt else primary.occurredAt
+        val resolvedOccurredAt = if(primary.sourceAt!=null) primary.occurredAt else if (preferSecondaryMeta) secondary.occurredAt else primary.occurredAt
         val primaryGenericTitle = primary.merchant.isNullOrBlank() ||
             primary.title.contains("银行") || primary.title.endsWith("支出") || primary.title.endsWith("收入")
         val resolvedTitle = when {

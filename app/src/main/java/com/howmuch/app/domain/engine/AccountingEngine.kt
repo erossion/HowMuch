@@ -427,6 +427,7 @@ class AccountingEngine @Inject constructor(
     }
 
     suspend fun softDeleteTransaction(txId: String) = store.atomic {
+        store.relink(txId,null)
         val existing = store.getTransactionById(txId)?.takeIf { it.deletedAt == null } ?: return@atomic
         if (existing.status == TransactionStatus.BOOKED) {
             applyBalanceEffect(existing, reverse = true)

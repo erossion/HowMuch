@@ -1,0 +1,122 @@
+package com.howmuch.app.data.local
+
+import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.howmuch.app.data.local.entity.TransactionEntity
+import kotlinx.coroutines.flow.Flow
+
+@Entity(tableName="schedules", indices=[Index("linked",unique=true)])
+data class Schedule(@PrimaryKey val id:String, val due:Long, val draft:String, val tags:String,
+    val linked:String?=null, val closed:Boolean=false, val rejected:String="", val reminded:Boolean=false)
+
+@Entity(tableName="time_changes")
+data class TimeChange(@PrimaryKey val id:String, val batch:String, val stamp:Long, val beforeJson:String, val afterJson:String)
+
+@Entity(tableName="proof_index",primaryKeys=["owner","stamp"],indices=[Index("stamp")])
+data class ProofIndex(val owner:String,val stamp:Long)
+
+@Dao
+interface TimelineDao {
+    @Query("SELECT COUNT(*) FROM transactions WHERE deletedAt IS NULL AND status='PENDING_REVIEW'") fun pending():Flow<Int>
+    @Query("SELECT COUNT(*) FROM transactions WHERE deletedAt IS NULL AND status='BOOKED' AND categoryId IN (:categories)") suspend fun unclassified(categories:List<String>):Int
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL ORDER BY occurredAt DESC,id LIMIT 8") suspend fun latest():List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND (type='REFUND' OR id IN (SELECT relatedTransactionId FROM transactions WHERE type='REFUND' AND relatedTransactionId IS NOT NULL))")
+    suspend fun refundRows():List<TransactionEntity>
+    @Query("SELECT * FROM transactions t WHERE t.deletedAt IS NULL AND t.status<>'IGNORED' AND t.baseAmountCents>0 AND EXISTS(SELECT 1 FROM transactions b WHERE b.id<>t.id AND b.deletedAt IS NULL AND b.status<>'IGNORED' AND b.baseAmountCents=t.baseAmountCents AND b.occurredAt BETWEEN t.occurredAt-129600000 AND t.occurredAt+129600000)")
+    suspend fun suspects():List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE id IN (:ids) AND deletedAt IS NULL") suspend fun load(ids:List<String>):List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND occurredAt BETWEEN :start AND :end AND rowid>:after ORDER BY rowid LIMIT 400")
+    suspend fun page(start:Long,end:Long,after:Long):List<TransactionEntity>
+    @Query("SELECT rowid FROM transactions WHERE id=:id") suspend fun position(id:String):Long?
+    @Query("SELECT * FROM schedules WHERE closed=0 ORDER BY due") fun watch(): Flow<List<Schedule>>
+    @Query("SELECT * FROM schedules WHERE id=:id") suspend fun plan(id:String): Schedule?
+    @Query("SELECT * FROM transactions WHERE id IN (SELECT linked FROM schedules WHERE linked IS NOT NULL) AND deletedAt IS NULL AND mergedSources='MANUAL'") suspend fun manualPlans():List<TransactionEntity>
+    @Query("SELECT * FROM schedules WHERE linked=:id") suspend fun linked(id:String): Schedule?
+    @Query("SELECT * FROM schedules WHERE closed=0 AND reminded=0 AND due<=:now") suspend fun due(now:Long):List<Schedule>
+    @Upsert suspend fun save(plan:Schedule)
+    @Insert suspend fun record(changes: List<TimeChange>)
+    @Query("SELECT * FROM time_changes WHERE batch=(SELECT batch FROM time_changes ORDER BY stamp DESC LIMIT 1)") suspend fun last():List<TimeChange>
+    @Query("DELETE FROM time_changes WHERE id=:id") suspend fun drop(id:String)
+    @Query("DELETE FROM proof_index WHERE owner=:id") suspend fun clearProof(id:String)
+    @Insert(onConflict=OnConflictStrategy.IGNORE) suspend fun index(proofs:List<ProofIndex>)
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND (occurredAt BETWEEN :start AND :end OR fundsAt BETWEEN :start AND :end) ORDER BY occurredAt DESC,id DESC")
+    suspend fun range(start:Long,end:Long):List<TransactionEntity>
+}
+
+internal val portableTables = listOf("accounts","categories","tags","transactions","transaction_tags",
+    "budgets","parse_rules","merchant_category_rules","balance_calibration_logs","ledger_entries","schedules","time_changes")
+
+internal fun rebuildProofs(sql:SupportSQLiteDatabase) {
+    sql.execSQL("DELETE FROM proof_index")
+    val converter = RoomConverters()
+    sql.query("SELECT id,evidence FROM transactions WHERE evidence <> '[]'").use { c ->
+        val insert = sql.compileStatement("INSERT OR IGNORE INTO proof_index VALUES (?,?)")
+        insert.use {
+            while(c.moveToNext()) {
+                it.bindString(1,c.getString(0))
+                converter.decodeEvidence(c.getString(1)).forEach { proof ->
+                    insert.bindLong(2,proof.time)
+                    insert.executeInsert()
+                }
+            }
+        }
+    }
+}
+
+val timeMigration = object:Migration(5,6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        for (name in listOf("sourceAt","fundsAt","sourceDateOnly")) db.execSQL("ALTER TABLE transactions ADD COLUMN $name INTEGER")
+        for (name in listOf("sourceAt","fundsAt")) db.execSQL("CREATE INDEX index_transactions_$name ON transactions($name)")
+        db.execSQL("CREATE INDEX hm_amount_time ON transactions(baseAmountCents,occurredAt)")
+        db.execSQL("CREATE TABLE schedules (id TEXT NOT NULL PRIMARY KEY,due INTEGER NOT NULL,draft TEXT NOT NULL,tags TEXT NOT NULL,linked TEXT,closed INTEGER NOT NULL,rejected TEXT NOT NULL,reminded INTEGER NOT NULL)")
+        db.execSQL("CREATE UNIQUE INDEX index_schedules_linked ON schedules(linked)")
+        db.execSQL("CREATE TABLE time_changes (id TEXT NOT NULL PRIMARY KEY,batch TEXT NOT NULL,stamp INTEGER NOT NULL,beforeJson TEXT NOT NULL,afterJson TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE proof_index (owner TEXT NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(owner,stamp))")
+        db.execSQL("CREATE INDEX index_proof_index_stamp ON proof_index(stamp)")
+        rebuildProofs(db)
+    }
+}
+
+val timelineCallback = object: RoomDatabase.Callback() {
+    override fun onOpen(db:SupportSQLiteDatabase) {
+        installRollups(db)
+        db.execSQL("CREATE INDEX IF NOT EXISTS hm_amount_time ON transactions(baseAmountCents,occurredAt)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS book_stamp (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL)")
+        db.execSQL("INSERT OR IGNORE INTO book_stamp VALUES (1,0)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS year_stamp (year TEXT PRIMARY KEY, rev INTEGER NOT NULL)")
+        db.execSQL("INSERT OR IGNORE INTO year_stamp SELECT DISTINCT strftime('%Y',occurredAt/1000,'unixepoch','+8 hours'),0 FROM transactions")
+        for (t in portableTables) for (op in listOf("INSERT","UPDATE","DELETE")) {
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS stamp_${t}_$op AFTER $op ON $t BEGIN UPDATE book_stamp SET rev=rev+1; END")
+        }
+        // Room REPLACE may omit the old-row delete trigger. Mark both dates before replacement.
+        for ((op,expr) in listOf("BEFORE INSERT" to "(SELECT occurredAt FROM transactions WHERE id=NEW.id)",
+            "AFTER INSERT" to "NEW.occurredAt","BEFORE DELETE" to "OLD.occurredAt",
+            "BEFORE UPDATE" to "OLD.occurredAt","AFTER UPDATE" to "NEW.occurredAt")) {
+            db.execSQL("""CREATE TRIGGER IF NOT EXISTS year_${op.replace(' ','_')} $op ON transactions
+                WHEN $expr IS NOT NULL BEGIN
+                INSERT OR REPLACE INTO year_stamp SELECT strftime('%Y',$expr/1000,'unixepoch','+8 hours'), rev+1 FROM book_stamp;
+                END""")
+        }
+    }
+}
+
+// The upgrade transaction serializes all Room openers, including notification workers.
+internal fun protectedMigration(context:android.content.Context) = object:Migration(5,6) {
+    override fun migrate(db:SupportSQLiteDatabase) {
+        if(db.number("SELECT count(*) FROM transactions")>0) {
+            val file = java.io.File(context.noBackupFilesDir,"upgrade-5.hmenc")
+            val settings = context.getSharedPreferences("upgrade-guard",0)
+            val secret = com.howmuch.app.data.preferences.MigrationSecret
+            val key = settings.getString("protected",null)?.let { secret.open(it) }
+                ?: java.util.UUID.randomUUID().toString().also {
+                    val sealed = secret.seal(it)
+                    check(secret.open(sealed)==it && settings.edit().putString("protected",sealed).commit())
+                }
+            val next = java.io.File(file.parentFile,"migration-${java.util.UUID.randomUUID()}.partial")
+            PortableLedger.export(db,next,key,5)
+            check(next.renameTo(file))
+        }
+        timeMigration.migrate(db)
+    }
+}

@@ -113,6 +113,15 @@ class LocalEncryptedBackupProvider @Inject constructor(
     override suspend fun importSnapshot(data: ByteArray, password: String?): SyncResult =
         restore(data, password, savePrevious = null)
 
+    internal fun decodeLegacy(data: ByteArray, password:String): HowMuchBackupSnapshot {
+        require(data.size in 48..MAX_BYTES && data.copyOf(4).contentEquals(MAGIC))
+        val plain = decryptAesGcm(data,password)
+        return try {
+            portableJson.decodeFromStream(HowMuchBackupSnapshot.serializer(),plain.inputStream())
+                .annotateLegacyTransfers().also(::validate)
+        } finally { plain.fill(0) }
+    }
+
     suspend fun restore(
         data: ByteArray, password: String?,
         preflight: suspend (HowMuchBackupSnapshot) -> Unit = {},

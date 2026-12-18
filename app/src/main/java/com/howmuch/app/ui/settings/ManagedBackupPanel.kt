@@ -101,6 +101,11 @@ internal fun ManagedBackupPanel(
                 Text(mode, color = MaterialTheme.colorScheme.primary)
                 Text("最近本机校验  ${date(state.lastLocal)}", style = MaterialTheme.typography.bodySmall)
                 if (state.external) Text("目录回读校验  ${date(state.lastExternal)}", style = MaterialTheme.typography.bodySmall)
+                if (state.changed && state.enabled) Text("有尚未备份的账本变更")
+                TextButton(onClick={ transfer { backups.monthly(!state.monthly); "月度保留设置已更新" } }) {
+                    Text("每月保留一份，最近 12 个月 · "+if(state.monthly) "已开启" else "已关闭")
+                }
+                Text("自动备份同时为往年生成完整账本快照和修订版，长期保留。", style=MaterialTheme.typography.bodySmall)
                 if (state.message.isNotBlank()) Text(state.message)
                 if (state.enabled) Row {
                     TextButton(enabled = !busy, onClick = { transfer { backups.runScheduled() } }) { Text("立即备份") }
@@ -120,7 +125,7 @@ internal fun ManagedBackupPanel(
                 }
                 if (showHistory) state.copies.forEach { file ->
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("${date(file.lastModified())} · ${size(file.length())}", Modifier.weight(1f),
+                        Text("${file.name.substringBeforeLast('-').take(13)} · ${date(file.lastModified())} · ${size(file.length())}", Modifier.weight(1f),
                             style = MaterialTheme.typography.bodySmall)
                         TextButton(enabled = !busy && password.isNotBlank(), onClick = { restore(file.name) }) { Text("恢复") }
                     }

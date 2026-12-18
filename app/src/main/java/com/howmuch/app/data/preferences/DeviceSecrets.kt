@@ -11,6 +11,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 /** Local credentials never enter portable backups. Missing keys require re-entry. */
 internal object DeviceSecrets : ProtectedValue("howmuch.classifier.v2")
+internal object MigrationSecret : ProtectedValue("howmuch.migration.6")
 internal object BackupSecret : ProtectedValue("howmuch.autobackup.v1")
 
 internal open class ProtectedValue(private val alias: String) {

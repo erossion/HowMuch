@@ -57,6 +57,7 @@ class BillImportReconciler @Inject constructor(
     }
 
     suspend fun preview(rows: List<ImportedBillRow>, digest: String = digestOf(rows.toString().toByteArray())): ReconciliationPreview {
+        val paidPlans=store.bookedPlans().groupBy { it.baseAmountCents }
         val existing = store.importCandidates(rows)
         val accounts = store.getAccounts().filterNot { it.isArchived || it.deletedAt != null }
         val logs = store.getCalibrationLogs()
@@ -124,7 +125,7 @@ class BillImportReconciler @Inject constructor(
                 byAmount[0L].orEmpty().filter { tx -> tx.type == row.type &&
                     tx.status == TransactionStatus.PENDING_REVIEW && tx.accountId == account.id &&
                         tx.merchant == row.merchant && row.merchant.isNotBlank() &&
-                        abs(tx.occurredAt - row.occurredAt) <= 15 * 60_000L &&
+                        abs((tx.sourceAt ?: tx.occurredAt) - row.occurredAt) <= 15 * 60_000L &&
                         listOf("红包","转账").any { it in tx.title && it in row.description }
                 }
             } else emptyList()
@@ -138,13 +139,17 @@ class BillImportReconciler @Inject constructor(
                     tx.type == TransactionType.INCOME || tx.type == TransactionType.REFUND
                 cardMatches && (tx.type == row.type || (tx.dateOnly || !row.hasTimeOfDay) && opposite != outgoing) &&
                     (order == null || orders(tx).isEmpty() || order in orders(tx)) &&
-                    (if (tx.dateOnly || !row.hasTimeOfDay) DuplicateDetector.isSameChinaDay(tx.occurredAt, row.occurredAt)
-                    else abs(tx.occurredAt - row.occurredAt) <= 5 * 60_000L)
+                    (if (tx.dateOnly || !row.hasTimeOfDay) DuplicateDetector.isSameChinaDay(tx.sourceAt ?: tx.occurredAt, row.occurredAt)
+                    else abs((tx.sourceAt ?: tx.occurredAt) - row.occurredAt) <= 5 * 60_000L)
             }
-            val possible = sameOrder.ifEmpty { placeholder }.ifEmpty { nearby }
+            val planned=paidPlans[row.amountCents].orEmpty().filter {
+                it.type==row.type && it.accountId==account?.id && it.originalCurrency=="CNY" &&
+                    java.time.temporal.ChronoUnit.DAYS.between(it.occurredAt.ledgerDate(),row.occurredAt.ledgerDate()) in -2L..2L
+            }
+            val possible = sameOrder.ifEmpty { placeholder }.ifEmpty { nearby }.ifEmpty { planned }
             val duplicateNumber = order != null && !numbers.add(listOf(platform, account?.id, order))
             val found = possible.singleOrNull()?.takeIf { tx ->
-                tx.deletedAt == null && tx.type == row.type && tx.id !in used && !duplicateNumber &&
+                tx !in planned && tx.deletedAt == null && tx.type == row.type && tx.id !in used && !duplicateNumber &&
                     account?.id == tx.accountId &&
                     (tx in placeholder || (tx.status == TransactionStatus.BOOKED &&
                         tx.originalCurrency == "CNY" && tx.baseAmountCents == row.amountCents &&
@@ -265,7 +270,7 @@ class BillImportReconciler @Inject constructor(
                     reviewReason = problem, candidateId = line.candidate, categoryId = category,
                     coverage = line.cutoff?.let { if (choice == false) "AFTER:" + it.id else if (choice == true) "BEFORE:" + it.id else null },
                     originalAmountCents = net, baseAmountCents = net,
-                    occurredAt = row.occurredAt, dateOnly = !row.hasTimeOfDay, externalOrderNo = line.evidence.order,
+                    occurredAt = if(base.sourceAt!=null) base.occurredAt else row.occurredAt, dateOnly = if(base.sourceAt!=null) base.dateOnly else !row.hasTimeOfDay, externalOrderNo = line.evidence.order,
                     autoNote = listOfNotNull(row.sourceLabel, row.paymentMethod, row.description,
                         if (row.hasTimeOfDay) null else "纯日期流水(无时分秒)").joinToString(" · "),
                     reconciled = true, evidence = if (line.replay) base.evidence else base.evidence + line.evidence,

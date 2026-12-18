@@ -29,6 +29,13 @@ class RoomAccountingStore @Inject constructor(
     private val seeder: DatabaseSeeder
 ) : AccountingStore {
 
+    override suspend fun attachedPlan(id:String)=db.timeline().linked(id)
+    override suspend fun bookedPlans()=db.timeline().manualPlans()
+    override suspend fun relink(id:String,target:String?) {
+        val plan=attachedPlan(id)?:return
+        require(target==null || attachedPlan(target)==null)
+        db.timeline().save(plan.copy(linked=target,closed=target!=null,reminded=true))
+    }
     override suspend fun entries(id: String) = db.transactionDao().entries(id)
     override suspend fun entriesAfter(account: String, after: Long) = db.transactionDao().entriesAfter(account, after)
     override suspend fun replaceEntries(id: String, entries: List<LedgerEntry>) {
@@ -174,6 +181,7 @@ class RoomAccountingStore @Inject constructor(
     override suspend fun getAllTagCrossRefs(): List<TransactionTagCrossRef> =
         db.tagDao().getAllCrossRefs()
 
+    override suspend fun byProof(start: Long,end: Long) = db.transactionDao().importRange(start,end).filter { it.deletedAt == null }
     override suspend fun importCandidates(rows: List<com.howmuch.app.domain.engine.ImportedBillRow>): List<TransactionEntity> {
         if (rows.isEmpty()) return emptyList()
         seeder.ensureSeeded()
@@ -205,7 +213,11 @@ class RoomAccountingStore @Inject constructor(
     override suspend fun upsertTransaction(transaction: TransactionEntity) {
         seeder.ensureSeeded()
         captureTransaction(transaction.id)
-        db.transactionDao().upsert(transaction)
+        db.withTransaction {
+            db.transactionDao().upsert(transaction)
+            db.timeline().clearProof(transaction.id)
+            db.timeline().index(transaction.evidence.map { com.howmuch.app.data.local.ProofIndex(transaction.id,it.time) }.distinct())
+        }
     }
 
     override suspend fun findRecentRawEventByFingerprint(

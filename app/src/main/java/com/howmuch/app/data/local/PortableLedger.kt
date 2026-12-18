@@ -1,0 +1,164 @@
+package com.howmuch.app.data.local
+
+import android.database.Cursor
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.howmuch.app.domain.engine.*
+import java.io.*
+import java.security.*
+import java.util.UUID
+
+internal fun SupportSQLiteDatabase.number(query: String) = query(query).use { c ->
+    check(c.moveToFirst())
+    c.getLong(0)
+}
+internal fun SupportSQLiteDatabase.revision() = number("SELECT rev FROM book_stamp WHERE id=1")
+
+internal data class Stamp(val time:Long,val rev:Long,val count:Long)
+private const val END = 0x454e4421
+private const val FIELD_LIMIT = 1024 * 1024
+
+/** No schema, SQL identifiers or statement text are taken from the file. */
+internal object PortableLedger {
+    private fun tables(version:Int) = when(version) {
+        5 -> portableTables.dropLast(2)
+        6 -> portableTables
+        else -> error("备份版本不支持")
+    }
+
+    private fun columns(db:SupportSQLiteDatabase, table:String, version:Int) =
+        db.query("SELECT * FROM $table LIMIT 0").use { it.columnNames.sorted() }.filterNot {
+            version==5 && table=="transactions" && it in listOf("sourceAt","fundsAt","sourceDateOnly")
+        }
+
+    fun export(db:SupportSQLiteDatabase, target:File, password:String, version:Int=6):Stamp {
+        val rev = if(version==6) db.revision() else 0L
+        val stamp = Stamp(System.currentTimeMillis(),rev,db.number("SELECT count(*) FROM transactions WHERE deletedAt IS NULL"))
+        val tmp = File.createTempFile("export-", ".partial",target.parentFile)
+        val hash = MessageDigest.getInstance("SHA-256")
+        try {
+            tmp.outputStream().use { file ->
+                val sink = object:FilterOutputStream(file) {
+                    override fun write(b:ByteArray,o:Int,n:Int) = file.write(b,o,n)
+                    override fun close() = flush()
+                }
+                StreamEnvelope.write(DigestOutputStream(sink,hash),password) { out ->
+                    out.writeInt(version)
+                    out.writeLong(stamp.time)
+                    out.writeLong(rev)
+                    out.writeLong(stamp.count)
+                    for(table in tables(version)) {
+                        val cols = columns(db,table,version).joinToString(",")
+                        out.writeUTF(table)
+                        out.writeUTF(cols)
+                        val count = db.number("SELECT count(*) FROM $table")
+                        out.writeLong(count)
+                        var rows = 0L
+                        db.query("SELECT $cols FROM $table ORDER BY rowid").use { c ->
+                            while(c.moveToNext()) {
+                                rows++
+                                for(i in 0 until c.columnCount) {
+                                    val type = c.getType(i)
+                                    out.writeByte(type)
+                                    when(type) {
+                                        Cursor.FIELD_TYPE_NULL -> Unit
+                                        Cursor.FIELD_TYPE_INTEGER -> out.writeLong(c.getLong(i))
+                                        Cursor.FIELD_TYPE_FLOAT -> out.writeDouble(c.getDouble(i))
+                                        Cursor.FIELD_TYPE_STRING -> {
+                                            val b = c.getString(i).toByteArray()
+                                            require(b.size<=FIELD_LIMIT)
+                                            out.writeInt(b.size)
+                                            out.write(b)
+                                        }
+                                        else -> error("不支持的字段")
+                                    }
+                                }
+                            }
+                        }
+                        check(rows==count)
+                    }
+                    out.writeInt(END)
+                }
+                file.fd.sync()
+            }
+            if(version==6) check(rev==db.revision()) { "备份期间新增流水，请重试" }
+            val verified = MessageDigest.getInstance("SHA-256")
+            tmp.inputStream().use { source ->
+                check(read(db,DigestInputStream(source,verified),password,Long.MAX_VALUE,false)==stamp)
+            }
+            check(hash.digest().contentEquals(verified.digest()))
+            check(!target.exists() && tmp.renameTo(target))
+            return stamp
+        } finally { tmp.delete() }
+    }
+
+    fun read(db:SupportSQLiteDatabase,source:InputStream,password:String,limit:Long,insert:Boolean):Stamp =
+        StreamEnvelope.read(source,password,limit) { input ->
+            val version = input.readInt()
+            val stamp = Stamp(input.readLong(),input.readLong(),input.readLong())
+            for (table in tables(version)) {
+                val cols = columns(db,table,version)
+                check(input.readUTF()==table && input.readUTF()==cols.joinToString(","))
+                val n = input.readLong()
+                require(n>=0 && n<=limit)
+                val statement = if(insert) db.compileStatement("INSERT INTO $table (${cols.joinToString()}) VALUES (${cols.joinToString { "?" }})") else null
+                statement.use { st ->
+                    var rows = 0L
+                    while(rows++<n) {
+                        for(i in 1..cols.size) when(input.readUnsignedByte()) {
+                            Cursor.FIELD_TYPE_NULL -> st?.bindNull(i)
+                            Cursor.FIELD_TYPE_INTEGER -> input.readLong().also { st?.bindLong(i,it) }
+                            Cursor.FIELD_TYPE_FLOAT -> input.readDouble().also { require(it.isFinite()); st?.bindDouble(i,it) }
+                            Cursor.FIELD_TYPE_STRING -> {
+                                val size = input.readInt()
+                                require(size in 0..FIELD_LIMIT)
+                                val b = ByteArray(size)
+                                input.readFully(b)
+                                st?.bindString(i,b.decodeToString(throwOnInvalidSequence=true))
+                            }
+                            else -> error("记录格式无效")
+                        }
+                        st?.executeInsert()
+                    }
+                }
+            }
+            check(input.readInt()==END)
+            stamp
+        }
+
+    fun validate(db:SupportSQLiteDatabase) {
+        check(db.number("SELECT count(*) FROM accounts")>0 && db.number("SELECT count(*) FROM categories")>0)
+        for(sql in listOf(
+            "transactions WHERE accountId NOT IN (SELECT id FROM accounts) OR targetAccountId NOT IN (SELECT id FROM accounts) OR baseAmountCents<0 OR originalAmountCents<0",
+            "balance_calibration_logs WHERE accountId NOT IN (SELECT id FROM accounts)",
+            "transaction_tags WHERE transactionId NOT IN (SELECT id FROM transactions) OR tagId NOT IN (SELECT id FROM tags)",
+            "transactions t WHERE (SELECT COUNT(*) FROM ledger_entries e WHERE e.transactionId=t.id) <> CASE WHEN deletedAt IS NOT NULL OR status<>'BOOKED' THEN 0 WHEN type='TRANSFER' AND targetAccountId IS NOT NULL THEN 2 ELSE 1 END",
+            """ledger_entries e LEFT JOIN transactions t ON t.id=e.transactionId WHERE t.id IS NULL OR
+               t.baseAmountCents<=0 OR e.occurredAt<>coalesce(t.fundsAt,t.occurredAt) OR
+               NOT (e.accountId=t.accountId AND e.deltaCents=CASE WHEN t.type IN ('EXPENSE','TRANSFER') THEN -t.baseAmountCents ELSE t.baseAmountCents END
+               OR t.type='TRANSFER' AND t.targetAccountId IS NOT NULL AND e.accountId=t.targetAccountId AND e.deltaCents=t.baseAmountCents)"""
+        )) check(db.number("SELECT EXISTS(SELECT 1 FROM $sql)")==0L)
+    }
+
+    fun copy(source:SupportSQLiteDatabase,db:SupportSQLiteDatabase) {
+        for(table in listOf("undo_parts","repair_parts","notification_queue","raw_events","proof_index")+portableTables.reversed())
+            db.execSQL("DELETE FROM $table")
+        for(table in portableTables) {
+            val cols = columns(source,table,6)
+            db.compileStatement("INSERT INTO $table (${cols.joinToString()}) VALUES (${cols.joinToString { "?" }})").use { statement ->
+                source.query("SELECT ${cols.joinToString()} FROM $table").use { c ->
+                    while(c.moveToNext()) {
+                        for(i in cols.indices) when(c.getType(i)) {
+                            Cursor.FIELD_TYPE_NULL -> statement.bindNull(i+1)
+                            Cursor.FIELD_TYPE_INTEGER -> statement.bindLong(i+1,c.getLong(i))
+                            Cursor.FIELD_TYPE_FLOAT -> statement.bindDouble(i+1,c.getDouble(i))
+                            else -> statement.bindString(i+1,c.getString(i))
+                        }
+                        statement.executeInsert()
+                    }
+                }
+            }
+        }
+        rebuildProofs(db)
+        validate(db)
+    }
+}

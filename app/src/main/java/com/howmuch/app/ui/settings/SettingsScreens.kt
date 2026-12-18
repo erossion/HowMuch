@@ -1793,11 +1793,15 @@ private fun BackupExtensionsPage(
         appLockManager.setExternalFlowExempt(false)
         val key = password
         if (uri != null) transfer {
-            val bytes = viewModel.exportEncryptedBackup(key)
-            check(bytes.size <= 32 * 1024 * 1024) { "超出恢复上限" }
-            ctx.writeVerified(uri, bytes)
-            "加密文件已回读校验，网盘上传状态由文件服务确认"
+            viewModel.managedBackups.manual(key,uri)
         }
+    }
+    var approval by remember { mutableStateOf<Pair<String,kotlinx.coroutines.CompletableDeferred<Boolean>>?>(null) }
+    approval?.let { (details,response) ->
+        fun finish(ok:Boolean) { response.complete(ok); approval=null }
+        AlertDialog(onDismissRequest={finish(false)},title={Text("已验明备份内容")},text={Text(details)},
+            confirmButton={TextButton(onClick={finish(true)}){Text("确认整账替换")}},
+            dismissButton={TextButton(onClick={finish(false)}){Text("取消")}})
     }
     val importJsonLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         appLockManager.setExternalFlowExempt(false)
@@ -1818,12 +1822,16 @@ private fun BackupExtensionsPage(
                 restoreUri = null
                 transfer {
                     val data = if (copy != null) viewModel.managedBackups.read(copy)
-                        else if (local) fallback.inputStream().use { it.readBounded() }
-                        else ctx.contentResolver.openInputStream(requireNotNull(uri))?.use { it.readBounded() }
+                        else if (local) fallback.inputStream()
+                        else ctx.contentResolver.openInputStream(requireNotNull(uri))
                             ?: error("无法读取备份")
-                    viewModel.restoreWithRollback(data, key, fallback).message
+                    viewModel.restoreWithRollback(data,key,fallback) { summary ->
+                        val response = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                        withContext(Dispatchers.Main) { approval=summary to response }
+                        response.await()
+                    }.message
                 }
-            }) { Text("确认替换") } },
+            }) { Text("先校验备份") } },
             dismissButton = { TextButton(onClick = { restoreUri = null; restoreLocal = false; managedCopy = null }) { Text("取消") } }
         )
     }

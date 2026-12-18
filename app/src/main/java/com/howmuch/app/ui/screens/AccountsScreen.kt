@@ -250,7 +250,7 @@ fun AccountsScreen(
                     it.accountId == card.id &&
                         it.status == TransactionStatus.BOOKED &&
                         it.type == TransactionType.EXPENSE &&
-                        it.occurredAt in info.billedStartMs..info.billedEndMs
+                        (it.fundsAt ?: it.occurredAt) in info.billedStartMs..info.billedEndMs
                 }.sumOf { it.baseAmountCents }
             } else 0L
             val unbilledAmount = if (info != null) {
@@ -258,7 +258,7 @@ fun AccountsScreen(
                     it.accountId == card.id &&
                         it.status == TransactionStatus.BOOKED &&
                         it.type == TransactionType.EXPENSE &&
-                        it.occurredAt >= info.unbilledStartMs
+                        (it.fundsAt ?: it.occurredAt) >= info.unbilledStartMs
                 }.sumOf { it.baseAmountCents }
             } else 0L
             val available = (card.creditLimitCents - card.creditUsedCents).coerceAtLeast(0L)

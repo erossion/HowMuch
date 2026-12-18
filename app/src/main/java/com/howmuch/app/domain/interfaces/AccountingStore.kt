@@ -14,6 +14,9 @@ import com.howmuch.app.data.local.entity.TransactionTagCrossRef
 import com.howmuch.app.domain.model.TransactionType
 
 interface AccountingStore {
+    suspend fun attachedPlan(id:String): com.howmuch.app.data.local.Schedule? = null
+    suspend fun relink(id:String,target:String?) {}
+    suspend fun bookedPlans(): List<TransactionEntity> = emptyList()
     suspend fun entries(id: String): List<LedgerEntry>
     suspend fun entriesAfter(account: String, after: Long): List<LedgerEntry>
     suspend fun replaceEntries(id: String, entries: List<LedgerEntry>)
@@ -39,6 +42,7 @@ interface AccountingStore {
     suspend fun importCandidates(rows: List<com.howmuch.app.domain.engine.ImportedBillRow>): List<TransactionEntity> = getAllTransactions()
     suspend fun getAllTransactions(): List<TransactionEntity>
     suspend fun getTransactionById(id: String): TransactionEntity?
+    suspend fun byProof(start: Long,end: Long) = getTransactionsInRange(start,end)
     suspend fun getTransactionsInRange(startMs: Long, endMs: Long): List<TransactionEntity>
     suspend fun getRelatedTransactions(relatedId: String): List<TransactionEntity>
     suspend fun upsertTransaction(transaction: TransactionEntity)

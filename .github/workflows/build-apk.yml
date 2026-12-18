@@ -37,7 +37,7 @@ jobs:
           path: app/build/outputs/apk/beta/*.apk
           if-no-files-found: error
   install:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/feat/howmuch-2.0' || github.ref == 'refs/heads/main')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/feat/verify-2.1' || github.ref == 'refs/heads/main')
     needs: beta
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -67,7 +67,7 @@ jobs:
           path: device-results/
           if-no-files-found: warn
   room:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/feat/howmuch-2.0' || github.ref == 'refs/heads/main')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/feat/verify-2.1' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -102,7 +102,7 @@ jobs:
                       failure = next(iter(case))
                       detail = (failure.get("message") or "") + " " + (failure.text or "")
                       print("::error::" + name + " " + detail.replace("\n", " ")[:420])
-          for name in ["repairSurvivesRestartAndProtectsLaterChanges", "storagePageShowsUsageAndStartsDisabled", "encryptedRotationAndTrialRestore", "calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries"]:
+          for name in ["hugeLedgerProtectionAndOldBackup","movedEvidenceUndoAndPlan","repairSurvivesRestartAndProtectsLaterChanges", "storagePageShowsUsageAndStartsDisabled", "encryptedRotationAndTrialRestore", "calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries"]:
               if not cases.get(name):
                   raise RuntimeError("Missing or failing test " + name)
               print("::notice::Passed " + name)
@@ -115,7 +115,7 @@ jobs:
     # Named repository pushes only. Pull requests never use the release signer.
     if: >-
       github.event_name == 'push' && github.repository == 'erossion/HowMuch' &&
-      (github.ref == 'refs/heads/feat/howmuch-2.0' || github.ref == 'refs/heads/main')
+      (github.ref == 'refs/heads/feat/verify-2.1' || github.ref == 'refs/heads/main')
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       sha256: ${{ steps.package.outputs.sha256 }}
@@ -250,6 +250,9 @@ jobs:
             echo '请下载 **app-release.apk**。安装前请将加密备份另存到应用外，并保管密码。正式版沿用原签名，可以直接覆盖升级。'
             echo
             echo 'Beta 和正式版使用独立账本。若从 Beta 切换，请先备份两个账本，恢复备份会替换目标账本。'
+            if [[ "$TAG" == v2.1.0 ]]; then
+              echo "新增补记与时间编辑、批量改时、计划账单、年度修订及大账本流式加密备份。新格式 HME2 需使用 2.1.0 或更高版本恢复。新版可读旧备份。"
+            fi
             if [[ "$TAG" == v2.0.1 ]]; then
               echo
               echo '本版新增银行卡绑定、跨来源合并核对、历史修复预览与撤回。修正微信退款方向，减少重复导入和批量写入。'
