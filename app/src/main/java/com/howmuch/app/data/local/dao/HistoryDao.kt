@@ -10,6 +10,11 @@ interface HistoryDao {
     @Query("SELECT * FROM undo_parts WHERE token = :token") suspend fun parts(token: String): List<UndoPart>
     @Query("DELETE FROM undo_parts") suspend fun clearUndo()
     @Insert suspend fun save(parts: List<UndoPart>)
+    @Query("SELECT * FROM repair_parts") suspend fun repairParts(): List<RepairPart>
+    @Query("SELECT token FROM repair_parts LIMIT 1") suspend fun repairToken(): String?
+    @Query("SELECT token FROM undo_parts LIMIT 1") suspend fun latestToken(): String?
+    @Query("DELETE FROM repair_parts") suspend fun clearRepair()
+    @Insert suspend fun saveRepair(parts: List<RepairPart>)
 
     @Query("DELETE FROM transactions WHERE id = :id") suspend fun removeTransaction(id: String)
     @Query("DELETE FROM accounts WHERE id = :id") suspend fun removeAccount(id: String)

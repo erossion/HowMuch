@@ -19,7 +19,15 @@ data class SourceEvidence(
     val channel: String?,
     val dateOnly: Boolean = false,
     val rowKey: String? = null,
-    val reportedBalance: Long? = null
+    val reportedBalance: Long? = null,
+    val institution: String? = null,
+    val instrument: String? = null,
+    val rawDirection: String? = null,
+    val business: String? = null,
+    val sourceStatus: String? = null,
+    val merchantOrder: String? = null,
+    val feeCents: Long? = null,
+    val eventKey: String? = null
 )
 
 @Serializable

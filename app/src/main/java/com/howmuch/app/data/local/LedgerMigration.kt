@@ -42,3 +42,12 @@ val reviewMigration = object : Migration(3, 4) {
         db.execSQL("ALTER TABLE transactions ADD COLUMN separateDecisions TEXT")
     }
 }
+
+val fundingMigration = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE transactions ADD COLUMN userConfirmed INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("CREATE INDEX index_transactions_externalOrderNo ON transactions(externalOrderNo)")
+        db.execSQL("CREATE INDEX index_transactions_accountId_baseAmountCents_occurredAt ON transactions(accountId,baseAmountCents,occurredAt)")
+        db.execSQL("CREATE TABLE repair_parts (rowKey TEXT NOT NULL PRIMARY KEY, token TEXT NOT NULL, payload TEXT NOT NULL, afterHash TEXT NOT NULL)")
+    }
+}

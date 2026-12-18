@@ -1175,6 +1175,10 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var preview by remember { mutableStateOf<ReconciliationPreview?>(null) }
+    var repair by remember { mutableStateOf<com.howmuch.app.domain.engine.RepairPlan?>(null) }
+    var undoPrompt by remember { mutableStateOf(false) }
+    var backedUp by remember { mutableStateOf(false) }
+    var feeIncluded by remember { mutableStateOf<Boolean?>(null) }
     var covered by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var lastReport by remember { mutableStateOf<BillParseReport?>(null) }
     var errorDiagnostics by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -1200,6 +1204,8 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
                 statusMsg = result.message
             }
             is BillImportPreviewUiResult.Success -> {
+                feeIncluded = null
+                covered = emptyMap()
                 lastReport = result.report
                 errorDiagnostics = emptyList()
                 preview = if (result.report.rows.isNotEmpty()) result.preview else null
@@ -1270,6 +1276,21 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
             }
         }
 
+        item {
+            Text("历史账目复核", style = MaterialTheme.typography.titleMedium)
+            Text("可重选原文件补充旧凭据。扫描只预览，不新增流水。提交前请保留可恢复的加密备份。")
+            TextButton(enabled = !isParsing, onClick = {
+                isParsing = true
+                scope.launch {
+                    backedUp = false
+                    runCatching { viewModel.scanHistory(preview) }
+                        .onSuccess { repair = it }
+                        .onFailure { statusMsg = "扫描失败，未更改账本" }
+                    isParsing = false
+                }
+            }) { Text(if (preview == null) "扫描现有账本" else "结合所选文件扫描历史") }
+            TextButton(enabled = !isParsing, onClick = { undoPrompt = true }) { Text("撤回最近一次历史修复") }
+        }
         lastReport?.let { rep ->
             item {
                 Card(modifier = Modifier.fillMaxWidth()) {
@@ -1314,6 +1335,39 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
         }
 
         preview?.let { p ->
+            items(p.offers) { offer ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("${offer.institution}银行 · 尾号 ${offer.last4} · ${offer.rows} 条", fontWeight = FontWeight.Bold)
+                        Text("仅绑定本人账户，后续收支共用。确认后立即保存，已有流水需另行复核。")
+                        if (offer.choices.isEmpty()) Text("请在账户页添加或核对同银行、同卡种的账户")
+                        offer.choices.forEach { account ->
+                            TextButton(enabled = !isParsing, onClick = {
+                                isParsing = true
+                                scope.launch {
+                                    runCatching { viewModel.bindInstrument(offer,account.id,p) }
+                                        .onSuccess { preview = it; statusMsg = "已绑定，已刷新预览" }
+                                        .onFailure { statusMsg = "绑定失败，请重新预览" }
+                                    isParsing = false
+                                }
+                            }) { Text("确认绑定至 ${account.name}") }
+                        }
+                    }
+                }
+            }
+            val fees = p.lines.filter { it.problem == com.howmuch.app.domain.engine.FEE_REVIEW }
+            if (fees.isNotEmpty()) item {
+                Text("${fees.size} 笔提现含手续费，请核对同批账单口径。不同口径请暂缓。暂缓后可重选原文件补确认。")
+                listOf(null to "暂缓，保留待确认",true to "金额是总扣款，到账需减费用",false to "金额是净到账，另扣费用").forEach { (option,title) ->
+                    TextButton(enabled = !isParsing, onClick = { feeIncluded = option }) {
+                        Text(if (feeIncluded == option) "✓ $title" else title)
+                    }
+                }
+            }
+            val moved = p.lines.flatMap { it.superseded.keys }.distinct().size
+            if (moved > 0) item {
+                Text("以银行资金流水为准，将撤回 $moved 笔重叠平台自动入账的分录，保留凭据待核对。请逐组核实。", color = MaterialTheme.colorScheme.error)
+            }
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1327,7 +1381,9 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
                             scope.launch {
                                 isParsing = true
                                 statusMsg = runCatching {
-                                    val (rec, imp) = viewModel.applyBillImport(p, covered)
+                                    val (rec, imp) = viewModel.applyBillImport(p, covered, feeIncluded) { done ->
+                                        statusMsg = "正在核对 $done / ${p.lines.size}，提交完成前请勿退出"
+                                    }
                                     "核对更新 $rec 笔，新增 $imp 笔（含待核对）"
                                 }.getOrElse { "未提交，" + (it.message ?: "请重新选择文件") }
                                 preview = null
@@ -1361,6 +1417,8 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             val label = when {
+                                decision.superseded.isNotEmpty() -> "银行入账 · 平台转待核"
+                                decision.replay && decision.problem == com.howmuch.app.domain.engine.FEE_REVIEW -> "已有提现 · 待核对手续费"
                                 decision.replay -> "已导入，跳过"
                                 decision.matchedId != null -> "核对已有流水"
                                 decision.problem == "当日先后未知" && decision.cutoff?.id in covered.keys -> "按选择补录"
@@ -1379,6 +1437,55 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
         }
     }
 
+    if (undoPrompt) AlertDialog(onDismissRequest = { undoPrompt = false },
+        title = { Text("撤回历史修复？") },
+        text = { Text("还原上个修复批次的原始账目。若涉及后续改动，将停止撤回。") },
+        confirmButton = { TextButton(onClick = {
+            undoPrompt = false
+            isParsing = true
+            scope.launch {
+                statusMsg = runCatching { viewModel.undoRepair(); "已撤回历史修复" }
+                    .getOrElse { it.message ?: "撤回失败" }
+                preview = null
+                isParsing = false
+            }
+        }) { Text("确认撤回") } },
+        dismissButton = { TextButton(onClick = { undoPrompt = false }) { Text("取消") } })
+    repair?.let { plan ->
+        AlertDialog(onDismissRequest = { repair = null },
+            title = { Text("修复预览 · ${plan.changes.size} 条") },
+            text = {
+                LazyColumn {
+                    items(plan.impacts) { Text(it, fontWeight = FontWeight.Bold) }
+                    items(plan.protected) { Text(it,color=MaterialTheme.colorScheme.error) }
+                    items(plan.skipped.toList()) { Text("跳过 ${it.second} 条 · ${it.first}") }
+                    item {
+                        Text("只保留最近一次修复的撤回记录。手工更改和资料不足的流水需单独核实。")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = backedUp, onCheckedChange = { backedUp = it })
+                            Text("我已备份账本并核对变动")
+                        }
+                    }
+                    items(plan.changes) { c ->
+                        Text("${AmountFormatter.formatDateTimeShort(c.before.occurredAt)} · ${c.before.title} · ${c.why}")
+                        Text(AmountFormatter.formatSigned(c.before.baseAmountCents,c.before.type) + " → " +
+                            AmountFormatter.formatSigned(c.after.baseAmountCents,c.after.type))
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = backedUp && plan.changes.isNotEmpty() && !isParsing, onClick = {
+                    repair = null
+                    isParsing = true
+                    scope.launch {
+                        statusMsg = runCatching { viewModel.applyRepair(plan); "已修复 ${plan.changes.size} 条，未新增流水" }
+                            .getOrElse { "未提交 · " + (it.message ?: "请重新扫描") }
+                        preview = null
+                        isParsing = false
+                    }
+                }) { Text("确认修复") }
+            }, dismissButton = { TextButton(onClick = { repair = null }) { Text("取消") } })
+    }
     passwordPrompt?.let { prompt ->
         AlertDialog(
             onDismissRequest = { passwordPrompt = null },

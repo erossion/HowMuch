@@ -12,7 +12,8 @@ data class DuplicateSuspectGroup(
     val primary: TransactionEntity,
     val duplicate: TransactionEntity,
     val reason: String,
-    val highConfidence: Boolean
+    val highConfidence: Boolean,
+    val alternatives: List<TransactionEntity> = emptyList()
 )
 
 object DuplicateDetector {
@@ -62,7 +63,8 @@ object DuplicateDetector {
         )
 
         val allCandidates = mutableListOf<CandidatePair>()
-        val grouped = active.groupBy { it.baseAmountCents to it.type }
+        val statementChoices = mutableMapOf<TransactionEntity,MutableList<TransactionEntity>>()
+        val grouped = active.groupBy { it.baseAmountCents }
 
         for ((_, bucket) in grouped) {
             val txs = bucket.sortedBy { it.occurredAt }
@@ -72,7 +74,7 @@ object DuplicateDetector {
                 for (j in i + 1 until txs.size) {
                     val b = txs[j]
                     if (b.occurredAt - a.occurredAt > 36 * 60 * 60_000L) break
-                    if (a.originalCurrency != b.originalCurrency || a.type == TransactionType.TRANSFER) continue
+                    if (a.originalCurrency != b.originalCurrency) continue
                     if (a.evidence.any { x -> b.evidence.any { y ->
                         x.platform == y.platform && x.order != null && y.order != null && x.order != y.order
                     } }) continue
@@ -85,6 +87,14 @@ object DuplicateDetector {
                     }
                     if (a.relatedTransactionId == b.id || b.relatedTransactionId == a.id) continue
 
+                    val bank = if (a.dateOnly) a else b
+                    val pay = if (a.dateOnly) b else a
+                    if (statementPair(bank,pay) && mergeBlock(bank,pay) == null) {
+                        statementChoices.getOrPut(pay) { mutableListOf() }.add(bank)
+                        continue
+                    }
+                    if (a.type != b.type || a.type == TransactionType.TRANSFER) continue
+                    if (a.dateOnly && b.dateOnly && a.evidence.any { it.rowKey != null } && b.evidence.any { it.rowKey != null }) continue
                     val dateOnlyA = isLikelyDateOnly(a)
                     val dateOnlyB = isLikelyDateOnly(b)
                     val sameDay = isSameChinaDay(a.occurredAt, b.occurredAt)
@@ -136,6 +146,13 @@ object DuplicateDetector {
 
         val usedTxIds = mutableSetOf<String>()
         val result = mutableListOf<DuplicateSuspectGroup>()
+        for ((pay,choices) in statementChoices) {
+            val bank = choices.first()
+            result += DuplicateSuspectGroup(pairKeyFor(bank.id,pay.id),bank,pay,
+                "银行资金与平台凭据 · 同日同额，核实后选择",false,choices)
+            usedTxIds += pay.id
+            usedTxIds.addAll(choices.map { it.id })
+        }
         for (item in sorted) {
             val pId = item.group.primary.id
             val dId = item.group.duplicate.id
@@ -183,5 +200,27 @@ object DuplicateDetector {
             a.createdAt <= b.createdAt -> a to b
             else -> b to a
         }
+    }
+}
+
+/** Pairs cannot span amount buckets. Reuse unmodified buckets across Room invalidations. */
+class DuplicateReviewIndex {
+    private data class Bucket(val rows: List<TransactionEntity>, val pairs: List<DuplicateSuspectGroup>)
+    private var cache = emptyMap<Long,Bucket>()
+    private var dismissed = emptySet<String>()
+
+    @Synchronized
+    fun update(rows: List<TransactionEntity>, exclusions: Set<String>): List<DuplicateSuspectGroup> {
+        val old = if (exclusions == dismissed) cache else emptyMap()
+        val grouped = rows.groupBy { it.baseAmountCents }
+        val next = mutableMapOf<Long,Bucket>()
+        for ((amount,bucket) in grouped) {
+            if (bucket.size < 2) continue
+            next[amount] = old[amount]?.takeIf { it.rows == bucket } ?:
+                Bucket(bucket,DuplicateDetector.detectSuspects(bucket,exclusions))
+        }
+        cache = next
+        dismissed = exclusions.toSet()
+        return next.values.flatMap { it.pairs }.sortedByDescending { it.highConfidence }
     }
 }

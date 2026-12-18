@@ -459,7 +459,10 @@ fun DuplicateReviewDialog(
                     modifier = Modifier.fillMaxWidth().height(360.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(suspects, key = { it.pairKey }) { group ->
+                    items(suspects, key = { it.pairKey }) { initial ->
+                        var chosen by remember(initial) { mutableStateOf(initial.alternatives.size <= 1) }
+                        var selected by remember(initial) { mutableStateOf(initial.primary) }
+                        val group = initial.copy(primary = selected, pairKey = DuplicateDetector.pairKeyFor(selected.id,initial.duplicate.id))
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
@@ -469,29 +472,51 @@ fun DuplicateReviewDialog(
                                     color = if (group.highConfidence) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                                 )
                                 Text(
-                                    "保留主记录：${group.primary.title}  ${AmountFormatter.formatSigned(group.primary.baseAmountCents, group.primary.type)}",
+                                    "凭据一 · ${group.primary.title}  ${AmountFormatter.formatSigned(group.primary.baseAmountCents, group.primary.type)}",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    "  ${AmountFormatter.formatDateTimeShort(group.primary.occurredAt)} · ${accountMap[group.primary.accountId]?.name ?: "账户"} · ${group.primary.mergedSources}",
+                                    "  ${AmountFormatter.formatDateTimeShort(group.primary.occurredAt)} · ${if (group.primary.unknownAccount) "账户待定" else accountMap[group.primary.accountId]?.name ?: "账户"} · ${group.primary.mergedSources}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Text(
-                                    "并入记录：${group.duplicate.title}  ${AmountFormatter.formatSigned(group.duplicate.baseAmountCents, group.duplicate.type)}",
+                                    "凭据二 · ${group.duplicate.title}  ${AmountFormatter.formatSigned(group.duplicate.baseAmountCents, group.duplicate.type)}",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 Text(
-                                    "  ${AmountFormatter.formatDateTimeShort(group.duplicate.occurredAt)} · ${accountMap[group.duplicate.accountId]?.name ?: "账户"} · ${group.duplicate.mergedSources}",
+                                    "  ${AmountFormatter.formatDateTimeShort(group.duplicate.occurredAt)} · ${if (group.duplicate.unknownAccount) "账户待定" else accountMap[group.duplicate.accountId]?.name ?: "账户"} · ${group.duplicate.mergedSources}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (initial.alternatives.size > 1) {
+                                    Text("请选择对应的银行流水，共 ${initial.alternatives.size} 条")
+                                    initial.alternatives.forEachIndexed { i, candidate ->
+                                        val balance = candidate.evidence.firstOrNull()?.reportedBalance
+                                        TextButton(onClick = { selected = candidate; chosen = true }) {
+                                            Text((if (chosen && selected.id == candidate.id) "✓ " else "") + "${i+1} · ${candidate.title}" +
+                                                (balance?.let { " · 余额 " + AmountFormatter.formatCentsPlain(it) } ?: ""))
+                                        }
+                                    }
+                                }
+                                val block = mergeBlock(group.primary, group.duplicate)
+                                val rows = listOf(group.primary,group.duplicate)
+                                val booked = rows.count { it.status == TransactionStatus.BOOKED }
+                                Text(block ?: when {
+                                    !chosen -> "请先指定银行流水，未选时不执行合并"
+                                    group.duplicate.type == TransactionType.TRANSFER && initial.alternatives.isNotEmpty() ->
+                                        "银行侧只记一次，同时补记钱包侧变动，请核对双方"
+                                    booked == 2 -> "合并将冲回一笔重复分录，请核对余额基准"
+                                    booked == 1 -> "保留已入账记录，仅补充凭据"
+                                    rows.all { it.unknownAccount } -> "合并后待确认，不变动余额"
+                                    else -> "确认同笔后按已识别账户入账，已覆盖部分只调整差额"
+                                }, style = MaterialTheme.typography.bodySmall)
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(onClick = { onMergeGroup(group) }, modifier = Modifier.weight(1f)) {
+                                    Button(enabled = chosen && block == null, onClick = { onMergeGroup(group) }, modifier = Modifier.weight(1f)) {
                                         Text("合并为一笔")
                                     }
-                                    OutlinedButton(onClick = { onDismissPair(group.pairKey) }, modifier = Modifier.weight(1f)) {
+                                    OutlinedButton(enabled = chosen, onClick = { onDismissPair(group.pairKey) }, modifier = Modifier.weight(1f)) {
                                         Text("不是重复")
                                     }
                                 }
@@ -524,6 +549,7 @@ fun TransactionDetailSheet(
         newAmountCents: Long?
     ) -> Unit,
     onConfirmPending: () -> Unit,
+    onRefund: (String?) -> Unit,
     onSame: (String) -> Unit,
     visibleIds: List<String>,
     onNavigate: (String) -> Unit,
@@ -549,6 +575,8 @@ fun TransactionDetailSheet(
     var learnMerchant by remember { mutableStateOf(true) }
     var rawEvents by remember { mutableStateOf<List<RawEventEntity>>(emptyList()) }
 
+    val needsFee = tx.status == TransactionStatus.PENDING_REVIEW &&
+        tx.evidence.any { it.business == "零钱提现" && (it.feeCents ?: 0) > 0 }
     val isZeroPlaceholder = tx.baseAmountCents == 0L
     val resolvedAmountCents = if (isZeroPlaceholder) {
         ((amountText.toDoubleOrNull() ?: 0.0) * 100.0).roundToLong().coerceAtLeast(0L)
@@ -624,6 +652,41 @@ fun TransactionDetailSheet(
                 }
             }
 
+            if (tx.status == TransactionStatus.BOOKED && tx.type == TransactionType.REFUND) {
+                var showOriginals by remember(tx.id) { mutableStateOf(false) }
+                tx.reviewReason?.let { Text(it,color=MaterialTheme.colorScheme.error) }
+                if (needsFee) Text("请在账单导入中绑定银行卡并重选原文件，确认提现手续费口径。")
+                TextButton(onClick = { showOriginals = true }) {
+                    Text(if (tx.relatedTransactionId == null) "选择退款原单" else "更改退款原单")
+                }
+                if (showOriginals) {
+                    val candidates = remember(state.transactions,tx) {
+                        val allocation = refundAllocations(state.transactions.filterNot { it.id == tx.id })
+                        state.transactions.filter { x ->
+                            x.status == TransactionStatus.BOOKED && x.type == TransactionType.EXPENSE &&
+                            x.occurredAt <= tx.occurredAt && x.originalCurrency == tx.originalCurrency &&
+                            x.baseAmountCents - (allocation[x.id] ?: 0L) >= tx.baseAmountCents
+                        }.sortedWith(compareByDescending<TransactionEntity> { it.merchant == tx.merchant }
+                            .thenByDescending { it.accountId == tx.accountId }.thenByDescending { it.occurredAt })
+                    }
+                    AlertDialog(onDismissRequest = { showOriginals = false },
+                        title = { Text("选择原支出 · 仅调整消费归属") },
+                        text = { LazyColumn {
+                            if (candidates.isEmpty()) item { Text("没有可用原支出，请先核对消费记录") }
+                            items(candidates) { original ->
+                                TextButton(onClick = { onRefund(original.id); onDismiss() }) {
+                                    Text(AmountFormatter.formatDateTimeShort(original.occurredAt) + " · " +
+                                        original.title + " · " + AmountFormatter.formatCentsPlain(original.baseAmountCents) +
+                                        " · " + state.accounts.find { it.id == original.accountId }?.name.orEmpty())
+                                }
+                            }
+                        } },
+                        confirmButton = { TextButton(onClick = { showOriginals = false }) { Text("取消") } },
+                        dismissButton = { if (tx.relatedTransactionId != null) TextButton(onClick = {
+                            onRefund(null); onDismiss()
+                        }) { Text("解除关联") } })
+                }
+            }
             tx.evidence.forEach { proof ->
                 Text(listOfNotNull(proof.source, proof.channel, proof.merchant, proof.last4?.let { "尾号 $it" },
                     proof.order?.let { "单号 $it" }, if (proof.dateOnly) "仅日期" else AmountFormatter.formatDateTimeShort(proof.time),
@@ -796,7 +859,7 @@ fun TransactionDetailSheet(
                     OutlinedButton(onClick = onDismiss) { Text("取消") }
                     Spacer(Modifier.width(8.dp))
                     Button(
-                        enabled = resolvedAmountCents > 0L && selectedAccountId.isNotBlank() &&
+                        enabled = !needsFee && resolvedAmountCents > 0L && selectedAccountId.isNotBlank() &&
                             (selectedType != TransactionType.TRANSFER || (!selectedTargetAccountId.isNullOrBlank() &&
                                 selectedAccountId != selectedTargetAccountId && (!repay || state.accounts.any {
                                     it.id == selectedTargetAccountId && it.type == com.howmuch.app.domain.model.AccountType.CREDIT_CARD

@@ -46,6 +46,41 @@ class RoomAccountingStore @Inject constructor(
         }
     }
 
+    // Keep the last confirmed repair independent of the normal one-command undo slot.
+    private suspend fun repairStamp(key: String): String {
+        val id = key.substringAfter('/')
+        val current = when (key.substringBefore('/')) {
+            "tx" -> listOf(getTransactionById(id), getTagIdsForTransaction(id).sorted(),
+                entries(id).sortedBy { it.accountId }, getRelatedTransactions(id).map { it.id }.sorted())
+            "account" -> listOf(getAccountById(id),getCalibrationLogs().filter { it.accountId == id }.map { it.id }.sorted())
+            "log" -> listOf(getCalibrationLogs().singleOrNull { it.id == id })
+            else -> error("未知修复记录")
+        }
+        return com.howmuch.app.domain.engine.digestOf(current.toString().toByteArray())
+    }
+
+    suspend fun commitRepair(plan: com.howmuch.app.domain.engine.RepairPlan) = db.withTransaction {
+        com.howmuch.app.domain.engine.HistoryRepair(this@RoomAccountingStore).apply(plan)
+        val h = db.historyDao()
+        val token = requireNotNull(h.latestToken())
+        val parts = h.parts(token).map {
+            com.howmuch.app.data.local.entity.RepairPart(it.rowKey,token,it.payload,repairStamp(it.rowKey))
+        }
+        require(parts.isNotEmpty())
+        h.clearRepair()
+        h.saveRepair(parts)
+    }
+
+    suspend fun undoRepair() = db.withTransaction {
+        val h = db.historyDao()
+        val parts = h.repairParts()
+        require(parts.isNotEmpty()) { "没有可撤回的修复批次" }
+        require(parts.all { it.afterHash == repairStamp(it.rowKey) }) { "相关流水或账户已有后续改动，未执行撤回" }
+        h.clearUndo()
+        h.save(parts.map { com.howmuch.app.data.local.entity.UndoPart(it.rowKey,it.token,it.payload) })
+        db.revertLatest(parts.first().token)
+    }
+
     fun undoToken() = db.historyDao().observeToken()
     suspend fun undo(token: String) = db.withTransaction { db.revertLatest(token) }
 
@@ -138,6 +173,16 @@ class RoomAccountingStore @Inject constructor(
 
     override suspend fun getAllTagCrossRefs(): List<TransactionTagCrossRef> =
         db.tagDao().getAllCrossRefs()
+
+    override suspend fun importCandidates(rows: List<com.howmuch.app.domain.engine.ImportedBillRow>): List<TransactionEntity> {
+        if (rows.isEmpty()) return emptyList()
+        seeder.ensureSeeded()
+        val margin = 36 * 3600000L
+        val dao = db.transactionDao()
+        val recent = dao.importRange(rows.minOf { it.occurredAt }-margin, rows.maxOf { it.occurredAt }+margin)
+        val ordered = rows.mapNotNull { it.externalOrderNo }.distinct().chunked(500).flatMap { dao.withNumbers(it) }
+        return (recent + ordered).distinctBy { it.id }
+    }
 
     override suspend fun getAllTransactions(): List<TransactionEntity> {
         seeder.ensureSeeded()
@@ -261,6 +306,7 @@ class RoomAccountingStore @Inject constructor(
     ) {
         atomic {
             // Delete and reinsert in ONE transaction. A restore is a full replacement.
+            db.historyDao().clearRepair()
             db.historyDao().clearUndo()
             db.historyDao().clearQueue()
             db.transactionDao().clearEntries()

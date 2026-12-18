@@ -81,15 +81,8 @@ class AccountingEngine @Inject constructor(
             return accounts.singleOrNull { it.type == AccountType.WECHAT }
         if (hint == "投资理财") return accounts.singleOrNull { it.type == AccountType.INVESTMENT }
         if (!event.cardLast4.isNullOrBlank()) {
-            val bank = when {
-                event.source.channelGroup == "CMB" || event.institution.orEmpty().contains("招商") -> "招商"
-                event.source.channelGroup == "ICBC" || event.institution.orEmpty().contains("工商") -> "工商"
-                else -> null
-            }
-            return accounts.singleOrNull { it.cardLast4 == event.cardLast4 &&
-                (bank == null || it.institution.contains(bank)) &&
-                (!hint.contains("信用卡") || it.type == AccountType.CREDIT_CARD) &&
-                (!hint.contains("储蓄卡") || it.type == AccountType.DEBIT_CARD) }
+            return accounts.cardFor(event.cardLast4, hint + " " + event.institution.orEmpty(),
+                institutionKey(event.source.channelGroup))
         }
         return when {
             hint.contains("花呗") -> accounts.singleOrNull { it.id == SeedData.ACC_HUABEI }
@@ -102,27 +95,13 @@ class AccountingEngine @Inject constructor(
 
     suspend fun resolveTargetAccount(hint: String?, cardLast4: String?): AccountEntity? {
         val accounts = store.getAccounts()
-        if (!cardLast4.isNullOrBlank()) {
-            accounts.firstOrNull { it.cardLast4 == cardLast4 }?.let { return it }
-        }
+        if (!cardLast4.isNullOrBlank() || institutionKey(hint.orEmpty()) != null)
+            return accounts.cardFor(cardLast4, hint.orEmpty())
         if (hint.isNullOrBlank()) return null
         if (hint.contains("投资") || hint.contains("期货") || hint.contains("理财") || hint.contains("基金") || hint.contains("证券")) {
             accounts.firstOrNull { it.type == AccountType.INVESTMENT }?.let { return it }
         }
-        if (hint.contains("信用卡")) {
-            accounts.firstOrNull {
-                it.type == AccountType.CREDIT_CARD &&
-                    (hint.contains("招") && it.institution.contains("招") ||
-                        hint.contains("工") && it.institution.contains("工") ||
-                        !hint.contains("招") && !hint.contains("工"))
-            }?.let { return it }
-        }
-        if (hint.contains("招商") || hint.contains("招行")) {
-            return accounts.firstOrNull { it.id == SeedData.ACC_CMB_DEBIT || it.institution.contains("招商") }
-        }
-        if (hint.contains("工商") || hint.contains("工行")) {
-            return accounts.firstOrNull { it.id == SeedData.ACC_ICBC_DEBIT || it.institution.contains("工商") }
-        }
+        if (hint.contains("信用卡")) return accounts.singleOrNull { it.type == AccountType.CREDIT_CARD }
         if (hint.contains("微信")) {
             return accounts.firstOrNull { it.id == SeedData.ACC_WECHAT || it.type == AccountType.WECHAT }
         }
@@ -208,8 +187,24 @@ class AccountingEngine @Inject constructor(
         return@atomic log
     }
 
+    // A later file may contain the original purchase. Recheck only unattended
+    // refunds in the matching merchant, account and time window, once per batch.
+    suspend fun revisitRefunds(expenses: List<TransactionEntity>) {
+        if (expenses.isEmpty()) return
+        val window = 30L * 24 * 60 * 60_000
+        val keys = expenses.groupBy { it.accountId to it.merchant?.trim() }
+        val rows = store.getTransactionsInRange(expenses.minOf { it.occurredAt }, expenses.maxOf { it.occurredAt } + window)
+        rows.filter { r ->
+            r.type == TransactionType.REFUND && r.status == TransactionStatus.BOOKED &&
+                !r.dateOnly && !r.userConfirmed && r.relatedTransactionId == null && r.userNote.isBlank() &&
+                !r.merchant.isNullOrBlank() && r.evidence.isNotEmpty() &&
+                keys[r.accountId to r.merchant.trim()].orEmpty().any { r.occurredAt-it.occurredAt in 0..window }
+        }.sortedBy { it.occurredAt }.forEach { findAndLinkRefundTarget(it) }
+    }
+
     suspend fun findAndLinkRefundTarget(refundTx: TransactionEntity): TransactionEntity? {
         if (refundTx.type != TransactionType.REFUND) return null
+        if (refundTx.relatedTransactionId != null || refundTx.userConfirmed || refundTx.dateOnly) return null
         val thirtyDaysMs = 30L * 24 * 60 * 60 * 1000L
         val candidates = store.getTransactionsInRange(
             refundTx.occurredAt - thirtyDaysMs,
@@ -217,21 +212,26 @@ class AccountingEngine @Inject constructor(
         ).filter {
             it.type == TransactionType.EXPENSE &&
                 it.status == TransactionStatus.BOOKED &&
-                it.accountId == refundTx.accountId && it.originalCurrency == refundTx.originalCurrency &&
+                it.ledgerId == refundTx.ledgerId && it.accountId == refundTx.accountId && it.originalCurrency == refundTx.originalCurrency &&
                 !refundTx.merchant.isNullOrBlank() && it.merchant?.trim() == refundTx.merchant.trim()
         }
         val best = candidates.singleOrNull() ?: return null
+        // A bank description alone cannot identify which purchase was returned.
+        if (refundTx.evidence.any { it.rowKey != null && it.platform == "WECHAT" } &&
+            best.evidence.none { it.sourceStatus.orEmpty().contains("退") }) return null
         val already = store.getRelatedTransactions(best.id).filter {
             it.id != refundTx.id && it.type == TransactionType.REFUND && it.status == TransactionStatus.BOOKED
         }.sumOf { it.baseAmountCents }
-        if (already >= best.baseAmountCents) return null
+        if (already >= best.baseAmountCents || refundTx.baseAmountCents > best.baseAmountCents) return null
         val offsetNote = ReadableNoteFormatter.buildRefundOffsetNote(
             originalTitle = best.title,
             originalOccurredAt = best.occurredAt,
             originalAmountCents = best.baseAmountCents,
             refundAmountCents = refundTx.baseAmountCents
         )
+        val remainder = (refundTx.baseAmountCents - (best.baseAmountCents-already)).coerceAtLeast(0)
         val updatedRefund = refundTx.copy(
+            reviewReason = if (remainder > 0) "退款超出可抵扣额 " + AmountFormatter.formatCentsPlain(remainder) + "，请核对原单" else null,
             relatedTransactionId = best.id,
             categoryId = best.categoryId,
             autoNote = if (refundTx.autoNote.isBlank()) offsetNote else "${refundTx.autoNote} | $offsetNote",
@@ -242,9 +242,26 @@ class AccountingEngine @Inject constructor(
         return updatedRefund
     }
 
-    suspend fun computeCycleStats(cycle: CycleRange): CycleStats {
+    suspend fun assignRefund(id: String, version: Long, originalId: String?) = store.atomic {
+        val refund = requireNotNull(store.getTransactionById(id))
+        require(refund.type == TransactionType.REFUND && refund.status == TransactionStatus.BOOKED &&
+            refund.syncVersion == version)
+        val original = originalId?.let { requireNotNull(store.getTransactionById(it)) }
+        if (original != null) {
+            require(original.status == TransactionStatus.BOOKED && original.type == TransactionType.EXPENSE &&
+                original.occurredAt <= refund.occurredAt && original.ledgerId == refund.ledgerId &&
+                original.originalCurrency == refund.originalCurrency)
+            val previous = store.getRelatedTransactions(original.id).filter { it.id != id &&
+                it.status == TransactionStatus.BOOKED && it.type == TransactionType.REFUND }.sumOf { it.baseAmountCents }
+            require(refund.baseAmountCents <= original.baseAmountCents - previous)
+        }
+        store.upsertTransaction(refund.copy(relatedTransactionId = originalId, reviewReason = null,
+            userConfirmed = true, updatedAt = System.currentTimeMillis(),syncVersion = version+1))
+    }
+
+    suspend fun computeCycleStats(cycle: CycleRange, snapshot: List<TransactionEntity>? = null): CycleStats {
         val allCats = store.getCategories().associateBy { it.id }
-        val txsInCycle = store.getTransactionsInRange(cycle.startMs, cycle.endMs)
+        val txsInCycle = (snapshot?.filter { it.occurredAt in cycle.startMs..cycle.endMs } ?: store.getTransactionsInRange(cycle.startMs, cycle.endMs))
             .filter { it.status == TransactionStatus.BOOKED }
 
         val expenses = txsInCycle.filter { it.type == TransactionType.EXPENSE }
@@ -253,7 +270,7 @@ class AccountingEngine @Inject constructor(
         val refundsInCycle = txsInCycle.filter { it.type == TransactionType.REFUND }
 
         // Also check refunds linked to expenses inside this cycle even if the refund posted shortly after cycle boundary
-        val allTxs = store.getAllTransactions().filter { it.status == TransactionStatus.BOOKED }
+        val allTxs = (snapshot ?: store.getAllTransactions()).filter { it.status == TransactionStatus.BOOKED }
         val allocation = refundAllocations(allTxs)
         val refundOffsetByCategory = expenses.groupBy { it.categoryId ?: SeedData.CAT_EXPENSE_UNCATEGORIZED }
             .mapValues { (_, rows) -> rows.sumOf { allocation[it.id] ?: 0L } }
@@ -316,10 +333,10 @@ class AccountingEngine @Inject constructor(
         )
     }
 
-    suspend fun computeBudgetProgress(cycle: CycleRange): List<BudgetProgress> {
+    suspend fun computeBudgetProgress(cycle: CycleRange, calculated: CycleStats? = null): List<BudgetProgress> {
         val budgets = store.getBudgets().filter { it.enabled && it.limitCents > 0L }
         if (budgets.isEmpty()) return emptyList()
-        val stats = computeCycleStats(cycle)
+        val stats = calculated ?: computeCycleStats(cycle)
         val categoryNetMap = stats.expenseByCategory.associate { it.category.id to it.netCents }
         return budgets.map { budget ->
             val spent = if (budget.categoryId == null) {
@@ -382,7 +399,7 @@ class AccountingEngine @Inject constructor(
     suspend fun confirmIndependent(id: String, accountId: String, targetId: String? = null) = store.atomic {
         val old = store.getTransactionById(id) ?: return@atomic
         require(old.status == TransactionStatus.PENDING_REVIEW && old.baseAmountCents > 0)
-        val tx = old.copy(accountId = accountId, targetAccountId = targetId, status = TransactionStatus.BOOKED,
+        val tx = old.copy(userConfirmed = true, accountId = accountId, targetAccountId = targetId, status = TransactionStatus.BOOKED,
             reviewReason = null, candidateId = null, syncVersion = old.syncVersion + 1)
         store.upsertTransaction(tx)
         applyBalanceEffect(tx)

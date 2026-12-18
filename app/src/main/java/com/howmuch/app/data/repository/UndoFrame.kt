@@ -53,6 +53,7 @@ internal suspend fun HowMuchDatabase.revertLatest(token: String): List<String> {
             "raw" -> if (old.rawExisted) history.assign(id,old.rawOwner) else rawEventDao().deleteById(id)
         }
     }
+    if (history.repairToken() == token) history.clearRepair()
     history.clearUndo()
     return transactions
 }

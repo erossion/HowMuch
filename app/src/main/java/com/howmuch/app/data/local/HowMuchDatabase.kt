@@ -26,6 +26,7 @@ import com.howmuch.app.data.local.entity.TransactionTagCrossRef
 @Database(
     entities = [
         AccountEntity::class,
+        com.howmuch.app.data.local.entity.RepairPart::class,
         com.howmuch.app.data.local.entity.UndoPart::class,
         com.howmuch.app.data.local.entity.QueuedNotice::class,
         com.howmuch.app.data.local.entity.LedgerEntry::class,
@@ -39,7 +40,7 @@ import com.howmuch.app.data.local.entity.TransactionTagCrossRef
         MerchantCategoryRuleEntity::class,
         BalanceCalibrationLogEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = true
 )
 @TypeConverters(RoomConverters::class)

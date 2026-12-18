@@ -99,7 +99,7 @@ jobs:
                       failure = next(iter(case))
                       detail = (failure.get("message") or "") + " " + (failure.text or "")
                       print("::error::" + name + " " + detail.replace("\n", " ")[:420])
-          for name in ["storagePageShowsUsageAndStartsDisabled", "encryptedRotationAndTrialRestore", "calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries"]:
+          for name in ["repairSurvivesRestartAndProtectsLaterChanges", "storagePageShowsUsageAndStartsDisabled", "encryptedRotationAndTrialRestore", "calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries"]:
               if not cases.get(name):
                   raise RuntimeError("Missing or failing test " + name)
               print("::notice::Passed " + name)

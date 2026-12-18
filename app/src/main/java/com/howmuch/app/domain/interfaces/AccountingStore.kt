@@ -36,6 +36,7 @@ interface AccountingStore {
     suspend fun setTransactionTags(txId: String, tagIds: List<String>)
     suspend fun getAllTagCrossRefs(): List<TransactionTagCrossRef>
 
+    suspend fun importCandidates(rows: List<com.howmuch.app.domain.engine.ImportedBillRow>): List<TransactionEntity> = getAllTransactions()
     suspend fun getAllTransactions(): List<TransactionEntity>
     suspend fun getTransactionById(id: String): TransactionEntity?
     suspend fun getTransactionsInRange(startMs: Long, endMs: Long): List<TransactionEntity>

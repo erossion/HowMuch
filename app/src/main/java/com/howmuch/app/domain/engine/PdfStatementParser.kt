@@ -72,7 +72,7 @@ object PdfStatementParser {
                     restText = rest,
                     cardLast4 = preambleLast4,
                     isCreditCard = false
-                )?.let { out += it } ?: run {
+                )?.let { out += it.copy(statementBalance = CsvBillParser.parseSignedCents(m.groupValues[3])) } ?: run {
                     skipped["金额或日期无效"] = (skipped["金额或日期无效"] ?: 0) + 1
                 }
             } else if (dateOnlyStartRegex.containsMatchIn(line)) {
@@ -92,7 +92,7 @@ object PdfStatementParser {
                         restText = rest,
                         cardLast4 = preambleLast4,
                         isCreditCard = false
-                    )?.let { out += it }
+                    )?.let { out += it.copy(statementBalance = CsvBillParser.parseSignedCents(amounts.groupValues[2])) }
                 }
             }
             i++
@@ -291,8 +291,8 @@ object PdfStatementParser {
             }
         } else {
             when {
+                signedCents < 0L -> TransactionType.EXPENSE
                 restText.contains("退款") || restText.contains("退货") -> TransactionType.REFUND
-                signedCents < 0L || restText.contains("支出") || restText.contains("扣款") || restText.contains("消费") -> TransactionType.EXPENSE
                 else -> TransactionType.INCOME
             }
         }

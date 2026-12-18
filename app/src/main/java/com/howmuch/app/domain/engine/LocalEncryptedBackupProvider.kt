@@ -78,7 +78,7 @@ class LocalEncryptedBackupProvider @Inject constructor(
         val transactions = store.getAllTransactions()
         val txIds = transactions.mapTo(hashSetOf()) { it.id }
         HowMuchBackupSnapshot(
-            schemaVersion = 2,
+            schemaVersion = 3,
             exportedAt = 0L,
             accounts = store.getAccounts(),
             categories = store.getCategories(),
@@ -159,7 +159,7 @@ class LocalEncryptedBackupProvider @Inject constructor(
     }
 
     private fun validate(s: HowMuchBackupSnapshot) {
-        require(s.schemaVersion in 1..2) { "不支持此备份版本" }
+        require(s.schemaVersion in 1..3) { "不支持此备份版本" }
         fun ids(values: List<String>) = values.toSet().also {
             require(it.size == values.size && it.none(String::isBlank)) { "记录编号重复或缺失" }
         }

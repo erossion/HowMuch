@@ -21,3 +21,6 @@ data class PreviousValues(
     val rawOwner: String? = null,
     val rawExisted: Boolean = false
 )
+
+@Entity(tableName = "repair_parts")
+data class RepairPart(@PrimaryKey val rowKey: String, val token: String, val payload: String, val afterHash: String)

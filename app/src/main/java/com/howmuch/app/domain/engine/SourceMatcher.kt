@@ -17,7 +17,9 @@ internal fun ParsedEvent.proof() = SourceEvidence(
     source.name, source.channelGroup, externalOrderNo?.trim()?.takeIf { it.isNotEmpty() },
     occurredAt, baseAmountCents, merchant, cardLast4, paymentChannel(source.channelGroup)
         ?: paymentChannel(channelLinkHint) ?: paymentChannel(merchant),
-    reportedBalance = reportedBalanceCents
+    reportedBalance = reportedBalanceCents, institution = institution,
+    instrument = if (transferSubType == TransferSubType.WECHAT_WITHDRAW) targetAccountHint else accountHint,
+    feeCents = feeCents.takeIf { it > 0 }
 )
 
 internal fun String?.merchantKey(): String? = this?.trim()

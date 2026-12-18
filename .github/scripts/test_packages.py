@@ -17,8 +17,8 @@ RELEASES = {
 }
 REPORTS = Path("device-results")
 BETA_FILE = Path("packages/app-beta.apk")
-CANDIDATE = ("2.0.0-beta.1", 6)
-STABLE_CANDIDATE = ("2.0.0", 6)
+CANDIDATE = ("2.0.1-beta.1", 7)
+STABLE_CANDIDATE = ("2.0.1", 7)
 STABLE_FILE = Path("app/build/outputs/apk/release/app-release.apk")
 
 

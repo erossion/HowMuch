@@ -18,7 +18,13 @@ data class ImportedBillRow(
     val paymentMethod: String,
     val externalOrderNo: String?,
     val cardLast4: String? = null,
-    val hasTimeOfDay: Boolean = true
+    val hasTimeOfDay: Boolean = true,
+    val rawDirection: String? = null,
+    val business: String? = null,
+    val sourceStatus: String? = null,
+    val merchantOrder: String? = null,
+    val feeCents: Long? = null,
+    val statementBalance: Long? = null
 )
 
 data class BillParseReport(
@@ -373,6 +379,7 @@ object CsvBillParser {
         val payMethodIdx = headers.indexOfFirst { it.contains("支付方式") || it.contains("收/付款方式") }
         val statusIdx = headers.indexOfFirst { it.contains("当前状态") || it.contains("交易状态") }
         val orderNoIdx = headers.indexOfFirst { it.contains("交易单号") || it.contains("交易订单号") }
+        val merchantIdx = headers.indexOfFirst { it.contains("商户单号") || it.contains("商家订单号") }
         val txTypeIdx = headers.indexOfFirst { it.contains("交易类型") || it.contains("交易分类") }
         val remarkIdx = headers.indexOfFirst { it == "备注" || it.contains("备注") }
 
@@ -409,8 +416,8 @@ object CsvBillParser {
             val rawDir = cols.getOrNull(dirIdx).orEmpty().trim()
             val txCategoryCol = cols.getOrNull(txTypeIdx).orEmpty()
             val type = when {
-                status.contains("退款") || txCategoryCol.contains("退款") -> TransactionType.REFUND
                 rawDir == "支出" -> TransactionType.EXPENSE
+                rawDir == "收入" && (status.contains("退款") || txCategoryCol.contains("退款")) -> TransactionType.REFUND
                 rawDir == "收入" -> TransactionType.INCOME
                 rawDir == "不计收支" || rawDir == "/" ||
                     txCategoryCol.contains("提现") || txCategoryCol.contains("充值") ||
@@ -452,6 +459,9 @@ object CsvBillParser {
                 merchant = merchant,
                 description = combinedDesc,
                 paymentMethod = payMethod,
+                rawDirection = rawDir, business = txCategoryCol, sourceStatus = status,
+                merchantOrder = cols.getOrNull(merchantIdx)?.trim()?.takeUnless { it.isBlank() || it == "/" },
+                feeCents = Regex("""服务费[：: ]*[¥￥]?([0-9,.]+)""").find(remark)?.let { parseSignedCents(it.groupValues[1]) },
                 externalOrderNo = orderNo,
                 cardLast4 = last4,
                 hasTimeOfDay = hasTimeOfDay

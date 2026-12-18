@@ -37,6 +37,15 @@ class LocalRuleCategoryClassifier @Inject constructor(
         listOf("报销", "差旅") to "cat_inc_reimburse"
     )
 
+    suspend fun forImport(): CategoryClassifier {
+        val rules = store.getMerchantRules()
+        val categories = listOf(TransactionType.EXPENSE, TransactionType.INCOME).associateWith { store.getCategoriesByType(it) }
+        return LocalRuleCategoryClassifier(object : AccountingStore by store {
+            override suspend fun getMerchantRules() = rules
+            override suspend fun getCategoriesByType(type: TransactionType) = categories.getValue(type)
+        })
+    }
+
     override suspend fun classify(
         merchant: String?,
         rawText: String,

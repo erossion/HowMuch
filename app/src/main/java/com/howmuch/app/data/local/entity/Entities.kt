@@ -87,7 +87,9 @@ data class TransactionTagCrossRef(
         Index("accountId"),
         Index("categoryId"),
         Index("status"),
-        Index("relatedTransactionId")
+        Index("relatedTransactionId"),
+        Index("externalOrderNo"),
+        Index("accountId","baseAmountCents","occurredAt")
     ]
 )
 data class TransactionEntity(
@@ -96,6 +98,7 @@ data class TransactionEntity(
     val channel: String? = null,
     val reviewReason: String? = null,
     val candidateId: String? = null,
+    @androidx.room.ColumnInfo(defaultValue = "0") val userConfirmed: Boolean = false,
     val separateDecisions: String? = null,
     val coverage: String? = null,
     @androidx.room.ColumnInfo(defaultValue = "0") val dateOnly: Boolean = false,

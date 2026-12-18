@@ -56,6 +56,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -154,14 +155,15 @@ class MainViewModel @Inject constructor(
         LedgerTuple(transactions, rawEvents, budgets, rules, logs)
     }
 
+    private val reviewIndex = com.howmuch.app.domain.engine.DuplicateReviewIndex()
     val uiState: StateFlow<MainUiState> = combine(
         coreCollectionsFlow,
         ledgerCollectionsFlow,
         cycleOffsetFlow
     ) { core, ledger, offset ->
         val cycle = BudgetCycleCalculator.cycleForOffset(core.settings.budgetCycleStartDay, offset)
-        val stats = accountingEngine.computeCycleStats(cycle)
-        val progresses = accountingEngine.computeBudgetProgress(cycle)
+        val stats = accountingEngine.computeCycleStats(cycle, ledger.transactions)
+        val progresses = accountingEngine.computeBudgetProgress(cycle, stats)
         val txTagMap = ledger.tagRefsOrEmpty(core.tagRefs)
         val uncatCount = ledger.transactions.count {
             it.status == TransactionStatus.BOOKED &&
@@ -170,7 +172,7 @@ class MainViewModel @Inject constructor(
         }
         val reviewCount = ledger.transactions.count { it.status == TransactionStatus.PENDING_REVIEW }
         val suspects = withContext(Dispatchers.Default) {
-            DuplicateDetector.detectSuspects(ledger.transactions, core.settings.dismissedDuplicatePairs)
+            reviewIndex.update(ledger.transactions, core.settings.dismissedDuplicatePairs)
         }
 
         MainUiState(
@@ -191,7 +193,7 @@ class MainViewModel @Inject constructor(
             pendingReviewCount = reviewCount,
             duplicateSuspects = suspects
         )
-    }.combine(listenerDiagnostics.state) { state, diag -> state.copy(diagnostics = diag) }.stateIn(
+    }.flowOn(Dispatchers.Default).combine(listenerDiagnostics.state) { state, diag -> state.copy(diagnostics = diag) }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = MainUiState()
@@ -331,6 +333,7 @@ class MainViewModel @Inject constructor(
                 rawTitle
             }
             val updated = old.copy(
+                userConfirmed = true,
                 type = newType,
                 transferSubType = if (newType == TransactionType.TRANSFER) {
                     old.transferSubType ?: TransferSubType.GENERAL_TRANSFER
@@ -379,6 +382,7 @@ class MainViewModel @Inject constructor(
                 store.upsertTransaction(
                     tx.copy(
                         categoryId = categoryId,
+                        userConfirmed = true,
                         status = TransactionStatus.BOOKED,
                         updatedAt = now,
                         syncVersion = tx.syncVersion + 1
@@ -389,6 +393,16 @@ class MainViewModel @Inject constructor(
                 }
             }
             }
+        }
+    }
+
+    fun assignRefund(tx: TransactionEntity, originalId: String?) {
+        viewModelScope.launch {
+            val message = runCatching {
+                accountingEngine.assignRefund(tx.id, tx.syncVersion, originalId)
+                "已更新退款归属，账户余额不变"
+            }.getOrElse { "流水已更新或超出可退款余额，请核实" }
+            android.widget.Toast.makeText(appContext,message,android.widget.Toast.LENGTH_LONG).show()
         }
     }
 
@@ -418,15 +432,20 @@ class MainViewModel @Inject constructor(
 
     fun mergeTransactionsManually(primaryId: String, secondaryId: String) {
         viewModelScope.launch {
-            fusionEngine.mergeTransactionsManually(primaryId, secondaryId)
+            val feedback = runCatching {
+                val result = fusionEngine.mergeTransactionsManually(primaryId, secondaryId)
+                when (result?.status) {
+                    TransactionStatus.BOOKED -> "合并完成，已保留一笔入账"
+                    TransactionStatus.PENDING_REVIEW -> "凭据已合并，请核实账户及金额"
+                    else -> "未合并，请检查账户、订单冲突或关联退款"
+                }
+            }.getOrElse { "合并失败，已回滚。请刷新后重试" }
+            android.widget.Toast.makeText(appContext, feedback, android.widget.Toast.LENGTH_LONG).show()
         }
     }
 
-    fun mergeDuplicateGroup(group: DuplicateSuspectGroup) {
-        viewModelScope.launch {
-            fusionEngine.mergeTransactionsManually(group.primary.id, group.duplicate.id)
-        }
-    }
+    fun mergeDuplicateGroup(group: DuplicateSuspectGroup) =
+        mergeTransactionsManually(group.primary.id, group.duplicate.id)
 
     fun mergeAllHighConfidenceDuplicates() {
         viewModelScope.launch {
@@ -803,9 +822,23 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    suspend fun applyBillImport(preview: ReconciliationPreview, covered: Map<String, Boolean> = emptyMap()): Pair<Int, Int> =
+    suspend fun scanHistory(file: ReconciliationPreview?) = withContext(Dispatchers.IO) {
+        com.howmuch.app.domain.engine.HistoryRepair(store).scan(file)
+    }
+    suspend fun applyRepair(plan: com.howmuch.app.domain.engine.RepairPlan) = withContext(Dispatchers.IO) {
+        store.commitRepair(plan)
+    }
+    suspend fun undoRepair() = withContext(Dispatchers.IO) { store.undoRepair() }
+
+    suspend fun bindInstrument(offer: com.howmuch.app.domain.engine.BindingOffer, id: String,
+                               p: ReconciliationPreview) = withContext(Dispatchers.IO) {
+        billImportReconciler.bind(offer, id, p)
+    }
+
+    suspend fun applyBillImport(preview: ReconciliationPreview, covered: Map<String, Boolean> = emptyMap(),
+                                feeIncluded: Boolean? = null, progress: (Int) -> Unit = {}): Pair<Int, Int> =
         withContext(Dispatchers.IO) {
-            billImportReconciler.applyReconciliation(preview, localClassifier, importMissing = true, covered = covered)
+            billImportReconciler.applyReconciliation(preview, localClassifier, importMissing = true, covered = covered, feeIncluded = feeIncluded, progress = progress)
         }
 
     suspend fun exportEncryptedBackup(password: String?): ByteArray =

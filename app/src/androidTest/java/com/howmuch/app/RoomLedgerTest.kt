@@ -18,7 +18,7 @@ class RoomLedgerTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val name = "room-check-" + UUID.randomUUID() + ".db"
     private fun open() = Room.databaseBuilder(context, HowMuchDatabase::class.java, name)
-        .addMigrations(ledgerMigration, historyMigration, reviewMigration).build()
+        .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration).build()
     private suspend fun withDatabase(block: suspend (HowMuchDatabase) -> Unit) {
         val database = open()
         try { block(database) } finally { database.close() }
@@ -27,6 +27,32 @@ class RoomLedgerTest {
     private val event = ParsedEvent(DataSource.ALIPAY_NOTIFY,"synthetic",TransactionType.EXPENSE,
         originalAmountCents=2000,merchant="商户甲",cardLast4="4321",occurredAt=1768874400000L,
         confidence=100,rawTitle="",rawContent="",fingerprint="A",externalOrderNo="A1")
+
+    @Test fun repairSurvivesRestartAndProtectsLaterChanges() = runBlocking {
+        val card = com.howmuch.app.data.local.SeedData.ACC_CMB_DEBIT
+        val row = ImportedBillRow("微信账单",1700000000000L,TransactionType.EXPENSE,
+            700L,"M","","招商银行储蓄卡(8421)","ORDER-A","8421",rawDirection="支出")
+        withDatabase { db ->
+            val s = store(db)
+            val bills = BillImportReconciler(s,AccountingEngine(s))
+            val p = bills.preview(listOf(row))
+            bills.applyReconciliation(p,LocalRuleCategoryClassifier(s))
+            bills.bind(p.offers.single(),card,p)
+            s.commitRepair(HistoryRepair(s).scan())
+            assertEquals(-700L,s.getAccountById(card)!!.balanceCents)
+        }
+        withDatabase { db ->
+            val s = store(db)
+            s.undoRepair()
+            assertEquals(0L,s.getAccountById(card)!!.balanceCents)
+            assertEquals(TransactionStatus.PENDING_REVIEW,s.getAllTransactions().single().status)
+            s.commitRepair(HistoryRepair(s).scan())
+            val tx = s.getAllTransactions().single()
+            s.atomic { s.upsertTransaction(tx.copy(userNote="edited",syncVersion=tx.syncVersion+1)) }
+            assertTrue(runCatching { s.undoRepair() }.isFailure)
+            assertEquals("edited",s.getAllTransactions().single().userNote)
+        }
+    }
 
     @Test fun encryptedRotationAndTrialRestore() = runBlocking {
         val folder = java.io.File(context.noBackupFilesDir, name).apply { mkdirs() }

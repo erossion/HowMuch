@@ -142,6 +142,12 @@ interface TransactionDao {
     @Query("SELECT * FROM transactions")
     suspend fun getAllRaw(): List<TransactionEntity>
 
+    @Query("SELECT * FROM transactions WHERE occurredAt BETWEEN :start AND :end")
+    suspend fun importRange(start: Long, end: Long): List<TransactionEntity>
+
+    @Query("SELECT * FROM transactions WHERE externalOrderNo IN (:numbers)")
+    suspend fun withNumbers(numbers: List<String>): List<TransactionEntity>
+
     @Query("SELECT * FROM transactions WHERE id = :id AND deletedAt IS NULL LIMIT 1")
     suspend fun getById(id: String): TransactionEntity?
 

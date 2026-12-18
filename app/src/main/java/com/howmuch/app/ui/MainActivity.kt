@@ -416,6 +416,7 @@ private fun HowMuchMainShell(
                 )
             },
             onConfirmPending = { viewModel.confirmPendingTransaction(tx.id) },
+            onRefund = { original -> viewModel.assignRefund(tx,original) },
             onSame = { primary -> viewModel.mergeTransactionsManually(primary, tx.id) },
             onSplit = { viewModel.splitMergedTransaction(tx.id) },
             onDelete = { viewModel.deleteTransaction(tx.id) }
