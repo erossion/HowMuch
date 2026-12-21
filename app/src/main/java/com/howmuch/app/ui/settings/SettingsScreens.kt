@@ -830,8 +830,10 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
     var showAddRule by remember { mutableStateOf(false) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
     var bookingRawEvent by remember { mutableStateOf<RawEventEntity?>(null) }
+    var clearedLogs by remember { mutableStateOf(false) }
 
     val diag = state.diagnostics
+    val notifListenerGranted = isNotificationListenerEnabled(ctx)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -857,6 +859,7 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
                 if (state.rawEvents.isNotEmpty()) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = {
+                            clearedLogs = true
                             viewModel.clearUnlinkedRawEvents()
                             Toast.makeText(ctx, "已清理未入账普通通知日志（已记账流水快照保留）", Toast.LENGTH_SHORT).show()
                         }) { Text("清理未入账噪音") }
@@ -867,9 +870,15 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
         }
         if (state.rawEvents.isEmpty()) {
             item {
+                val emptyText = when {
+                    clearedLogs -> "已清理所选日志"
+                    !notifListenerGranted -> "尚未授权通知使用权，可到权限体检查看"
+                    !diag.notificationListenerConnected -> "监听尚未连接，可到权限体检尝试重新绑定"
+                    else -> "监听已连接，暂无可查看的记录"
+                }
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Text(
-                        "当前还没有收到过来自监听 App 的通知。请打开上方「全量抓包排查模式」或前往「权限体检」检查系统绑定与受限设置。",
+                        emptyText,
                         modifier = Modifier.padding(14.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1016,6 +1025,7 @@ private fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
             confirmButton = {
                 TextButton(
                     onClick = {
+                        clearedLogs = true
                         viewModel.clearAllRawEvents()
                         showClearAllConfirm = false
                         Toast.makeText(ctx, "已清空全部原始审计日志", Toast.LENGTH_SHORT).show()
@@ -1355,7 +1365,7 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
                     }
                 }
             }
-            val fees = p.lines.filter { it.problem == com.howmuch.app.domain.engine.FEE_REVIEW }
+            val fees = p.lines.filter { it.problemKind == com.howmuch.app.domain.model.ImportProblemKind.WITHDRAWAL_FEE }
             if (fees.isNotEmpty()) item {
                 Text("${fees.size} 笔提现含手续费，请核对同批账单口径。不同口径请暂缓。暂缓后可重选原文件补确认。")
                 listOf(null to "暂缓，保留待确认",true to "金额是总扣款，到账需减费用",false to "金额是净到账，另扣费用").forEach { (option,title) ->
@@ -1396,7 +1406,9 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
             for ((cutoff, rows) in p.lines.filter { it.cutoff != null && !it.replay }.groupBy { it.cutoff!! }) {
                 item {
                     val choice = covered[cutoff.id]
-                    val net = rows.filter { it.problem == null || it.problem == "当日先后未知" }
+                    val net = rows.filter {
+                        it.problemKind == null || it.problemKind == com.howmuch.app.domain.model.ImportProblemKind.SAME_DAY_ORDER_UNKNOWN
+                    }
                         .sumOf { if (it.row.type == TransactionType.EXPENSE) -it.row.amountCents else it.row.amountCents }
                     val gap = cutoff.unexplainedCents ?: cutoff.deltaCents
                     Text("${rows.first().account?.name} · 基准 ${AmountFormatter.formatDateTimeShort(cutoff.occurredAt)}")
@@ -1418,11 +1430,11 @@ private fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMana
                         Column(modifier = Modifier.weight(1f)) {
                             val label = when {
                                 decision.superseded.isNotEmpty() -> "银行入账 · 平台转待核"
-                                decision.replay && decision.problem == com.howmuch.app.domain.engine.FEE_REVIEW -> "已有提现 · 待核对手续费"
+                                decision.replay && decision.problemKind == com.howmuch.app.domain.model.ImportProblemKind.WITHDRAWAL_FEE -> "已有提现 · 待核对手续费"
                                 decision.replay -> "已导入，跳过"
                                 decision.matchedId != null -> "核对已有流水"
-                                decision.problem == "当日先后未知" && decision.cutoff?.id in covered.keys -> "按选择补录"
-                                decision.problem != null -> "待核对 · " + decision.problem
+                                decision.problemKind == com.howmuch.app.domain.model.ImportProblemKind.SAME_DAY_ORDER_UNKNOWN && decision.cutoff?.id in covered.keys -> "按选择补录"
+                                decision.problem != null -> "待核对 · " + com.howmuch.app.domain.model.ReviewReasonCodec.displayText(decision.problem).orEmpty()
                                 decision.cutoff != null && covered[decision.cutoff.id] != false -> "只补历史"
                                 else -> "新增入账"
                             }
@@ -1923,14 +1935,14 @@ private fun BackupExtensionsPage(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("预留接口 2：云端同步接口 (SyncProvider)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        "全表已内置 syncId(UUID) / updatedAt / deletedAt(软删除) / syncVersion 字段，随时可接入 WebDAV 或私有同步服务。",
+                        "当前支持加密备份。保存地址不会同步账本。本地写入与目录回读校验均不代表多设备同步。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedTextField(value = syncEndpoint, onValueChange = { syncEndpoint = it }, label = { Text("WebDAV / 自建同步地址（预留）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Button(onClick = {
                         viewModel.setCloudSyncEndpoint(syncEndpoint)
-                        Toast.makeText(ctx, "同步配置已记录（当前仍为纯本地离线运行）", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(ctx, "同步地址已保存（当前仅作记录，不会自动同步账本）", Toast.LENGTH_SHORT).show()
                     }) { Text("保存同步配置") }
                 }
             }

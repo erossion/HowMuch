@@ -335,4 +335,193 @@ class RoomLedgerTest {
             }
         } finally { context.deleteDatabase(name);dir.deleteRecursively() }
     }
+
+    @Test fun v5AndV6BackupRestoreAndCrossMonthSuspectRecall() = runBlocking {
+        val dir = java.io.File(context.noBackupFilesDir, name).apply { mkdirs() }
+        val v5DbName = "v5-$name"
+        val v6RestoreName = "v6-restore-$name"
+        val v6LiveName = "v6-live-$name"
+        val key = "synthetic-v5-v6-key"
+        val v5File = java.io.File(dir, "export-v5.hmenc")
+        val v6File = java.io.File(dir, "export-v6.hmenc")
+        val badUtf8File = java.io.File(dir, "bad-utf8.hmenc")
+        val truncatedFile = java.io.File(dir, "truncated.hmenc")
+        val baseTime = 1773540000000L
+
+        try {
+            // 1. Build a real v5 SQLite DB from 5.json and export HME2 v5
+            val v5SchemaText = InstrumentationRegistry.getInstrumentation().context.assets
+                .open("com.howmuch.app.data.local.HowMuchDatabase/5.json").bufferedReader().use { it.readText() }
+            val v5Entities = org.json.JSONObject(v5SchemaText).getJSONObject("database").getJSONArray("entities")
+            val helper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
+                androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+                    .name(v5DbName)
+                    .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(5) {
+                        override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                            for (i in 0 until v5Entities.length()) {
+                                val entity = v5Entities.getJSONObject(i)
+                                val table = entity.getString("tableName")
+                                fun sql(text: String) = db.execSQL(text.replace("\${TABLE_NAME}", table))
+                                sql(entity.getString("createSql"))
+                                val indexes = entity.optJSONArray("indices") ?: continue
+                                for (j in 0 until indexes.length()) sql(indexes.getJSONObject(j).getString("createSql"))
+                            }
+                        }
+                        override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                    })
+                    .build()
+            )
+            try {
+                val sql = helper.writableDatabase
+                sql.execSQL("""INSERT INTO accounts(id,name,type,institution,balanceCents,creditLimitCents,creditUsedCents,currency,isArchived,syncId,createdAt,updatedAt,syncVersion)
+                    VALUES ('D','Test','DEBIT_CARD','Test',97500,0,0,'CNY',0,'D',1,1,1)""")
+                sql.execSQL("""INSERT INTO categories(id,name,type,iconKey,colorHex,sortOrder,isSystem,isUncategorized,syncId,createdAt,updatedAt,syncVersion)
+                    VALUES ('C','Other','EXPENSE','other','#607D8B',1,1,0,'C',1,1,1)""")
+                sql.execSQL("""INSERT INTO transactions(id,ledgerId,type,status,title,originalAmountCents,originalCurrency,exchangeRate,baseAmountCents,accountId,categoryId,userNote,autoNote,confidence,occurredAt,reconciled,sourceCount,mergedSources,dateOnly,userConfirmed,evidence,syncId,createdAt,updatedAt,syncVersion)
+                    VALUES ('EXP','default','EXPENSE','BOOKED','EXP',2000,'CNY',1,2000,'D','C','','',100,$baseTime,0,1,'MANUAL',0,0,'[]','EXP',1,1,1)""")
+                sql.execSQL("""INSERT INTO transactions(id,ledgerId,type,status,title,originalAmountCents,originalCurrency,exchangeRate,baseAmountCents,accountId,userNote,autoNote,confidence,occurredAt,reconciled,sourceCount,mergedSources,dateOnly,userConfirmed,evidence,reviewReason,syncId,createdAt,updatedAt,syncVersion)
+                    VALUES ('TR','default','TRANSFER','BOOKED','TR',500,'CNY',1,500,'D','keep-v5','',100,${baseTime + 1000},0,1,'MANUAL',0,0,'[]','$LEGACY_TRANSFER_REVIEW','TR',2,2,1)""")
+                sql.execSQL("""INSERT INTO transactions(id,ledgerId,type,status,title,originalAmountCents,originalCurrency,exchangeRate,baseAmountCents,accountId,userNote,autoNote,confidence,occurredAt,reconciled,sourceCount,mergedSources,dateOnly,userConfirmed,evidence,reviewReason,syncId,createdAt,updatedAt,syncVersion)
+                    VALUES ('UNK','default','EXPENSE','PENDING_REVIEW','UNK',300,'CNY',1,300,'D','','',100,${baseTime + 2000},0,1,'MANUAL',0,0,'[]','$NEEDS_ACCOUNT','UNK',3,3,1)""")
+                sql.execSQL("INSERT INTO ledger_entries(transactionId,accountId,deltaCents,occurredAt,currency) VALUES ('EXP','D',-2000,$baseTime,'CNY')")
+                sql.execSQL("INSERT INTO ledger_entries(transactionId,accountId,deltaCents,occurredAt,currency) VALUES ('TR','D',-500,${baseTime + 1000},'CNY')")
+                PortableLedger.export(sql, v5File, key, version = 5)
+            } finally {
+                helper.close()
+                context.deleteDatabase(v5DbName)
+            }
+
+            // 2. Restore v5 backup into a fresh v6 database
+            val restoredFromV5 = Room.databaseBuilder(context, HowMuchDatabase::class.java, v6RestoreName)
+                .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration, timeMigration)
+                .addCallback(timelineCallback).build()
+            try {
+                val s = store(restoredFromV5)
+                DatabaseSeeder(restoredFromV5).ensureSeeded()
+                val provider = LocalEncryptedBackupProvider(s, kotlinx.serialization.json.Json { encodeDefaults = true })
+                val guard = com.howmuch.app.data.repository.RestoreGuard(context, provider, restoredFromV5)
+                val beforeFile = java.io.File(dir, "before-v5.hmenc")
+                assertTrue(v5File.inputStream().use { guard.restore(it, key, beforeFile) { true }.success })
+                assertEquals(97500L, s.getAccountById("D")!!.balanceCents)
+                assertEquals(-2000L, s.entries("EXP").single().deltaCents)
+                assertEquals(-500L, s.entries("TR").single().deltaCents)
+                assertTrue(s.getTransactionById("TR")!!.isLegacyTransferReview)
+                assertEquals("keep-v5", s.getTransactionById("TR")!!.userNote)
+                assertTrue(s.getTransactionById("UNK")!!.unknownAccount)
+                assertTrue(s.entries("UNK").isEmpty())
+            } finally {
+                restoredFromV5.close()
+                context.deleteDatabase(v6RestoreName)
+            }
+
+            // 3. v6 cross-month recall, bad backups, and schedule reminder reset on restore
+            val v6Db = Room.databaseBuilder(context, HowMuchDatabase::class.java, v6LiveName)
+                .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration, timeMigration)
+                .addCallback(timelineCallback).build()
+            try {
+                val s = store(v6Db)
+                DatabaseSeeder(v6Db).ensureSeeded()
+                val engine = AccountingEngine(s)
+                val dao = v6Db.timeline()
+                val editor = TimeEditor(s, dao, engine)
+                val acct = SeedData.ACC_CMB_DEBIT
+                val proofA = SourceEvidence("ALIPAY_NOTIFY", "ALIPAY", null, baseTime, 8800, "模拟商超", "4321", "支付宝")
+                val proofB = SourceEvidence("BILL_IMPORT", "CMB", null, baseTime + 120_000L, 8800, "模拟商超", "4321", null, dateOnly = true, rowKey = "v6-cmb")
+                val txA = TransactionEntity(
+                    id = "retime-a", type = TransactionType.EXPENSE, status = TransactionStatus.BOOKED,
+                    title = "模拟商超", merchant = "模拟商超", originalAmountCents = 8800, baseAmountCents = 8800,
+                    accountId = acct, occurredAt = baseTime, evidence = listOf(proofA)
+                )
+                val txB = TransactionEntity(
+                    id = "retime-b", type = TransactionType.EXPENSE, status = TransactionStatus.BOOKED,
+                    title = "招行消费", merchant = "模拟商超", originalAmountCents = 8800, baseAmountCents = 8800,
+                    accountId = acct, occurredAt = baseTime + 120_000L, dateOnly = true, evidence = listOf(proofB)
+                )
+                val pendingCoded = TransactionEntity(
+                    id = "coded-needs", type = TransactionType.EXPENSE, status = TransactionStatus.PENDING_REVIEW,
+                    reviewReason = ReviewReasonCodec.encode(ReviewReasonKind.NEEDS_ACCOUNT),
+                    title = "待定账户", originalAmountCents = 1500, baseAmountCents = 1500,
+                    accountId = acct, occurredAt = baseTime + 300_000L
+                )
+                val planTemplate = TransactionEntity(
+                    id = "plan-1", type = TransactionType.EXPENSE, status = TransactionStatus.PENDING_REVIEW,
+                    title = "模拟月付", originalAmountCents = 9900, baseAmountCents = 9900,
+                    accountId = acct, occurredAt = baseTime
+                )
+                val plan = Schedule(
+                    id = "plan-1", due = baseTime,
+                    draft = kotlinx.serialization.json.Json.encodeToString(TransactionEntity.serializer(), planTemplate),
+                    tags = "[]", closed = false, reminded = false
+                )
+                s.atomic {
+                    s.upsertTransaction(txA); engine.applyBalanceEffect(txA)
+                    s.upsertTransaction(txB); engine.applyBalanceEffect(txB)
+                    s.upsertTransaction(pendingCoded)
+                    dao.save(plan)
+                }
+                editor.apply(mapOf(txA to txA.bookTime().shift(-65, 0)))
+
+                val recalled = collectSuspectCandidates(dao)
+                val suspects = DuplicateDetector.detectSuspects(recalled)
+                assertTrue(suspects.any { setOf(it.primary.id, it.duplicate.id) == setOf("retime-a", "retime-b") && !it.highConfidence })
+
+                PortableLedger.export(v6Db.openHelper.readableDatabase, v6File, key, version = 6)
+
+                // Mutate live DB to verify failed restores leave it untouched
+                val marker = TransactionEntity(
+                    id = "marker-live", type = TransactionType.EXPENSE, status = TransactionStatus.PENDING_REVIEW,
+                    title = "live-marker", originalAmountCents = 100, baseAmountCents = 100,
+                    accountId = acct, occurredAt = baseTime + 500_000L
+                )
+                s.upsertTransaction(marker)
+
+                val provider = LocalEncryptedBackupProvider(s, kotlinx.serialization.json.Json { encodeDefaults = true })
+                val guard = com.howmuch.app.data.repository.RestoreGuard(context, provider, v6Db)
+                val beforeFile = java.io.File(dir, "before-v6.hmenc")
+
+                // (a) wrong password
+                assertFalse(v6File.inputStream().use { guard.restore(it, "wrong-password", beforeFile) { true }.success })
+                assertNotNull(s.getTransactionById("marker-live"))
+
+                // (b) truncated file
+                val allBytes = v6File.readBytes()
+                truncatedFile.writeBytes(allBytes.copyOf(allBytes.size / 2))
+                assertFalse(truncatedFile.inputStream().use { guard.restore(it, key, beforeFile) { true }.success })
+                assertNotNull(s.getTransactionById("marker-live"))
+
+                // (c) valid StreamEnvelope wrapping invalid UTF-8 string field
+                badUtf8File.outputStream().use { fos ->
+                    StreamEnvelope.write(fos, key) { out ->
+                        out.writeInt(6)
+                        out.writeLong(System.currentTimeMillis())
+                        out.writeLong(1L)
+                        out.writeLong(0L)
+                        val cols = PortableLedger.SCHEMA_V6.getValue("accounts")
+                        out.writeUTF("accounts")
+                        out.writeUTF(cols.joinToString(","))
+                        out.writeLong(1L)
+                        out.writeByte(android.database.Cursor.FIELD_TYPE_STRING)
+                        out.writeInt(2)
+                        out.write(byteArrayOf(0xFF.toByte(), 0xFE.toByte()))
+                    }
+                }
+                assertFalse(badUtf8File.inputStream().use { guard.restore(it, key, beforeFile) { true }.success })
+                assertNotNull(s.getTransactionById("marker-live"))
+
+                // Restore valid v6 backup and assert reminded = true
+                assertTrue(v6File.inputStream().use { guard.restore(it, key, beforeFile) { true }.success })
+                assertNull(s.getTransactionById("marker-live"))
+                assertTrue(s.getTransactionById("coded-needs")!!.unknownAccount)
+                assertTrue(dao.allPlans().single().reminded)
+            } finally {
+                v6Db.close()
+                context.deleteDatabase(v6LiveName)
+            }
+        } finally {
+            context.deleteDatabase(v5DbName)
+            context.deleteDatabase(v6RestoreName)
+            context.deleteDatabase(v6LiveName)
+            dir.deleteRecursively()
+        }
+    }
 }

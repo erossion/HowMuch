@@ -33,7 +33,7 @@ internal fun matchSource(incoming: ParsedEvent, accountId: String?, rows: List<T
     val candidates = rows.filter {
         it.type == incoming.direction && it.baseAmountCents > 0 &&
             it.originalCurrency == incoming.originalCurrency && !it.dateOnly &&
-            (accountId == null || accountId == it.accountId || it.reviewReason != null)
+            (accountId == null || accountId == it.accountId || it.hasReviewReason)
     }
     val sameNumber = candidates.filter { t -> p.order != null && t.evidence.any { it.platform == p.platform && it.order == p.order } }
     if (sameNumber.isNotEmpty()) {

@@ -23,6 +23,7 @@ data class BillDecision(
     val matchedId: String? = null,
     val candidate: String? = null,
     val problem: String? = null,
+    val problemKind: ImportProblemKind? = null,
     val cutoff: BalanceCalibrationLogEntity? = null,
     val replay: Boolean = false,
     val version: Long? = null,
@@ -111,12 +112,14 @@ class BillImportReconciler @Inject constructor(
                 val resumeFee = row.wechatTransfer() && row.business == "零钱提现" &&
                     (row.feeCents ?: 0) > 0 && account?.type == AccountType.DEBIT_CARD && wallet != null &&
                     replay.deletedAt == null && replay.status == TransactionStatus.PENDING_REVIEW &&
-                    (replay.reviewReason == FEE_REVIEW || replay.unknownAccount) &&
+                    (replay.isWithdrawalFeeReview || replay.unknownAccount) &&
                     replay.evidence.singleOrNull() == proof && !replay.userConfirmed && replay.syncVersion <= 2 &&
                     replay.userNote.isBlank() && replay.candidateId == null &&
                     (replay.unknownAccount || replay.accountId == wallet.id && replay.targetAccountId == account.id)
                 result[i] = if (resumeFee) current.copy(matchedId = replay.id, replay = true,
-                    problem = FEE_REVIEW, walletId = wallet?.id, version = replay.syncVersion)
+                    problem = ReviewReasonCodec.encode(ReviewReasonKind.WITHDRAWAL_FEE),
+                    problemKind = ImportProblemKind.WITHDRAWAL_FEE,
+                    walletId = wallet?.id, version = replay.syncVersion)
                 else current.copy(matchedId = replay.id, replay = true)
                 continue
             }
@@ -179,18 +182,22 @@ class BillImportReconciler @Inject constructor(
                 }
             val linked = if (anchor) possible.filter { it.status == TransactionStatus.BOOKED } else emptyList()
             val transfer = row.wechatTransfer() && account?.type == AccountType.DEBIT_CARD && wallet != null
-            val reason = when {
-                row.amountCents <= 0L -> "金额无效"
-                account == null -> NEEDS_ACCOUNT
-                duplicateNumber || possible.isNotEmpty() && !anchor -> "疑似重复或凭据冲突"
-                row.type == TransactionType.TRANSFER && !transfer -> "请选择转出和转入账户"
-                isWithdrawal && (row.feeCents ?: 0) > 0 -> FEE_REVIEW
-                cutoff != null && !row.hasTimeOfDay && DuplicateDetector.isSameChinaDay(cutoff.occurredAt,row.occurredAt) -> "当日先后未知"
+            val reasonPair: Pair<ImportProblemKind, ReviewReasonKind>? = when {
+                row.amountCents <= 0L -> ImportProblemKind.INVALID_AMOUNT to ReviewReasonKind.INVALID_AMOUNT
+                account == null -> ImportProblemKind.NEEDS_ACCOUNT to ReviewReasonKind.NEEDS_ACCOUNT
+                duplicateNumber || possible.isNotEmpty() && !anchor -> ImportProblemKind.DUPLICATE_OR_CONFLICT to ReviewReasonKind.SUSPECT_DUPLICATE_OR_CONFLICT
+                row.type == TransactionType.TRANSFER && !transfer -> ImportProblemKind.TRANSFER_ACCOUNTS_MISSING to ReviewReasonKind.TRANSFER_ACCOUNTS_MISSING
+                isWithdrawal && (row.feeCents ?: 0) > 0 -> ImportProblemKind.WITHDRAWAL_FEE to ReviewReasonKind.WITHDRAWAL_FEE
+                cutoff != null && !row.hasTimeOfDay && DuplicateDetector.isSameChinaDay(cutoff.occurredAt,row.occurredAt) -> ImportProblemKind.SAME_DAY_ORDER_UNKNOWN to ReviewReasonKind.SAME_DAY_ORDER_UNKNOWN
                 else -> null
             }
-            result[i] = current.copy(problem = reason, candidate = if (anchor) null else possible.singleOrNull()?.id,
+            result[i] = current.copy(
+                problem = reasonPair?.let { ReviewReasonCodec.encode(it.second) },
+                problemKind = reasonPair?.first,
+                candidate = if (anchor) null else possible.singleOrNull()?.id,
                 cutoff = cutoff, walletId = wallet?.id.takeIf { transfer }, superseded = linked.associate { it.id to it.syncVersion },
-                alternatives = if (anchor) emptyList() else possible.map { it.id }.sorted())
+                alternatives = if (anchor) emptyList() else possible.map { it.id }.sorted()
+            )
         }
         return ReconciliationPreview(result.requireNoNulls().toList(), digest, bindingOffers(rows,accounts))
     }
@@ -205,7 +212,7 @@ class BillImportReconciler @Inject constructor(
     ): Pair<Int, Int> = mutex.withLock {
         store.atomic {
             val fresh = preview(preview.lines.map { it.row }, preview.digest)
-            fun skip(line: BillDecision) = line.replay && (line.problem != FEE_REVIEW || feeIncluded == null)
+            fun skip(line: BillDecision) = line.replay && (line.problemKind != ImportProblemKind.WITHDRAWAL_FEE || feeIncluded == null)
             if (fresh.lines.all(::skip)) return@atomic 0 to 0
             require(fresh.lines == preview.lines) { "账本已变化，请重新预览" }
             var reconciled = 0
@@ -240,14 +247,17 @@ class BillImportReconciler @Inject constructor(
                     require(old.syncVersion == line.superseded[id])
                     postingEngine.applyBalanceEffect(old,true)
                     store.upsertTransaction(old.copy(status = TransactionStatus.PENDING_REVIEW,
-                        reviewReason = "疑似重复或凭据冲突", relatedTransactionId = null,
+                        reviewReason = ReviewReasonCodec.encode(ReviewReasonKind.SUSPECT_DUPLICATE_OR_CONFLICT), relatedTransactionId = null,
                         updatedAt = System.currentTimeMillis(), syncVersion = old.syncVersion+1))
                 }
                 val withdrawal = row.wechatTransfer() && row.business == "零钱提现" && line.walletId != null
                 val accountId = if (withdrawal) requireNotNull(line.walletId) else line.account?.id ?: fallback
                 val targetId = if (withdrawal) line.account?.id else line.walletId
                 val choice = line.cutoff?.let { covered[it.id] }
-                val problem = line.problem?.takeUnless { it == "当日先后未知" && choice != null || it == FEE_REVIEW && feeIncluded != null }
+                val problem = line.problem?.takeUnless {
+                    line.problemKind == ImportProblemKind.SAME_DAY_ORDER_UNKNOWN && choice != null ||
+                        line.problemKind == ImportProblemKind.WITHDRAWAL_FEE && feeIncluded != null
+                }
                 val fee = if (withdrawal && problem == null) row.feeCents ?: 0L else 0L
                 val net = if (feeIncluded == true) row.amountCents - fee else row.amountCents
                 require(net > 0 && fee >= 0) { "提现净额无效，请核对手续费" }

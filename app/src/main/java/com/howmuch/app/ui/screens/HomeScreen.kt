@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import com.howmuch.app.data.local.entity.TransactionEntity
 import com.howmuch.app.domain.engine.CreditCardCycleCalculator
 import com.howmuch.app.domain.engine.DuplicateSuspectGroup
+import com.howmuch.app.domain.engine.unknownAccount
 import com.howmuch.app.domain.model.AccountType
 import com.howmuch.app.domain.model.AmountFormatter
 import com.howmuch.app.domain.model.DashboardCardType
@@ -366,7 +367,7 @@ fun HomeScreen(
                         }
                     } else {
                         items(recent, key = { it.id }) { tx ->
-                            val accName = accountMap[tx.accountId]?.name ?: "账户"
+                            val accName = if (tx.unknownAccount) "账户待定" else accountMap[tx.accountId]?.name ?: "账户"
                             val targetName = tx.targetAccountId?.let { accountMap[it]?.name }
                             val catName = tx.categoryId?.let { categoryMap[it]?.name }
                             val tags = state.txTagMap[tx.id].orEmpty().mapNotNull { tagMap[it]?.name }

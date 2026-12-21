@@ -9,9 +9,13 @@ import com.howmuch.app.domain.model.AmountFormatter
 import com.howmuch.app.domain.model.DataSource
 import com.howmuch.app.domain.model.ParsedEvent
 import com.howmuch.app.domain.model.ReadableNoteFormatter
+import com.howmuch.app.domain.model.ReviewReasonCodec
+import com.howmuch.app.domain.model.ReviewReasonKind
 import com.howmuch.app.domain.model.TransactionStatus
 import com.howmuch.app.domain.model.TransactionType
 import com.howmuch.app.domain.model.TransferSubType
+import com.howmuch.app.domain.model.isMergeableDuplicateReview
+import com.howmuch.app.domain.model.isRepayPartiesReview
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
@@ -64,7 +68,7 @@ class DeduplicationFusionEngine @Inject constructor(
                 val other = candidates.filter { tx ->
                     val side = store.getAccountById(tx.accountId)
                     tx.transferSubType == TransferSubType.CREDIT_CARD_REPAY &&
-                        tx.status == TransactionStatus.PENDING_REVIEW && tx.reviewReason == "待核对还款双方" &&
+                        tx.status == TransactionStatus.PENDING_REVIEW && tx.isRepayPartiesReview &&
                         tx.accountId != account.id && side != null &&
                         setOf(side.type, account.type) == setOf(com.howmuch.app.domain.model.AccountType.DEBIT_CARD,
                             com.howmuch.app.domain.model.AccountType.CREDIT_CARD) &&
@@ -560,12 +564,12 @@ class DeduplicationFusionEngine @Inject constructor(
         } else null
 
         val reason = when {
-            verified == null -> "资金账户不明确，请选择实际账户"
-            parsed.transferSubType == TransferSubType.CREDIT_CARD_REPAY -> "待核对还款双方"
-            parsed.direction == TransactionType.TRANSFER && targetAcc == null -> "请选择转出和转入账户"
-            parsed.confidence < 70 || parsed.baseAmountCents <= 0 -> "请核实金额和方向"
-            parsed.originalCurrency != "CNY" -> "请核实实际结算额"
-            possible.isNotEmpty() -> "可能重复或金额不符，请核对来源"
+            verified == null -> ReviewReasonCodec.encode(ReviewReasonKind.NEEDS_ACCOUNT)
+            parsed.transferSubType == TransferSubType.CREDIT_CARD_REPAY -> ReviewReasonCodec.encode(ReviewReasonKind.REPAY_PARTIES)
+            parsed.direction == TransactionType.TRANSFER && targetAcc == null -> ReviewReasonCodec.encode(ReviewReasonKind.TRANSFER_ACCOUNTS_MISSING)
+            parsed.confidence < 70 || parsed.baseAmountCents <= 0 -> ReviewReasonCodec.encode(ReviewReasonKind.AMOUNT_OR_DIRECTION)
+            parsed.originalCurrency != "CNY" -> ReviewReasonCodec.encode(ReviewReasonKind.SETTLEMENT_AMOUNT)
+            possible.isNotEmpty() -> ReviewReasonCodec.encode(ReviewReasonKind.POSSIBLE_DUPLICATE_OR_MISMATCH)
             else -> null
         }
         val status = if (reason == null) TransactionStatus.BOOKED else TransactionStatus.PENDING_REVIEW
@@ -670,7 +674,7 @@ class DeduplicationFusionEngine @Inject constructor(
             externalOrderNo = first.order, channel = first.channel, syncVersion = tx.syncVersion + 1))
         tx.evidence.drop(1).map { proof ->
             val pending = tx.copy(id = UUID.randomUUID().toString(), syncId = UUID.randomUUID().toString(),
-                status = TransactionStatus.PENDING_REVIEW, reviewReason = "拆分来源，请核实是否独立记账",
+                status = TransactionStatus.PENDING_REVIEW, reviewReason = ReviewReasonCodec.encode(ReviewReasonKind.SPLIT_SOURCE),
                 occurredAt = proof.time, fundsAt=null,sourceAt=null,sourceDateOnly=null,dateOnly=proof.dateOnly, sourceCount = 1, mergedSources = proof.source, channel = proof.channel,
                 merchant = proof.merchant, externalOrderNo = proof.order, evidence = listOf(proof),
                 baseAmountCents = proof.amount, originalAmountCents = proof.amount, userNote = "",
@@ -716,7 +720,7 @@ class DeduplicationFusionEngine @Inject constructor(
         val funded = !primary.unknownAccount && store.getAccounts().any { it.id == primary.accountId }
         val ready = funded && listOf(primary,secondary).all {
             it.status == TransactionStatus.BOOKED || it.unknownAccount ||
-                it.reviewReason.orEmpty().contains("重复")
+                it.isMergeableDuplicateReview
         }
         if (primary.status == TransactionStatus.BOOKED && !ready) return@atomic null
         store.setTransactionTags(primary.id, (store.getTagIdsForTransaction(primary.id) + store.getTagIdsForTransaction(secondary.id)).distinct())
@@ -757,7 +761,7 @@ class DeduplicationFusionEngine @Inject constructor(
         val updatedPrimary = primary.copy(
             userConfirmed = ready,
             status = if (ready) TransactionStatus.BOOKED else TransactionStatus.PENDING_REVIEW,
-            reviewReason = if (ready) null else if (!funded) NEEDS_ACCOUNT else "请核对合并凭据",
+            reviewReason = if (ready) null else if (!funded) ReviewReasonCodec.encode(ReviewReasonKind.NEEDS_ACCOUNT) else ReviewReasonCodec.encode(ReviewReasonKind.MERGE_EVIDENCE),
             candidateId = null, relatedTransactionId = primary.relatedTransactionId ?: secondary.relatedTransactionId,
             dateOnly = primaryDateOnly && secondaryDateOnly,
             evidence = (primary.evidence + secondary.evidence).distinct(),

@@ -31,7 +31,8 @@ internal fun List<AccountEntity>.cardFor(last4: String?, hint: String, bank: Str
 }
 
 const val NEEDS_ACCOUNT = "资金账户不明确，请选择实际账户"
-val TransactionEntity.unknownAccount get() = status == TransactionStatus.PENDING_REVIEW && reviewReason == NEEDS_ACCOUNT
+val TransactionEntity.unknownAccount get() = status == TransactionStatus.PENDING_REVIEW &&
+    reviewParsed?.kind == ReviewReasonKind.NEEDS_ACCOUNT
 
 fun mergeBlock(a: TransactionEntity, b: TransactionEntity): String? = when {
     a.id == b.id || listOf(a,b).any { it.deletedAt != null || it.status == TransactionStatus.IGNORED } -> "流水已变动"
@@ -91,7 +92,7 @@ internal fun ImportedBillRow.wechatTransfer() = type == TransactionType.TRANSFER
 // Compare the bank leg, even when the wallet labels a bank credit as a refund.
 internal fun statementPair(bank: TransactionEntity, platform: TransactionEntity): Boolean {
     if (!bank.dateOnly || bank.userConfirmed || bank.status != TransactionStatus.BOOKED ||
-        platform.status != TransactionStatus.PENDING_REVIEW || platform.reviewReason != "疑似重复或凭据冲突" ||
+        platform.status != TransactionStatus.PENDING_REVIEW || !platform.isDuplicateConflictReview ||
         bank.evidence.singleOrNull()?.platform !in listOf("CMB","ICBC") ||
         platform.evidence.singleOrNull()?.platform !in listOf("WECHAT","ALIPAY") ||
         !DuplicateDetector.isSameChinaDay(bank.occurredAt,platform.occurredAt)) return false

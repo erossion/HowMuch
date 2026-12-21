@@ -9,6 +9,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -106,13 +107,14 @@ internal fun ManagedBackupPanel(
                     else -> "每日 · 仅本机"
                 }
                 Text(mode, color = MaterialTheme.colorScheme.primary)
-                Text("最近本机校验  ${date(state.lastLocal)}", style = MaterialTheme.typography.bodySmall)
-                if (state.external) Text("目录回读校验  ${date(state.lastExternal)}", style = MaterialTheme.typography.bodySmall)
+                Text("最近本机校验（本机已保存）  ${date(state.lastLocal)}", style = MaterialTheme.typography.bodySmall)
+                if (state.external) Text("外部目录已回读校验  ${date(state.lastExternal)}（网盘实际上传进度请在文件服务中确认）", style = MaterialTheme.typography.bodySmall)
+                Text("当前未启用多设备同步", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (state.changed && state.enabled) Text("有尚未备份的账本变更")
                 TextButton(onClick={ transfer { backups.monthly(!state.monthly); "月度保留设置已更新" } }) {
                     Text("每月保留一份，最近 12 个月 · "+if(state.monthly) "已开启" else "已关闭")
                 }
-                Text("自动备份同时为往年生成完整账本快照和修订版，长期保留。", style=MaterialTheme.typography.bodySmall)
+                Text("年度归档为完整账本快照与修订版，长期保留会累积占用空间；从任一副本恢复会替换全部年份。", style=MaterialTheme.typography.bodySmall)
                 if (state.message.isNotBlank()) Text(state.message)
                 if (state.enabled) Row {
                     TextButton(enabled = !busy, onClick = { transfer { backups.runScheduled() } }) { Text("立即备份") }
@@ -120,12 +122,16 @@ internal fun ManagedBackupPanel(
                 }
                 if (password.isBlank()) Text("在上方输入密码后可启用、重新设置或恢复。", style = MaterialTheme.typography.bodySmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(enabled = !busy && password.isNotBlank(), onClick = {
-                        external = false; setup = true
-                    }) { Text("仅本机") }
-                    OutlinedButton(enabled = !busy && password.isNotBlank(), onClick = {
-                        external = true; setup = true
-                    }) { Text("本机与目录") }
+                    OutlinedButton(
+                        modifier = Modifier.testTag("backup_mode_local"),
+                        enabled = !busy && password.isNotBlank(),
+                        onClick = { external = false; setup = true }
+                    ) { Text("仅本机") }
+                    OutlinedButton(
+                        modifier = Modifier.testTag("backup_mode_external"),
+                        enabled = !busy && password.isNotBlank(),
+                        onClick = { external = true; setup = true }
+                    ) { Text("本机与目录") }
                 }
                 TextButton(enabled=!busy && password.isNotBlank(),onClick={
                     val key=password
@@ -149,7 +155,7 @@ internal fun ManagedBackupPanel(
                     }
                 }
                 HorizontalDivider()
-                Text("本机存储", fontWeight = FontWeight.Bold)
+                Text("本机存储", modifier = Modifier.testTag("backup_storage_section"), fontWeight = FontWeight.Bold)
                 val values = listOf(
                     "数据库文件" to state.databaseBytes, "库内可复用空间" to state.reusableBytes,
                     "数据库辅助文件" to state.journalBytes, "缓存" to state.cacheBytes,

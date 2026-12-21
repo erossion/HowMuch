@@ -37,7 +37,9 @@ jobs:
           path: app/build/outputs/apk/beta/*.apk
           if-no-files-found: error
   install:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/feat/verify-2.1' || github.ref == 'refs/heads/main')
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/feat/') || github.ref == 'refs/heads/main'))
     needs: beta
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -67,7 +69,9 @@ jobs:
           path: device-results/
           if-no-files-found: warn
   room:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/feat/verify-2.1' || github.ref == 'refs/heads/main')
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/feat/') || github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -102,7 +106,7 @@ jobs:
                       failure = next(iter(case))
                       detail = (failure.get("message") or "") + " " + (failure.text or "")
                       print("::error::" + name + " " + detail.replace("\n", " ")[:420])
-          for name in ["hugeLedgerProtectionAndOldBackup","movedEvidenceUndoAndPlan","repairSurvivesRestartAndProtectsLaterChanges", "storagePageShowsUsageAndStartsDisabled", "encryptedRotationAndTrialRestore", "calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries"]:
+          for name in ["hugeLedgerProtectionAndOldBackup","movedEvidenceUndoAndPlan","repairSurvivesRestartAndProtectsLaterChanges", "storagePageShowsUsageAndStartsDisabled", "encryptedRotationAndTrialRestore", "calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries", "v5AndV6BackupRestoreAndCrossMonthSuspectRecall"]:
               if not cases.get(name):
                   raise RuntimeError("Missing or failing test " + name)
               print("::notice::Passed " + name)
@@ -250,6 +254,10 @@ jobs:
             echo '请下载 **app-release.apk**。安装前请将加密备份另存到应用外，并保管密码。正式版沿用原签名，可以直接覆盖升级。'
             echo
             echo 'Beta 和正式版使用独立账本。若从 Beta 切换，请先备份两个账本，恢复备份会替换目标账本。'
+            if [[ "$TAG" == v2.1.1 ]]; then
+              echo
+              echo '本版为 UI 改版前的底座加固版本：升级复核原因结构化编码（兼容旧中文数据）、修复保存冲突/校验失败时草稿丢失与提前反冲余额问题、增强改期跨月流水的疑似重复召回、冻结 HME2 v5/v6 备份表结构、补充备份/同步/空收件箱说明文案，并将 v2.1.0 纳入正式版连续升级验证链。'
+            fi
             if [[ "$TAG" == v2.1.0 ]]; then
               echo "新增补记与时间编辑、批量改时、计划账单、年度修订及大账本流式加密备份。新格式 HME2 需使用 2.1.0 或更高版本恢复。新版可读旧备份。"
             fi

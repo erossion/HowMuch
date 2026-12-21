@@ -86,7 +86,7 @@ class HistoryRepair(private val store: AccountingStore) {
             val after = tx.copy(type = if (wrong) TransactionType.EXPENSE else tx.type,
                 evidence = if (mergedUnknown) tx.evidence else listOf(proof), accountId = account.id,
                 status = if (review) TransactionStatus.PENDING_REVIEW else TransactionStatus.BOOKED,
-                reviewReason = if (review) "疑似重复或凭据冲突" else null,
+                reviewReason = if (review) ReviewReasonCodec.encode(ReviewReasonKind.SUSPECT_DUPLICATE_OR_CONFLICT) else null,
                 syncVersion = tx.syncVersion+1)
             val diff = after.postings().sumOf { it.deltaCents } - tx.postings().sumOf { it.deltaCents }
             if (cutoff != null) gaps[cutoff.id] = Math.subtractExact(gaps[cutoff.id] ?: 0L,diff)

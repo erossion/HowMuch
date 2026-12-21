@@ -64,6 +64,7 @@ object DuplicateDetector {
 
         val allCandidates = mutableListOf<CandidatePair>()
         val statementChoices = mutableMapOf<TransactionEntity,MutableList<TransactionEntity>>()
+        val pass1Keys = mutableSetOf<String>()
         val grouped = active.groupBy { it.baseAmountCents }
 
         for ((_, bucket) in grouped) {
@@ -91,6 +92,7 @@ object DuplicateDetector {
                     val pay = if (a.dateOnly) b else a
                     if (statementPair(bank,pay) && mergeBlock(bank,pay) == null) {
                         statementChoices.getOrPut(pay) { mutableListOf() }.add(bank)
+                        pass1Keys += key
                         continue
                     }
                     if (a.type != b.type || a.type == TransactionType.TRANSFER) continue
@@ -122,6 +124,7 @@ object DuplicateDetector {
                     if (match == null) continue
 
                     val (primary, duplicate) = choosePrimaryAndDuplicate(a, b, dateOnlyA, dateOnlyB)
+                    pass1Keys += key
                     allCandidates += CandidatePair(
                         group = DuplicateSuspectGroup(
                             pairKey = key,
@@ -134,6 +137,65 @@ object DuplicateDetector {
                                 }
                         ),
                         diffMs = diffMs
+                    )
+                }
+            }
+        }
+
+        // Pass 2: origin/proof-time sliding window for retimed transactions (always manual review, never statementPair).
+        val pass2Keys = mutableSetOf<String>()
+        val windowMs = 36 * 60 * 60_000L
+        for ((_, bucket) in grouped) {
+            if (bucket.size < 2) continue
+            val anchors = bucket.flatMap { tx ->
+                val timestamps = if (tx.sourceAt != null || tx.fundsAt != null) {
+                    buildSet {
+                        tx.sourceAt?.let(::add)
+                        tx.fundsAt?.let(::add)
+                        tx.evidence.forEach { add(it.time) }
+                    }
+                } else {
+                    buildSet {
+                        add(tx.occurredAt)
+                        tx.evidence.forEach { add(it.time) }
+                    }
+                }
+                timestamps.map { ts -> ts to tx }
+            }.sortedBy { it.first }
+            for (i in 0 until anchors.size - 1) {
+                val (tsA, a) = anchors[i]
+                for (j in i + 1 until anchors.size) {
+                    val (tsB, b) = anchors[j]
+                    if (tsB - tsA > windowMs) break
+                    if (a.id == b.id) continue
+                    val key = pairKeyFor(a.id, b.id)
+                    if (key in pass1Keys || key in pass2Keys || key in dismissedPairKeys) continue
+                    if (a.sourceAt == null && a.fundsAt == null && b.sourceAt == null && b.fundsAt == null) continue
+                    if (a.originalCurrency != b.originalCurrency) continue
+                    if (a.evidence.any { x -> b.evidence.any { y ->
+                        x.platform == y.platform && x.order != null && y.order != null && x.order != y.order
+                    } }) continue
+                    if (a.separateDecisions != null || b.separateDecisions != null) {
+                        val decision = decisionKey(a, b)
+                        if (decision in a.separateDecisions.orEmpty().split(",") ||
+                            decision in b.separateDecisions.orEmpty().split(",")) continue
+                    }
+                    if (a.relatedTransactionId == b.id || b.relatedTransactionId == a.id) continue
+                    if (a.type != b.type || a.type == TransactionType.TRANSFER) continue
+                    if (a.dateOnly && b.dateOnly && a.evidence.any { it.rowKey != null } && b.evidence.any { it.rowKey != null }) continue
+                    val dateOnlyA = isLikelyDateOnly(a)
+                    val dateOnlyB = isLikelyDateOnly(b)
+                    val (primary, duplicate) = choosePrimaryAndDuplicate(a, b, dateOnlyA, dateOnlyB)
+                    pass2Keys += key
+                    allCandidates += CandidatePair(
+                        group = DuplicateSuspectGroup(
+                            pairKey = key,
+                            primary = primary,
+                            duplicate = duplicate,
+                            reason = "原来源时间同额，改期后请人工复查",
+                            highConfidence = false
+                        ),
+                        diffMs = abs(tsB - tsA)
                     )
                 }
             }

@@ -25,6 +25,12 @@ interface TimelineDao {
     suspend fun refundRows():List<TransactionEntity>
     @Query("SELECT * FROM transactions t WHERE t.deletedAt IS NULL AND t.status<>'IGNORED' AND t.baseAmountCents>0 AND EXISTS(SELECT 1 FROM transactions b WHERE b.id<>t.id AND b.deletedAt IS NULL AND b.status<>'IGNORED' AND b.baseAmountCents=t.baseAmountCents AND b.occurredAt BETWEEN t.occurredAt-129600000 AND t.occurredAt+129600000)")
     suspend fun suspects():List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND status<>'IGNORED' AND baseAmountCents>0 AND (sourceAt IS NOT NULL OR fundsAt IS NOT NULL)")
+    suspend fun retimedSuspectSeeds():List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND status<>'IGNORED' AND baseAmountCents=:amount AND occurredAt BETWEEN :start AND :end")
+    suspend fun sameAmountInWindow(amount:Long,start:Long,end:Long):List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND status<>'IGNORED' AND baseAmountCents=:amount AND id IN (SELECT owner FROM proof_index WHERE stamp BETWEEN :start AND :end)")
+    suspend fun sameAmountByProof(amount:Long,start:Long,end:Long):List<TransactionEntity>
     @Query("SELECT * FROM transactions WHERE id IN (:ids) AND deletedAt IS NULL") suspend fun load(ids:List<String>):List<TransactionEntity>
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND occurredAt BETWEEN :start AND :end AND (occurredAt>:start OR rowid>:after) ORDER BY occurredAt,rowid LIMIT 400")
     suspend fun page(start:Long,end:Long,after:Long):List<TransactionEntity>
@@ -53,6 +59,27 @@ interface TimelineDao {
 
 internal val portableTables = listOf("accounts","categories","tags","transactions","transaction_tags",
     "budgets","parse_rules","merchant_category_rules","balance_calibration_logs","ledger_entries","schedules","time_changes")
+
+internal suspend fun collectSuspectCandidates(dao: TimelineDao): List<TransactionEntity> {
+    val windowMs = 36 * 60 * 60_000L
+    val result = LinkedHashMap<String, TransactionEntity>()
+    dao.suspects().forEach { result[it.id] = it }
+    for (seed in dao.retimedSuspectSeeds()) {
+        result[seed.id] = seed
+        val times = buildSet {
+            seed.sourceAt?.let(::add)
+            seed.fundsAt?.let(::add)
+            seed.evidence.forEach { add(it.time) }
+        }
+        for (ts in times) {
+            dao.sameAmountInWindow(seed.baseAmountCents, ts - windowMs, ts + windowMs)
+                .forEach { result[it.id] = it }
+            dao.sameAmountByProof(seed.baseAmountCents, ts - windowMs, ts + windowMs)
+                .forEach { result[it.id] = it }
+        }
+    }
+    return result.values.sortedBy { it.id }
+}
 
 internal fun rebuildProofs(sql:SupportSQLiteDatabase) {
     sql.execSQL("DELETE FROM proof_index")
