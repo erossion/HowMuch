@@ -62,6 +62,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import androidx.fragment.app.FragmentActivity
@@ -339,10 +340,12 @@ private fun HowMuchMainShell(
     }
 
     val listenerConnected = state.diagnostics.notificationListenerConnected
+    val hasUnresolvedCalibration = state.calibrationLogs.any { !it.resolved }
     val hasAttentionDot = state.duplicateSuspects.isNotEmpty() ||
         state.pendingReviewCount > 0 ||
         state.pendingUncategorizedCount > 0 ||
-        plans.isNotEmpty()
+        plans.isNotEmpty() ||
+        hasUnresolvedCalibration
 
     Scaffold(
         topBar = {
@@ -352,7 +355,13 @@ private fun HowMuchMainShell(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("HowMuch", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            text = "HowMuch",
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                         // Verifiable listener connection status only (notification modes live inside Settings).
                         Surface(
                             shape = RoundedCornerShape(999.dp),
@@ -381,29 +390,36 @@ private fun HowMuchMainShell(
                                         )
                                 )
                                 Text(
-                                    text = if (listenerConnected) "监听已连接" else "监听未连接",
+                                    text = if (listenerConnected) "监听中" else "未连接",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (listenerConnected) colorForTransactionType(TransactionType.INCOME)
-                                    else warningColor()
+                                    else warningColor(),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
                     }
                 },
                 actions = {
-                    IconButton(onClick = { viewModel.toggleHideAmounts() }) {
+                    IconButton(
+                        modifier = Modifier.size(40.dp),
+                        onClick = { viewModel.toggleHideAmounts() }
+                    ) {
                         Icon(
                             imageVector = if (state.hideAmounts) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                             contentDescription = if (state.hideAmounts) "显示金额" else "隐藏金额"
                         )
                     }
                     IconButton(
-                        modifier = Modifier.testTag("nav_plans"),
+                        modifier = Modifier.size(40.dp).testTag("nav_plans"),
                         onClick = {
                             if (state.duplicateSuspects.size == 1 &&
                                 state.pendingReviewCount == 0 &&
                                 state.pendingUncategorizedCount == 0 &&
-                                plans.isEmpty()
+                                plans.isEmpty() &&
+                                !hasUnresolvedCalibration
                             ) {
                                 activeDuplicateGroup = state.duplicateSuspects.first()
                             } else {
@@ -427,13 +443,13 @@ private fun HowMuchMainShell(
                         }
                     }
                     IconButton(
-                        modifier = Modifier.testTag("nav_undo"),
+                        modifier = Modifier.size(40.dp).testTag("nav_undo"),
                         onClick = { showUndoCenter = true }
                     ) {
                         Icon(Icons.Rounded.Undo, contentDescription = "最近操作与撤回")
                     }
                     IconButton(
-                        modifier = Modifier.testTag("nav_settings"),
+                        modifier = Modifier.size(40.dp).testTag("nav_settings"),
                         onClick = {
                             initialSettingsSubPage = null
                             showSettings = true

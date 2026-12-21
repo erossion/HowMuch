@@ -1,5 +1,6 @@
 package com.howmuch.app.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +30,7 @@ import androidx.compose.material.icons.rounded.MergeType
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -41,15 +44,13 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -57,6 +58,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,6 +77,7 @@ import com.howmuch.app.domain.engine.bookTime
 import com.howmuch.app.domain.engine.formatAccountLabel
 import com.howmuch.app.domain.engine.mergeBlock
 import com.howmuch.app.domain.engine.samePayment
+import com.howmuch.app.domain.engine.statementPair
 import com.howmuch.app.domain.engine.template
 import com.howmuch.app.domain.engine.unknownAccount
 import com.howmuch.app.domain.model.AmountFormatter
@@ -674,18 +677,29 @@ fun PendingCenterSheet(
     onBatchCategorize: (List<String>, String) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var activeTab by remember(initialTab) { mutableStateOf(initialTab) }
     val accountMap = remember(state.accounts) { state.accounts.associateBy { it.id } }
 
-    val pendingRows = remember(state.transactions) {
-        state.transactions.filter { it.status == TransactionStatus.PENDING_REVIEW && it.deletedAt == null }
+    var reviewLimit by remember { mutableIntStateOf(100) }
+    var uncatLimit by remember { mutableIntStateOf(100) }
+    val uncatIds = remember { listOf(SeedData.CAT_EXPENSE_UNCATEGORIZED, SeedData.CAT_INCOME_UNCATEGORIZED) }
+    val pendingRows by produceState<List<TransactionEntity>?>(
+        initialValue = null,
+        state.revision,
+        state.pendingReviewCount,
+        reviewLimit
+    ) {
+        value = vm.timeline.pendingReviewList(reviewLimit)
     }
-    val uncatRows = remember(state.transactions) {
-        state.transactions.filter {
-            it.status == TransactionStatus.BOOKED && it.deletedAt == null &&
-                it.categoryId in setOf(SeedData.CAT_EXPENSE_UNCATEGORIZED, SeedData.CAT_INCOME_UNCATEGORIZED)
-        }
+    val uncatRows by produceState<List<TransactionEntity>?>(
+        initialValue = null,
+        state.revision,
+        state.pendingUncategorizedCount,
+        uncatLimit
+    ) {
+        value = vm.timeline.unclassifiedList(uncatIds, uncatLimit)
     }
     val unresolvedLogs = remember(state.calibrationLogs) { state.calibrationLogs.filter { !it.resolved } }
 
@@ -705,7 +719,7 @@ fun PendingCenterSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text("待处理中心", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                     Text(
                         text = "各队列分别计数（同一笔可能同时待确认与疑似重复）",
@@ -724,16 +738,30 @@ fun PendingCenterSheet(
                 PendingCenterTab.UNCATEGORIZED to state.pendingUncategorizedCount,
                 PendingCenterTab.PLANS to (plans.size + unresolvedLogs.size)
             )
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                PendingCenterTab.entries.forEachIndexed { idx, tab ->
-                    SegmentedButton(
+            val tabLabels = mapOf(
+                PendingCenterTab.REVIEW to "待确认",
+                PendingCenterTab.DUPLICATES to "疑似重复",
+                PendingCenterTab.UNCATEGORIZED to "待分类",
+                PendingCenterTab.PLANS to "计划与差额"
+            )
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(PendingCenterTab.entries) { tab ->
+                    val cnt = counts[tab] ?: 0
+                    val base = tabLabels[tab] ?: tab.label
+                    FilterChip(
                         selected = activeTab == tab,
                         onClick = { activeTab = tab },
-                        shape = SegmentedButtonDefaults.itemShape(idx, PendingCenterTab.entries.size)
-                    ) {
-                        val cnt = counts[tab] ?: 0
-                        Text(if (cnt > 0) "${tab.label.take(2)}$cnt" else tab.label.take(2), maxLines = 1)
-                    }
+                        label = {
+                            Text(
+                                text = if (cnt > 0) "$base $cnt" else base,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    )
                 }
             }
 
@@ -745,10 +773,13 @@ fun PendingCenterSheet(
             ) {
                 when (activeTab) {
                     PendingCenterTab.REVIEW -> {
-                        if (pendingRows.isEmpty()) {
+                        val loaded = pendingRows
+                        if (loaded == null) {
+                            item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
+                        } else if (loaded.isEmpty()) {
                             item { EmptyQueueCard("全部历史待确认队列已清空") }
                         } else {
-                            items(pendingRows, key = { it.id }) { tx ->
+                            items(loaded, key = { it.id }) { tx ->
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -771,7 +802,7 @@ fun PendingCenterSheet(
                                         }
                                         val acctText = if (tx.unknownAccount) "资金账户待定" else accountMap[tx.accountId]?.let { formatAccountLabel(it) } ?: "未知账户"
                                         Text(
-                                            "$acctText · ${if (tx.dateOnly) "仅日期" else AmountFormatter.formatDateTimeShort(tx.occurredAt)}",
+                                            "$acctText · ${if (tx.dateOnly) AmountFormatter.formatDateOnly(tx.occurredAt) else AmountFormatter.formatDateTimeShort(tx.occurredAt)}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -799,14 +830,34 @@ fun PendingCenterSheet(
                                     }
                                 }
                             }
+                            if (loaded.size < state.pendingReviewCount) {
+                                item {
+                                    OutlinedButton(
+                                        onClick = { reviewLimit += 100 },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("加载更多（已显示 ${loaded.size} / 共 ${state.pendingReviewCount} 笔）")
+                                    }
+                                }
+                            }
                         }
                     }
 
                     PendingCenterTab.DUPLICATES -> {
-                        val safeHighCount = state.duplicateSuspects.count {
-                            it.highConfidence && it.alternatives.size <= 1 &&
-                                mergeBlock(it.primary, it.duplicate) == null &&
-                                !(it.primary.status == TransactionStatus.BOOKED && it.duplicate.status == TransactionStatus.BOOKED)
+                        val safeHighCount = run {
+                            val seenIds = mutableSetOf<String>()
+                            var count = 0
+                            for (it in state.duplicateSuspects) {
+                                if (!it.highConfidence || it.alternatives.size > 1) continue
+                                if (it.primary.id in seenIds || it.duplicate.id in seenIds) continue
+                                if (mergeBlock(it.primary, it.duplicate) != null) continue
+                                if (statementPair(it.primary, it.duplicate) || statementPair(it.duplicate, it.primary)) continue
+                                if (it.primary.status == TransactionStatus.BOOKED && it.duplicate.status == TransactionStatus.BOOKED) continue
+                                seenIds += it.primary.id
+                                seenIds += it.duplicate.id
+                                count++
+                            }
+                            count
                         }
                         if (safeHighCount > 0) {
                             item {
@@ -892,30 +943,59 @@ fun PendingCenterSheet(
                     }
 
                     PendingCenterTab.UNCATEGORIZED -> {
-                        if (uncatRows.isEmpty()) {
+                        val loaded = uncatRows
+                        if (loaded == null) {
+                            item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
+                        } else if (loaded.isEmpty()) {
                             item { EmptyQueueCard("已入账流水均已完成分类") }
                         } else {
-                            items(uncatRows, key = { it.id }) { tx ->
-                                val cats = state.categories.filter { it.type == tx.type && !it.isUncategorized }
+                            items(loaded, key = { it.id }) { tx ->
+                                val targetCatType = if (tx.type == TransactionType.INCOME) TransactionType.INCOME else TransactionType.EXPENSE
+                                val cats = state.categories.filter { it.type == targetCatType && !it.isUncategorized }
+                                val acctText = if (tx.unknownAccount) "资金账户待定" else accountMap[tx.accountId]?.let { formatAccountLabel(it) } ?: "未知账户"
+                                var expanded by remember(tx.id) { mutableStateOf(false) }
+                                val shownCats = if (expanded) cats else cats.take(6)
                                 Surface(
                                     shape = RoundedCornerShape(16.dp),
                                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onDismiss(); onOpenTransaction(tx) }
                                 ) {
                                     Column(
                                         modifier = Modifier.padding(14.dp),
                                         verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Row(
+                                            Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.Top
+                                        ) {
                                             Text(tx.title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                                            Spacer(Modifier.width(8.dp))
                                             Text(
                                                 AmountFormatter.formatSigned(tx.baseAmountCents, tx.type),
                                                 style = tabularNumberStyle(MaterialTheme.typography.titleSmall, bold = true),
                                                 color = colorForTransactionType(tx.type)
                                             )
                                         }
+                                        Row(
+                                            Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                "$acctText · ${if (tx.dateOnly) AmountFormatter.formatDateOnly(tx.occurredAt) else AmountFormatter.formatDateTimeShort(tx.occurredAt)}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TextButton(onClick = { onDismiss(); onOpenTransaction(tx) }) {
+                                                Text("详情")
+                                            }
+                                        }
                                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            cats.take(6).forEach { cat ->
+                                            shownCats.forEach { cat ->
                                                 val cColor = parseCategoryColor(cat.colorHex, colorForTransactionType(tx.type))
                                                 FilterChip(
                                                     selected = false,
@@ -931,7 +1011,23 @@ fun PendingCenterSheet(
                                                     label = { Text(cat.name) }
                                                 )
                                             }
+                                            if (cats.size > 6) {
+                                                AssistChip(
+                                                    onClick = { expanded = !expanded },
+                                                    label = { Text(if (expanded) "收起" else "展开全部 (${cats.size})") }
+                                                )
+                                            }
                                         }
+                                    }
+                                }
+                            }
+                            if (loaded.size < state.pendingUncategorizedCount) {
+                                item {
+                                    OutlinedButton(
+                                        onClick = { uncatLimit += 100 },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("加载更多（已显示 ${loaded.size} / 共 ${state.pendingUncategorizedCount} 笔）")
                                     }
                                 }
                             }
@@ -1005,7 +1101,12 @@ fun PendingCenterSheet(
                         val targetId = selectedAccId
                         pickAccountForTx = null
                         scope.launch {
-                            vm.confirmPendingWithAccount(tx.id, targetId)
+                            val ok = vm.confirmPendingWithAccount(tx.id, targetId)
+                            Toast.makeText(
+                                context,
+                                if (ok) "已选择账户并入账" else "入账失败，账本已变动请刷新核对",
+                                Toast.LENGTH_LONG
+                            ).show()
                         }
                     }
                 ) { Text("确认入账") }
@@ -1067,20 +1168,37 @@ private fun PlanPendingItem(vm: MainViewModel, state: MainUiState, plan: Schedul
             )
             if (matches == null) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             matches.orEmpty().forEach { row ->
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "${row.title} · ${row.bookTime().display()}",
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = { vm.resolve(plan, row) }) {
-                        Text(if (row.status == TransactionStatus.BOOKED) "关联已有" else "核对并入账")
+                val pair = state.duplicateSuspects.singleOrNull { group ->
+                    group.primary.id == row.id && group.alternatives.size <= 1 &&
+                        (group.duplicate.unknownAccount || draft.samePayment(group.duplicate)) &&
+                        mergeBlock(row, group.duplicate) == null
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "${row.title} · ${row.bookTime().display()}",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { vm.resolve(plan, row) }) {
+                            Text(if (row.status == TransactionStatus.BOOKED) "关联已有" else "核对并入账")
+                        }
+                        TextButton(onClick = { vm.resolve(plan, row, "reject") }) { Text("不匹配") }
                     }
-                    TextButton(onClick = { vm.resolve(plan, row, "reject") }) { Text("不匹配") }
+                    if (pair != null) {
+                        Text(
+                            "另一来源 · ${pair.duplicate.title} · ${pair.duplicate.bookTime().display()}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        TextButton(onClick = { vm.resolve(plan, row, companion = pair.duplicate) }) {
+                            Text("同一笔，合并并完成计划")
+                        }
+                    }
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {

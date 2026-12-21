@@ -519,8 +519,9 @@ class MainViewModel @Inject constructor(
                 val category = store.getCategoryById(categoryId)
                 for (id in txIds.distinct()) {
                     val tx = store.getTransactionById(id)
+                    val expectedCatType = if (tx?.type == TransactionType.INCOME) TransactionType.INCOME else TransactionType.EXPENSE
                     if (tx == null || tx.deletedAt != null || tx.status != TransactionStatus.BOOKED ||
-                        tx.type == TransactionType.TRANSFER || category == null || category.type != tx.type
+                        tx.type == TransactionType.TRANSFER || category == null || category.type != expectedCatType
                     ) {
                         skipped++
                         continue

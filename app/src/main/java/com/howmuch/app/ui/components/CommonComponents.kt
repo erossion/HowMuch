@@ -179,18 +179,25 @@ fun TransactionRowCard(
                 } else {
                     accountName
                 }
-                val catPart = if (tx.type == TransactionType.TRANSFER) {
-                    tx.transferSubType?.label ?: "内部转账"
-                } else {
-                    categoryName ?: category?.name ?: "待分类"
+                val showPendingUncatLabel = isUncat || (
+                    tx.type != TransactionType.TRANSFER &&
+                        (category?.isUncategorized == true ||
+                            tx.categoryId in setOf(SeedData.CAT_EXPENSE_UNCATEGORIZED, SeedData.CAT_INCOME_UNCATEGORIZED) ||
+                            (categoryName == null && category == null))
+                    )
+                val catPart = when {
+                    tx.type == TransactionType.TRANSFER -> tx.transferSubType?.label ?: "内部转账"
+                    showPendingUncatLabel -> ""
+                    else -> categoryName ?: category?.name.orEmpty()
                 }
+                val subtitleText = if (catPart.isNotBlank()) "$catPart · $flow" else flow
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "$catPart · $flow",
+                        text = subtitleText,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
