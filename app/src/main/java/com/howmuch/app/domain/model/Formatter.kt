@@ -54,6 +54,12 @@ object AmountFormatter {
         fmt.timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
         return fmt.format(Date(epochMs))
     }
+
+    fun formatDateOnly(epochMs: Long): String {
+        val fmt = SimpleDateFormat("MM-dd", Locale.CHINA)
+        fmt.timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        return fmt.format(Date(epochMs))
+    }
 }
 
 object ReadableNoteFormatter {

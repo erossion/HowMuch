@@ -53,7 +53,10 @@ data class AppSettings(
     val enabledDashboardCards: List<DashboardCardType> = listOf(
         DashboardCardType.MONTHLY_OVERVIEW,
         DashboardCardType.PENDING_ACTIONS,
-        DashboardCardType.RECENT_LEDGER
+        DashboardCardType.RECENT_LEDGER,
+        DashboardCardType.BUDGET_PROGRESS,
+        DashboardCardType.CREDIT_CARD_DUE,
+        DashboardCardType.NET_WORTH
     ),
     val llmEnabled: Boolean = false,
     val llmBaseUrl: String = "https://api.openai.com/v1",
@@ -137,7 +140,10 @@ class AppPreferencesRepository @Inject constructor(
             ?: listOf(
                 DashboardCardType.MONTHLY_OVERVIEW,
                 DashboardCardType.PENDING_ACTIONS,
-                DashboardCardType.RECENT_LEDGER
+                DashboardCardType.RECENT_LEDGER,
+                DashboardCardType.BUDGET_PROGRESS,
+                DashboardCardType.CREDIT_CARD_DUE,
+                DashboardCardType.NET_WORTH
             )
 
         val customPkgs = prefs[Keys.CUSTOM_MONITORED_PACKAGES]
