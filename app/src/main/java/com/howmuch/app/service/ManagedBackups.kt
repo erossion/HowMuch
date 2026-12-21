@@ -131,7 +131,10 @@ class ManagedBackups @Inject constructor(
     internal fun archives(file:File,rev:Long,directory:Uri?,annualOnly:Boolean=false,now:LocalDate=LocalDate.now(ZoneId.of("Asia/Shanghai"))):Boolean {
         val sql = db.openHelper.readableDatabase
         var ok = true
-        fun saveAs(label:String, bucket:String, keep:Int) {
+        // A file provider can round modification times or return ties. The month
+        // in the managed filename is the calendar period we promised to keep.
+        fun monthlyCopies() = copies().filter { it.name.startsWith("month-") }.sortedByDescending { it.name }
+        fun saveAs(label:String) {
             check(daily.usableSpace>file.length()+4194304L)
             val next = File(daily,"$label-${System.currentTimeMillis()}-${UUID.randomUUID()}.hmenc")
             val part = File(daily,next.name+".partial")
@@ -141,12 +144,12 @@ class ManagedBackups @Inject constructor(
                 if(annualOnly) check(prefs.edit().putBoolean("private-"+next.name,true).commit())
                 check(part.renameTo(next))
 
-                if(keep!=Int.MAX_VALUE) copies().filter { it.name.startsWith(bucket+"-") }.drop(keep).forEach { it.delete() }
             } finally { part.delete() }
         }
         val month = YearMonth.from(now).toString()
         if(!annualOnly && prefs.getBoolean("monthly",false) && prefs.getString("month","")!=month) {
-            saveAs("month-$month","month",12)
+            if (monthlyCopies().none { it.name.startsWith("month-$month-") }) saveAs("month-$month")
+            monthlyCopies().drop(12).forEach { it.delete() }
             prefs.edit().putString("month",month).apply()
         }
         sql.query("SELECT year,rev FROM year_stamp WHERE year<'${now.year}'").use { c ->
@@ -156,16 +159,15 @@ class ManagedBackups @Inject constructor(
                 val key = "year-$year"
                 if(version>rev || version<=prefs.getLong(key,-1) || (annualOnly && version<=prefs.getLong("local-$key",-1))) continue
                 val number = daily.listFiles().orEmpty().count { it.name.startsWith("$key-R") && it.name.endsWith(".hmenc") }
-                saveAs("$key-R$number","year",Int.MAX_VALUE)
+                saveAs("$key-R$number")
                 if(!annualOnly) prefs.edit().putLong(key,version).apply() else prefs.edit().putLong("local-$key",version).apply()
             }
         }
         if(directory!=null) {
             val folder=digestOf(directory.toString().toByteArray())
-            val local=copies()
-            val months=local.filter { it.name.startsWith("month-") }.take(12)
-            val years=local.filter { it.name.startsWith("year-") }
-            for(item in (months+years).sortedBy { it.lastModified() }) {
+            val months=monthlyCopies().take(12).asReversed()
+            val years=copies().filter { it.name.startsWith("year-") }
+            for(item in months+years) {
                 if(prefs.getBoolean("private-"+item.name,false)) continue
                 val marker="mirrored-$folder-"+item.name
                 if(!prefs.getBoolean(marker,false)) {

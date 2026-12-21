@@ -112,11 +112,18 @@ class RoomLedgerTest {
                 val source=java.io.File(folder,"verified.hmenc")
                 val stamp=PortableLedger.export(sql,source,key)
                 jobs.monthly(true)
-                for(i in 0..12) jobs.archives(source,stamp.rev,null,now=java.time.LocalDate.of(2029,1,1).plusMonths(i.toLong()))
+                val startMonth = java.time.LocalDate.of(2029,1,1)
+                for (i in 0L..11L) jobs.archives(source,stamp.rev,null,now=startMonth.plusMonths(i))
+                // Simulate January being copied last, with all other file times tied.
+                jobs.info().copies.filter { it.name.startsWith("month-") }.forEach {
+                    assertTrue(it.setLastModified(if (it.name.startsWith("month-2029-01")) 1900000000000L else 1700000000000L))
+                }
+                for (i in listOf(12L, 11L, 12L)) jobs.archives(source,stamp.rev,null,now=startMonth.plusMonths(i))
                 val firstYear=jobs.info().copies.first { it.name.startsWith("year-2026-R") }
                 val months=jobs.info().copies.filter { it.name.startsWith("month-") }
                 assertEquals(12,months.size)
-                assertFalse(months.any { it.name.startsWith("month-2029-01") })
+                assertEquals((1L..12L).map { startMonth.plusMonths(it).toString().take(7) }.toSet(),
+                    months.map { it.name.removePrefix("month-").take(7) }.toSet())
                 val tx=live.getAllTransactions().single()
                 live.upsertTransaction(tx.copy(title="changed once"))
                 live.upsertTransaction(tx.copy(title="changed twice"))

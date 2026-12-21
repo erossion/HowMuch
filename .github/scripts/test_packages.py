@@ -69,7 +69,7 @@ def launch(package):
     require(shell("pidof", package), f"App exited: {package}")
 
 
-def ui(label, package, expected):
+def ui(label, package, expected, *, exact_node=None):
     last = ""
     for _ in range(6):
         try:
@@ -81,14 +81,15 @@ def ui(label, package, expected):
         nodes = [n for n in root.iter("node") if n.get("package") == package]
         last = " | ".join(n.get("text", "") for n in nodes if n.get("text"))
         ET.ElementTree(root).write(REPORTS / f"{label}.xml", encoding="utf-8")
-        if all(token in last for token in expected):
+        if all(token in last for token in expected) and (
+                exact_node is None or any(n.get("text") == exact_node for n in nodes)):
             return nodes
         time.sleep(1)
     raise RuntimeError(f"{label} missing {expected} in {last[:220]}")
 
 
 def ledger(label, expected, package=BETA):
-    nodes = ui(label + "-home", package, ["流水"])
+    nodes = ui(label + "-home", package, ["流水"], exact_node="流水")
     tab = next(n for n in nodes if n.get("text") == "流水")
     x1, y1, x2, y2 = map(int, re.findall(r"\d+", tab.get("bounds")))
     shell("input", "tap", (x1+x2)//2, (y1+y2)//2)
