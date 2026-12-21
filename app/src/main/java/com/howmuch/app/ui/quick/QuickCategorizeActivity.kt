@@ -57,6 +57,7 @@ import com.howmuch.app.domain.model.AmountFormatter
 import com.howmuch.app.domain.model.TransactionStatus
 import com.howmuch.app.domain.model.TransactionType
 import com.howmuch.app.domain.model.TransferSubType
+import com.howmuch.app.domain.model.hasReviewReason
 import com.howmuch.app.service.NotificationHubManager
 import com.howmuch.app.ui.security.AppLockManager
 import com.howmuch.app.ui.security.BiometricHelper
@@ -390,7 +391,7 @@ private fun QuickCategorizeHost(
                 OutlinedButton(onClick = onDone) { Text("取消") }
                 Spacer(Modifier.width(12.dp))
                 Button(
-                    enabled = enteredCents > 0L && selectedType != TransactionType.TRANSFER && currentTx.reviewReason == null,
+                    enabled = enteredCents > 0L && selectedType != TransactionType.TRANSFER && !currentTx.hasReviewReason,
                     onClick = {
                         scope.launch {
                             store.atomic {
@@ -400,7 +401,7 @@ private fun QuickCategorizeHost(
                                 accountingEngine.applyBalanceEffect(old, reverse = true)
                             }
                             val finalTitle = if (isZeroPlaceholder) {
-                                old.title.removePrefix("待补金额 · ").trim().ifBlank { old.title }
+                                com.howmuch.app.domain.model.ReviewReasonCodec.stripPendingAmountPrefix(old.title, old.title)
                             } else {
                                 old.title
                             }

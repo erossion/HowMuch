@@ -12,8 +12,11 @@ import com.howmuch.app.domain.model.AmountFormatter
 import com.howmuch.app.domain.model.DataSource
 import com.howmuch.app.domain.model.ParsedEvent
 import com.howmuch.app.domain.model.ReadableNoteFormatter
+import com.howmuch.app.domain.model.ReviewReasonCodec
+import com.howmuch.app.domain.model.ReviewReasonKind
 import com.howmuch.app.domain.model.TransactionStatus
 import com.howmuch.app.domain.model.TransactionType
+import com.howmuch.app.domain.model.hasReviewReason
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -231,7 +234,7 @@ class AccountingEngine @Inject constructor(
         )
         val remainder = (refundTx.baseAmountCents - (best.baseAmountCents-already)).coerceAtLeast(0)
         val updatedRefund = refundTx.copy(
-            reviewReason = if (remainder > 0) "退款超出可抵扣额 " + AmountFormatter.formatCentsPlain(remainder) + "，请核对原单" else null,
+            reviewReason = if (remainder > 0) ReviewReasonCodec.encode(ReviewReasonKind.REFUND_EXCEEDS_DEDUCTIBLE, remainder) else null,
             relatedTransactionId = best.id,
             categoryId = best.categoryId,
             autoNote = if (refundTx.autoNote.isBlank()) offsetNote else "${refundTx.autoNote} | $offsetNote",
@@ -409,7 +412,7 @@ class AccountingEngine @Inject constructor(
     suspend fun changeTransactionStatus(txId: String, newStatus: TransactionStatus) = store.atomic {
         val existing = store.getTransactionById(txId)?.takeIf { it.deletedAt == null } ?: return@atomic
         if (existing.status == newStatus) return@atomic
-        if (newStatus == TransactionStatus.BOOKED && (existing.reviewReason != null ||
+        if (newStatus == TransactionStatus.BOOKED && (existing.hasReviewReason ||
             existing.baseAmountCents <= 0 || (existing.type == TransactionType.TRANSFER &&
             (existing.targetAccountId == null || existing.targetAccountId == existing.accountId)))) return@atomic
         if (existing.status == TransactionStatus.BOOKED) {

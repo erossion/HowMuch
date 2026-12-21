@@ -43,6 +43,7 @@ import com.howmuch.app.domain.model.RawEventInput
 import com.howmuch.app.domain.model.TransactionStatus
 import com.howmuch.app.domain.model.TransactionType
 import com.howmuch.app.domain.model.TransferSubType
+import com.howmuch.app.domain.model.hasReviewReason
 import com.howmuch.app.service.KeepAliveForegroundService
 import com.howmuch.app.service.ListenerDiagnosticState
 import com.howmuch.app.service.ListenerDiagnostics
@@ -228,7 +229,7 @@ class MainViewModel @Inject constructor(
                         return@atomic
                     }
                     if(row.status!=TransactionStatus.BOOKED) {
-                        require(row.candidateId==null && row.reviewReason==null) { "请先在流水页核对重复、金额和资金账户" }
+                        require(row.candidateId==null && !row.hasReviewReason) { "请先在流水页核对重复、金额和资金账户" }
                         accountingEngine.confirmIndependent(row.id,row.accountId,row.targetAccountId)
                     }
                     plan.copy(linked=row.id,closed=true)
@@ -292,7 +293,7 @@ class MainViewModel @Inject constructor(
         val uncatCount = timeline.unclassified(listOf(SeedData.CAT_EXPENSE_UNCATEGORIZED,SeedData.CAT_INCOME_UNCATEGORIZED))
         val reviewCount = ledger.pending
         val suspects = withContext(Dispatchers.Default) {
-            reviewIndex.update(timeline.suspects(), core.settings.dismissedDuplicatePairs)
+            reviewIndex.update(com.howmuch.app.data.local.collectSuspectCandidates(timeline), core.settings.dismissedDuplicatePairs)
         }
 
         MainUiState(
@@ -430,7 +431,7 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun updateTransactionDetails(
+    suspend fun updateTransactionDetails(
         txId: String,
         newType: TransactionType,
         newTitle: String,
@@ -441,83 +442,31 @@ class MainViewModel @Inject constructor(
         newTagIds: List<String>,
         learnMerchant: Boolean,
         expectedVersion: Long,
-        newAmountCents: Long? = null,time:BookTime?=null
-    ) {
-        feedback {
-            store.atomic {
-            val old = store.getTransactionById(txId) ?: return@atomic
-            if (old.syncVersion != expectedVersion || old.deletedAt != null || newAccountId.isBlank()) {
-                android.widget.Toast.makeText(appContext, "流水已更新，请重新打开核对", android.widget.Toast.LENGTH_LONG).show()
-                return@atomic
-            }
-            if (newType == TransactionType.TRANSFER && (newTargetAccountId.isNullOrBlank() || newTargetAccountId == newAccountId)) return@atomic
-            if (old.status == TransactionStatus.BOOKED) {
-                accountingEngine.applyBalanceEffect(old, reverse = true)
-            }
-            val filledAmount = newAmountCents?.takeIf { it > 0L }
-            val resolvedBase = filledAmount ?: old.baseAmountCents
-            val resolvedOriginal = filledAmount ?: old.originalAmountCents
-            val rawTitle = newTitle.trim().ifBlank { old.title }
-            val strippedTitle = if (filledAmount != null && rawTitle.startsWith("待补金额 · ")) {
-                rawTitle.removePrefix("待补金额 · ").trim().ifBlank { "微信交易" }
-            } else {
-                rawTitle
-            }
-            val timed=old.retime(time?:old.bookTime())
-            if(timed!=old) {
-                editor.checkLinks(timed,emptyMap())
-                require(timed.categoryId!=SeedData.CAT_EXPENSE_FEE || timed.relatedTransactionId==null) { "请在关联转账中调整" }
-                if(timed.type==TransactionType.TRANSFER) for(fee in store.getRelatedTransactions(timed.id)) {
-                    if(fee.categoryId!=SeedData.CAT_EXPENSE_FEE) continue
-                    val next=fee.retime(timed.bookTime()).copy(updatedAt=System.currentTimeMillis(),syncVersion=fee.syncVersion+1)
-                    if(next.postings()!=fee.postings()) {
-                        accountingEngine.applyBalanceEffect(fee,true)
-                        accountingEngine.applyBalanceEffect(next)
-                    }
-                    store.upsertTransaction(next)
-                }
-                require(timed.fundsAt!=null || !timed.dateOnly || store.getCalibrationLogs().none {
-                    it.accountId in listOf(newAccountId,newTargetAccountId) && it.occurredAt.ledgerDate()==timed.occurredAt.ledgerDate()
-                }) { "当天有校准，请选实际时分" }
-            }
-            val updated = timed.copy(
-                userConfirmed = true,
-                type = newType,
-                transferSubType = if (newType == TransactionType.TRANSFER) {
-                    old.transferSubType ?: TransferSubType.GENERAL_TRANSFER
-                } else null,
-                status = TransactionStatus.BOOKED,
-                reviewReason = null,
-                candidateId = null,
-                relatedTransactionId = old.relatedTransactionId.takeIf { newType == old.type && newAccountId == old.accountId },
-                title = strippedTitle,
-                originalAmountCents = resolvedOriginal,
-                baseAmountCents = resolvedBase,
-                confidence = if (filledAmount != null) 100 else old.confidence,
-                accountId = newAccountId,
-                targetAccountId = if (newType == TransactionType.TRANSFER) newTargetAccountId else null,
-                categoryId = if (newType == TransactionType.TRANSFER) null else newCategoryId,
-                userNote = newUserNote.trim(),
-                updatedAt = System.currentTimeMillis(),
-                syncVersion = old.syncVersion + 1
-            )
-            val other = old.candidateId?.let { store.getTransactionById(it) }
-            val decided = if (other == null) updated else DuplicateDetector.keepBoth(updated,other)
-            store.upsertTransaction(decided)
-            accountingEngine.applyBalanceEffect(decided, reverse = false)
-            if (decided.type == TransactionType.REFUND && decided.relatedTransactionId == null) {
-                accountingEngine.findAndLinkRefundTarget(decided)
-            }
-            store.setTransactionTags(updated.id, newTagIds)
-            if (old.status == TransactionStatus.PENDING_REVIEW) {
-                notificationHubManager.cancelTransactionNotification(updated.id)
-            }
-            if (learnMerchant && !updated.merchant.isNullOrBlank() && newCategoryId != null && newType != TransactionType.TRANSFER) {
-                localClassifier.learnMerchantMapping(updated.merchant, newType, newCategoryId)
-            }
-            }
-            ""
+        newAmountCents: Long? = null,
+        time: BookTime? = null
+    ): TransactionSaveResult {
+        val result = executeSafeTransactionSave(
+            store = store,
+            accountingEngine = accountingEngine,
+            txId = txId,
+            newType = newType,
+            newTitle = newTitle,
+            newCategoryId = newCategoryId,
+            newAccountId = newAccountId,
+            newTargetAccountId = newTargetAccountId,
+            newUserNote = newUserNote,
+            newTagIds = newTagIds,
+            learnMerchant = learnMerchant,
+            expectedVersion = expectedVersion,
+            newAmountCents = newAmountCents,
+            time = time,
+            checkLinks = { timed -> editor.checkLinks(timed, emptyMap()) },
+            onLearnMerchant = { merchant, type, catId -> localClassifier.learnMerchantMapping(merchant, type, catId) }
+        )
+        if (result is TransactionSaveResult.Success && result.wasPending) {
+            notificationHubManager.cancelTransactionNotification(result.updated.id)
         }
+        return result
     }
 
     fun batchCategorize(txIds: List<String>, categoryId: String, learnMerchants: Boolean = false) {
@@ -626,17 +575,17 @@ class MainViewModel @Inject constructor(
         store.getRawEventsForTransaction(txId)
 
     fun upsertAccount(account: AccountEntity) {
-        viewModelScope.launch {
+        feedback {
             store.atomic {
-            val current = store.getAccountById(account.id)
-            if (current != null && current.syncVersion != account.syncVersion) {
-                android.widget.Toast.makeText(appContext, "账户已变动，请重新打开核对", android.widget.Toast.LENGTH_LONG).show()
-                return@atomic
-            }
-            if (current != null && current.balanceCents != account.balanceCents) {
-                accountingEngine.calibrateBalance(account.id, account.balanceCents, DataSource.MANUAL, null, System.currentTimeMillis())
-            }
-            store.upsertAccount(account.copy(updatedAt = System.currentTimeMillis(), syncVersion = account.syncVersion + 1))
+                val current = store.getAccountById(account.id)
+                if (current != null && current.syncVersion != account.syncVersion) {
+                    return@atomic "账户已变动，请重新打开核对"
+                }
+                if (current != null && current.balanceCents != account.balanceCents) {
+                    accountingEngine.calibrateBalance(account.id, account.balanceCents, DataSource.MANUAL, null, System.currentTimeMillis())
+                }
+                store.upsertAccount(account.copy(updatedAt = System.currentTimeMillis(), syncVersion = account.syncVersion + 1))
+                ""
             }
         }
     }

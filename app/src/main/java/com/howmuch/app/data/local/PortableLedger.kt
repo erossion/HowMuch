@@ -19,16 +19,73 @@ private const val FIELD_LIMIT = 1024 * 1024
 
 /** No schema, SQL identifiers or statement text are taken from the file. */
 internal object PortableLedger {
-    private fun tables(version:Int) = when(version) {
-        5 -> portableTables.dropLast(2)
-        6 -> portableTables
+    internal val SCHEMA_V5: Map<String, List<String>> = linkedMapOf(
+        "accounts" to listOf(
+            "balanceCents", "billingDay", "cardLast4", "createdAt", "creditLimitCents",
+            "creditUsedCents", "currency", "deletedAt", "id", "institution", "isArchived",
+            "name", "repaymentDay", "syncId", "syncVersion", "type", "updatedAt"
+        ),
+        "categories" to listOf(
+            "colorHex", "createdAt", "deletedAt", "iconKey", "id", "isSystem",
+            "isUncategorized", "name", "sortOrder", "syncId", "syncVersion", "type", "updatedAt"
+        ),
+        "tags" to listOf(
+            "colorHex", "createdAt", "deletedAt", "id", "name", "syncId", "syncVersion", "updatedAt"
+        ),
+        "transactions" to listOf(
+            "accountId", "autoNote", "baseAmountCents", "candidateId", "categoryId", "channel",
+            "confidence", "coverage", "createdAt", "dateOnly", "deletedAt", "evidence",
+            "exchangeRate", "externalOrderNo", "id", "ledgerId", "merchant", "mergedSources",
+            "occurredAt", "originalAmountCents", "originalCurrency", "reconciled",
+            "relatedTransactionId", "reviewReason", "separateDecisions", "sourceCount",
+            "status", "syncId", "syncVersion", "targetAccountId", "title", "transferSubType",
+            "type", "updatedAt", "userConfirmed", "userNote"
+        ),
+        "transaction_tags" to listOf("tagId", "transactionId"),
+        "budgets" to listOf(
+            "alertPercent1", "alertPercent2", "categoryId", "createdAt", "deletedAt",
+            "enabled", "id", "limitCents", "name", "syncId", "syncVersion", "updatedAt"
+        ),
+        "parse_rules" to listOf(
+            "amountGroup", "balanceGroup", "cardLast4Group", "contentRegex", "createdAt",
+            "deletedAt", "direction", "enabled", "id", "institution", "isBuiltIn",
+            "merchantGroup", "name", "packageName", "priority", "source", "syncId",
+            "syncVersion", "titleRegex", "transferSubType", "updatedAt"
+        ),
+        "merchant_category_rules" to listOf(
+            "categoryId", "createdAt", "deletedAt", "hitCount", "id", "merchantKeyword",
+            "syncId", "syncVersion", "transactionType", "updatedAt"
+        ),
+        "balance_calibration_logs" to listOf(
+            "accountId", "createdAt", "deletedAt", "deltaCents", "expectedBalanceCents", "id",
+            "note", "occurredAt", "reportedBalanceCents", "resolved", "source", "syncId",
+            "syncVersion", "transactionId", "unexplainedCents", "updatedAt"
+        ),
+        "ledger_entries" to listOf("accountId", "currency", "deltaCents", "occurredAt", "transactionId")
+    )
+
+    internal val SCHEMA_V6: Map<String, List<String>> = linkedMapOf<String, List<String>>().apply {
+        for ((table, cols) in SCHEMA_V5) {
+            put(
+                table,
+                if (table == "transactions") (cols + listOf("fundsAt", "sourceAt", "sourceDateOnly")).sorted()
+                else cols
+            )
+        }
+        put("schedules", listOf("closed", "draft", "due", "id", "linked", "rejected", "reminded", "tags"))
+        put("time_changes", listOf("afterJson", "batch", "beforeJson", "id", "stamp"))
+    }
+
+    internal fun schemaFor(version: Int): Map<String, List<String>> = when (version) {
+        5 -> SCHEMA_V5
+        6 -> SCHEMA_V6
         else -> error("备份版本不支持")
     }
 
-    private fun columns(db:SupportSQLiteDatabase, table:String, version:Int) =
-        db.query("SELECT * FROM $table LIMIT 0").use { it.columnNames.sorted() }.filterNot {
-            version==5 && table=="transactions" && it in listOf("sourceAt","fundsAt","sourceDateOnly")
-        }
+    private fun tables(version: Int) = schemaFor(version).keys.toList()
+
+    private fun columns(table: String, version: Int): List<String> =
+        schemaFor(version)[table] ?: error("备份表不支持: $table")
 
     fun export(db:SupportSQLiteDatabase, target:File, password:String, version:Int=6):Stamp {
         val rev = if(version==6) db.revision() else 0L
@@ -47,7 +104,7 @@ internal object PortableLedger {
                     out.writeLong(rev)
                     out.writeLong(stamp.count)
                     for(table in tables(version)) {
-                        val cols = columns(db,table,version).joinToString(",")
+                        val cols = columns(table,version).joinToString(",")
                         out.writeUTF(table)
                         out.writeUTF(cols)
                         val count = db.number("SELECT count(*) FROM $table")
@@ -96,7 +153,7 @@ internal object PortableLedger {
             val version = input.readInt()
             val stamp = Stamp(input.readLong(),input.readLong(),input.readLong())
             for (table in tables(version)) {
-                val cols = columns(db,table,version)
+                val cols = columns(table,version)
                 check(input.readUTF()==table && input.readUTF()==cols.joinToString(","))
                 val n = input.readLong()
                 require(n>=0 && n<=limit)
@@ -143,7 +200,7 @@ internal object PortableLedger {
         for(table in listOf("undo_parts","repair_parts","notification_queue","raw_events","proof_index")+portableTables.reversed())
             db.execSQL("DELETE FROM $table")
         for(table in portableTables) {
-            val cols = columns(source,table,6)
+            val cols = columns(table,6)
             db.compileStatement("INSERT INTO $table (${cols.joinToString()}) VALUES (${cols.joinToString { "?" }})").use { statement ->
                 source.query("SELECT ${cols.joinToString()} FROM $table").use { c ->
                     while(c.moveToNext()) {

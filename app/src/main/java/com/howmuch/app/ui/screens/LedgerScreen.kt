@@ -82,6 +82,8 @@ import com.howmuch.app.domain.engine.DuplicateSuspectGroup
 import com.howmuch.app.domain.model.AmountFormatter
 import com.howmuch.app.domain.model.TransactionStatus
 import com.howmuch.app.domain.model.TransactionType
+import com.howmuch.app.domain.model.hasReviewReason
+import com.howmuch.app.domain.model.reviewDisplayText
 import com.howmuch.app.ui.MainUiState
 import com.howmuch.app.ui.window
 import com.howmuch.app.ui.ordered
@@ -369,11 +371,12 @@ fun LedgerScreen(
                         Text(tx.occurredAt.ledgerDate().toString(),style=MaterialTheme.typography.labelLarge,
                             fontWeight=FontWeight.Bold,modifier=Modifier.padding(vertical=6.dp))
                     }
-                    if (tx.reviewReason!=null) Text(tx.reviewReason,color=MaterialTheme.colorScheme.error,
-                        style=MaterialTheme.typography.labelMedium)
+                    tx.reviewDisplayText?.let { reason ->
+                        Text(reason, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
+                    }
                     val isSelected=tx.id in mergeSelectedIds
                     TransactionRowCard(
-                        tx=tx, accountName=if (tx.reviewReason?.startsWith("资金账户")==true) "账户待定" else accountMap[tx.accountId]?.name ?: "账户",
+                        tx=tx, accountName=if (tx.unknownAccount) "账户待定" else accountMap[tx.accountId]?.name ?: "账户",
                         targetAccountName=tx.targetAccountId?.let { accountMap[it]?.name },
                         categoryName=tx.categoryId?.let { categoryMap[it]?.name },
                         tagNames=state.txTagMap[tx.id].orEmpty().mapNotNull { tagMap[it]?.name },
@@ -553,7 +556,7 @@ fun TransactionDetailSheet(
     state: MainUiState,
     loadRawEvents: suspend (String) -> List<RawEventEntity>,
     onDismiss: () -> Unit,
-    onSave: (
+    onSave: suspend (
         newType: TransactionType,
         newTitle: String,
         newCategoryId: String?,
@@ -563,18 +566,20 @@ fun TransactionDetailSheet(
         newTagIds: List<String>,
         learnMerchant: Boolean,
         newAmountCents: Long?, time:BookTime
-    ) -> Unit,
+    ) -> TransactionSaveResult,
     onConfirmPending: () -> Unit,
     onRefund: (String?) -> Unit,
     onSame: (String) -> Unit,
     visibleIds: List<String>,
     onNavigate: (String) -> Unit,
+    onReloadLatest: (TransactionEntity) -> Unit,
     onSplit: () -> Unit,
     onDelete: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var selectedType by remember { mutableStateOf(tx.type) }
-    var titleText by remember { mutableStateOf(tx.title) }
+    val sheetScope = rememberCoroutineScope()
+    var selectedType by remember(tx.id) { mutableStateOf(tx.type) }
+    var titleText by remember(tx.id) { mutableStateOf(tx.title) }
     var amountText by remember(tx.id) {
         mutableStateOf(
             if (tx.baseAmountCents > 0L) String.format(Locale.US, "%.2f", tx.baseAmountCents / 100.0) else ""
@@ -583,14 +588,18 @@ fun TransactionDetailSheet(
     val repay = tx.transferSubType == com.howmuch.app.domain.model.TransferSubType.CREDIT_CARD_REPAY
     val onlyCard = repay && tx.targetAccountId == null &&
         state.accounts.any { it.id == tx.accountId && it.type == com.howmuch.app.domain.model.AccountType.CREDIT_CARD }
-    var selectedAccountId by remember { mutableStateOf(if (onlyCard || tx.reviewReason?.startsWith("资金账户") == true) "" else tx.accountId) }
-    var selectedTargetAccountId by remember { mutableStateOf(if (onlyCard) tx.accountId else tx.targetAccountId) }
-    var selectedCategoryId by remember { mutableStateOf(tx.categoryId) }
-    var userNote by remember { mutableStateOf(tx.userNote) }
-    var selectedTagIds by remember { mutableStateOf(state.txTagMap[tx.id].orEmpty().toSet()) }
-    var learnMerchant by remember { mutableStateOf(true) }
-    var time by remember(tx) { mutableStateOf(tx.bookTime()) }
-    var rawEvents by remember { mutableStateOf<List<RawEventEntity>>(emptyList()) }
+    var selectedAccountId by remember(tx.id) { mutableStateOf(if (onlyCard || tx.unknownAccount) "" else tx.accountId) }
+    var selectedTargetAccountId by remember(tx.id) { mutableStateOf(if (onlyCard) tx.accountId else tx.targetAccountId) }
+    var selectedCategoryId by remember(tx.id) { mutableStateOf(tx.categoryId) }
+    var userNote by remember(tx.id) { mutableStateOf(tx.userNote) }
+    var selectedTagIds by remember(tx.id) { mutableStateOf(state.txTagMap[tx.id].orEmpty().toSet()) }
+    var learnMerchant by remember(tx.id) { mutableStateOf(true) }
+    var time by remember(tx.id) { mutableStateOf(tx.bookTime()) }
+    var rawEvents by remember(tx.id) { mutableStateOf<List<RawEventEntity>>(emptyList()) }
+    var saving by remember(tx.id) { mutableStateOf(false) }
+    var saveError by remember(tx.id) { mutableStateOf<String?>(null) }
+    var conflictTx by remember(tx.id) { mutableStateOf<TransactionEntity?>(null) }
+    var requestSeq by remember(tx.id) { androidx.compose.runtime.mutableIntStateOf(0) }
 
     val needsFee = tx.status == TransactionStatus.PENDING_REVIEW &&
         tx.evidence.any { it.business == "零钱提现" && (it.feeCents ?: 0) > 0 }
@@ -658,11 +667,11 @@ fun TransactionDetailSheet(
                     ) {
                         Text(
                             if (isZeroPlaceholder) "此条来自微信无金额通知，请补填金额或导入微信账单自动核销"
-                            else tx.reviewReason ?: "请核实这笔流水",
+                            else tx.reviewDisplayText ?: "请核实这笔流水",
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f)
                         )
-                        if (!isZeroPlaceholder && tx.reviewReason == null) {
+                        if (!isZeroPlaceholder && !tx.hasReviewReason) {
                             Button(onClick = { onConfirmPending(); onDismiss() }) { Text("确认入账") }
                         }
                     }
@@ -671,7 +680,7 @@ fun TransactionDetailSheet(
 
             if (tx.status == TransactionStatus.BOOKED && tx.type == TransactionType.REFUND) {
                 var showOriginals by remember(tx.id) { mutableStateOf(false) }
-                tx.reviewReason?.let { Text(it,color=MaterialTheme.colorScheme.error) }
+                tx.reviewDisplayText?.let { Text(it,color=MaterialTheme.colorScheme.error) }
                 if (needsFee) Text("请在账单导入中绑定银行卡并重选原文件，确认提现手续费口径。")
                 TextButton(onClick = { showOriginals = true }) {
                     Text(if (tx.relatedTransactionId == null) "选择退款原单" else "更改退款原单")
@@ -872,39 +881,85 @@ fun TransactionDetailSheet(
                 }
             }
 
+            saveError?.let { message ->
+                Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.small) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                        conflictTx?.let { latest ->
+                            TextButton(
+                                onClick = { onReloadLatest(latest) }
+                            ) { Text("加载最新版本（丢弃当前草稿）") }
+                        }
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                OutlinedButton(onClick = { onDelete(); onDismiss() }) {
+                OutlinedButton(enabled = !saving, onClick = { onDelete(); onDismiss() }) {
                     Icon(Icons.Default.Delete, null)
                     Spacer(Modifier.width(4.dp))
                     Text("删除")
                 }
                 Row {
-                    OutlinedButton(onClick = onDismiss) { Text("取消") }
+                    OutlinedButton(enabled = !saving, onClick = onDismiss) { Text("取消") }
                     Spacer(Modifier.width(8.dp))
                     Button(
-                        enabled = !needsFee && resolvedAmountCents > 0L && selectedAccountId.isNotBlank() &&
+                        enabled = !saving && !needsFee && resolvedAmountCents > 0L && selectedAccountId.isNotBlank() &&
                             (selectedType != TransactionType.TRANSFER || (!selectedTargetAccountId.isNullOrBlank() &&
                                 selectedAccountId != selectedTargetAccountId && (!repay || state.accounts.any {
                                     it.id == selectedTargetAccountId && it.type == com.howmuch.app.domain.model.AccountType.CREDIT_CARD
                                 }))),
                         onClick = {
-                            onSave(
-                                selectedType,
-                                titleText,
-                                selectedCategoryId,
-                                selectedAccountId,
-                                selectedTargetAccountId,
-                                userNote,
-                                selectedTagIds.toList(),
-                                learnMerchant,
-                                if (isZeroPlaceholder) resolvedAmountCents else null,time
-                            )
-                            onDismiss()
+                            if (saving) return@Button
+                            saving = true
+                            saveError = null
+                            conflictTx = null
+                            val seq = ++requestSeq
+                            sheetScope.launch {
+                                val result = onSave(
+                                    selectedType,
+                                    titleText,
+                                    selectedCategoryId,
+                                    selectedAccountId,
+                                    selectedTargetAccountId,
+                                    userNote,
+                                    selectedTagIds.toList(),
+                                    learnMerchant,
+                                    if (isZeroPlaceholder) resolvedAmountCents else null,
+                                    time
+                                )
+                                if (seq != requestSeq) return@launch
+                                saving = false
+                                when (result) {
+                                    is TransactionSaveResult.Success -> onDismiss()
+                                    is TransactionSaveResult.Conflict -> {
+                                        saveError = result.message
+                                        conflictTx = result.latest
+                                    }
+                                    is TransactionSaveResult.ValidationError -> {
+                                        saveError = result.message
+                                    }
+                                    is TransactionSaveResult.Failure -> {
+                                        saveError = result.message
+                                    }
+                                }
+                            }
                         }
-                    ) { Text(if (tx.status == TransactionStatus.PENDING_REVIEW) "单独入账" else "保存") }
+                    ) {
+                        Text(
+                            when {
+                                saving -> "保存中..."
+                                tx.status == TransactionStatus.PENDING_REVIEW -> "单独入账"
+                                else -> "保存"
+                            }
+                        )
+                    }
                 }
             }
         }

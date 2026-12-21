@@ -33,6 +33,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.core.app.NotificationManagerCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -281,19 +282,31 @@ private fun HowMuchMainShell(
             TopAppBar(
                 title = { Text("HowMuch") },
                 actions = {
-                    androidx.compose.material3.TextButton(onClick={planOpen=true}) { Text(if(plans.isEmpty()) "计划" else "计划 ${plans.size}") }
-                    if (latest != null) IconButton(onClick = { undoing = latest }) { Icon(Icons.Default.Undo, "撤销最近一次账务操作") }
-                    IconButton(onClick = {
-                        initialSettingsSubPage = null
-                        showSettings = true
-                    }) {
+                    androidx.compose.material3.TextButton(
+                        modifier = androidx.compose.ui.Modifier.testTag("nav_plans"),
+                        onClick = { planOpen = true }
+                    ) { Text(if(plans.isEmpty()) "计划" else "计划 ${plans.size}") }
+                    if (latest != null) IconButton(
+                        modifier = androidx.compose.ui.Modifier.testTag("nav_undo"),
+                        onClick = { undoing = latest }
+                    ) { Icon(Icons.Default.Undo, "撤销最近一次账务操作") }
+                    IconButton(
+                        modifier = androidx.compose.ui.Modifier.testTag("nav_settings"),
+                        onClick = {
+                            initialSettingsSubPage = null
+                            showSettings = true
+                        }
+                    ) {
                         Icon(Icons.Default.Settings, contentDescription = "设置与运维")
                     }
                 }
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { showAddSheet = true }) {
+            FloatingActionButton(
+                modifier = androidx.compose.ui.Modifier.testTag("fab_add_tx"),
+                onClick = { showAddSheet = true }
+            ) {
                 Icon(Icons.Default.Add, contentDescription = "手动记一笔")
             }
         },
@@ -307,6 +320,7 @@ private fun HowMuchMainShell(
                         MainTab.ACCOUNTS -> Icons.Default.AccountBalanceWallet
                     }
                     NavigationBarItem(
+                        modifier = androidx.compose.ui.Modifier.testTag("nav_tab_${tab.name.lowercase()}"),
                         selected = activeTab == tab,
                         onClick = {
                             if (tab == MainTab.LEDGER) ledgerInitialFilter = LedgerFilter.ALL
@@ -424,12 +438,13 @@ private fun HowMuchMainShell(
     }
 
     selectedTx?.let { tx ->
-        androidx.compose.runtime.key(tx.id) {
+        androidx.compose.runtime.key(tx.id, tx.syncVersion) {
         TransactionDetailSheet(
             vm=viewModel,
             tx = tx,
             visibleIds = if (activeTab == MainTab.LEDGER) visibleIds else emptyList(),
             onNavigate = { id -> navigationScope.launch { selectedTx=viewModel.fetch(id) } },
+            onReloadLatest = { latest -> selectedTx = latest },
             state = state,
             loadRawEvents = { viewModel.getRawEventsForTransaction(it) },
             onDismiss = { selectedTx = null },

@@ -25,6 +25,7 @@ import com.howmuch.app.domain.model.AmountFormatter
 import com.howmuch.app.domain.model.NotificationMode
 import com.howmuch.app.domain.model.TransactionStatus
 import com.howmuch.app.domain.model.TransactionType
+import com.howmuch.app.domain.model.hasReviewReason
 import com.howmuch.app.ui.MainActivity
 import com.howmuch.app.ui.quick.QuickCategorizeActivity
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -250,7 +251,7 @@ class NotificationHubManager @Inject constructor(
             .setContentIntent(contentPi)
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
-            .addAction(0, "改分类/备注", if (tx.reviewReason != null || tx.type == TransactionType.TRANSFER) contentPi else quickCatPi)
+            .addAction(0, "改分类/备注", if (tx.hasReviewReason || tx.type == TransactionType.TRANSFER) contentPi else quickCatPi)
             .addAction(0, "核对账户", contentPi)
             .addAction(0, "忽略", ignorePi)
 

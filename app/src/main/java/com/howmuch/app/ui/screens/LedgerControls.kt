@@ -10,6 +10,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -99,16 +100,30 @@ internal fun LedgerFilters(
                 Text("其他条件",fontWeight = FontWeight.Bold)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("待分类","多来源","疑似重复","有备注").forEach { name ->
-                        FilterChip(name in q.groups, { q=q.toggle(name,name) },label = { Text(name) })
+                        FilterChip(
+                            selected = name in q.groups,
+                            onClick = { q=q.toggle(name,name) },
+                            label = { Text(name) },
+                            modifier = Modifier.testTag("filter_extra_$name")
+                        )
                     }
                 }
                 Text("排序",fontWeight = FontWeight.Bold)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     LedgerSort.entries.forEach { sort ->
-                        FilterChip(q.sort == sort,{ q=q.copy(sort=sort) },label = { Text(sort.label) })
+                        FilterChip(
+                            selected = q.sort == sort,
+                            onClick = { q=q.copy(sort=sort) },
+                            label = { Text(sort.label) },
+                            modifier = Modifier.testTag("filter_sort_${sort.name}")
+                        )
                     }
                 }
-                OutlinedButton(onClick = { onSave(q); onApply(q) }, enabled = valid,modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { onSave(q); onApply(q) },
+                    enabled = valid,
+                    modifier = Modifier.fillMaxWidth().testTag("filter_save_apply")
+                ) {
                     Text("保存为常用筛选并应用")
                 }
             }
