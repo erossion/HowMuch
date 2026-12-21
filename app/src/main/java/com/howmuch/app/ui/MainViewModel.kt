@@ -106,6 +106,8 @@ data class MainUiState(
     val calibrationLogs: List<BalanceCalibrationLogEntity> = emptyList(),
     val cycleOffset: Int = 0,
     val cycleStats: CycleStats? = null,
+    val homeCycleStats: CycleStats? = null,
+    val homeBudgetProgresses: List<BudgetProgress> = emptyList(),
     val trends:List<Pair<Triple<String,Long,Long>,Triple<String,Long,Long>>> = emptyList(),
     val cashStats: CycleStats? = null,
     val revision:Long = -1,
@@ -114,7 +116,8 @@ data class MainUiState(
     val pendingUncategorizedCount: Int = 0,
     val pendingReviewCount: Int = 0,
     val duplicateSuspects: List<DuplicateSuspectGroup> = emptyList(),
-    val diagnostics: ListenerDiagnosticState = ListenerDiagnosticState()
+    val diagnostics: ListenerDiagnosticState = ListenerDiagnosticState(),
+    val hideAmounts: Boolean = false
 )
 
 @HiltViewModel
@@ -253,6 +256,11 @@ class MainViewModel @Inject constructor(
     }
 
     private val cycleOffsetFlow = MutableStateFlow(0)
+    private val hideAmountsFlow = MutableStateFlow(false)
+
+    fun toggleHideAmounts() {
+        hideAmountsFlow.value = !hideAmountsFlow.value
+    }
 
     private val coreCollectionsFlow = combine(
         preferencesRepository.settings,
@@ -281,7 +289,8 @@ class MainViewModel @Inject constructor(
         cycleOffsetFlow
     ) { core, ledger, offset ->
         val cycle = BudgetCycleCalculator.cycleForOffset(core.settings.budgetCycleStartDay, offset)
-        val recentStart = BudgetCycleCalculator.cycleForOffset(core.settings.budgetCycleStartDay,0).startMs - 100L*86400000
+        val homeCycle = BudgetCycleCalculator.cycleForOffset(core.settings.budgetCycleStartDay, 0)
+        val recentStart = homeCycle.startMs - 100L*86400000
         val trendStart = cycle.startMs
         val refundRows=timeline.refundRows()
         val transactions = (timeline.latest()+timeline.range(trendStart,cycle.endMs)+timeline.range(recentStart,Long.MAX_VALUE)+refundRows)
@@ -289,6 +298,8 @@ class MainViewModel @Inject constructor(
         val stats = accountingEngine.computeCycleStats(cycle,transactions)
         val cashStats = accountingEngine.computeCycleStats(cycle,transactions.map { t -> t.fundsAt?.let { t.copy(occurredAt=it) } ?: t })
         val progresses = accountingEngine.computeBudgetProgress(cycle, stats)
+        val homeStats = if (offset == 0) stats else accountingEngine.computeCycleStats(homeCycle, transactions)
+        val homeProgresses = if (offset == 0) progresses else accountingEngine.computeBudgetProgress(homeCycle, homeStats)
         val txTagMap = ledger.tagRefsOrEmpty(core.tagRefs)
         val uncatCount = timeline.unclassified(listOf(SeedData.CAT_EXPENSE_UNCATEGORIZED,SeedData.CAT_INCOME_UNCATEGORIZED))
         val reviewCount = ledger.pending
@@ -313,16 +324,21 @@ class MainViewModel @Inject constructor(
             calibrationLogs = ledger.logs,
             cycleOffset = offset,
             cycleStats = stats,
+            homeCycleStats = homeStats,
+            homeBudgetProgresses = homeProgresses,
             budgetProgresses = progresses,
             pendingUncategorizedCount = uncatCount,
             pendingReviewCount = reviewCount,
             duplicateSuspects = suspects
         )
-    }.flowOn(Dispatchers.Default).combine(listenerDiagnostics.state) { state, diag -> state.copy(diagnostics = diag) }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = MainUiState()
-    )
+    }.flowOn(Dispatchers.Default)
+        .combine(listenerDiagnostics.state) { state, diag -> state.copy(diagnostics = diag) }
+        .combine(hideAmountsFlow) { state, hidden -> state.copy(hideAmounts = hidden) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = MainUiState()
+        )
 
     private data class CoreTuple(
         val settings: AppSettings,
@@ -494,6 +510,80 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun batchCategorizeSelected(txIds: List<String>, categoryId: String) {
+        feedback {
+            var updated = 0
+            var skipped = 0
+            store.atomic {
+                val now = System.currentTimeMillis()
+                val category = store.getCategoryById(categoryId)
+                for (id in txIds.distinct()) {
+                    val tx = store.getTransactionById(id)
+                    if (tx == null || tx.deletedAt != null || tx.status != TransactionStatus.BOOKED ||
+                        tx.type == TransactionType.TRANSFER || category == null || category.type != tx.type
+                    ) {
+                        skipped++
+                        continue
+                    }
+                    store.upsertTransaction(
+                        tx.copy(
+                            categoryId = categoryId,
+                            userConfirmed = true,
+                            updatedAt = now,
+                            syncVersion = tx.syncVersion + 1
+                        )
+                    )
+                    updated++
+                }
+            }
+            "已归类 $updated 笔" + if (skipped > 0) "（跳过 $skipped 笔不适用记录）" else ""
+        }
+    }
+
+    suspend fun confirmPendingWithAccount(
+        txId: String,
+        accountId: String,
+        targetAccountId: String? = null
+    ): Boolean = runCatching {
+        accountingEngine.confirmIndependent(txId, accountId, targetAccountId)
+        notificationHubManager.cancelTransactionNotification(txId)
+        true
+    }.getOrDefault(false)
+
+    suspend fun previewMerge(
+        primary: TransactionEntity,
+        duplicate: TransactionEntity,
+        chosen: Boolean
+    ): MergeImpactPreview = MainViewModelReconcileHelper.previewForPair(
+        store = store,
+        primary = primary,
+        duplicate = duplicate,
+        chosen = chosen,
+        accounts = uiState.value.accounts,
+        calibrationLogs = uiState.value.calibrationLogs
+    )
+
+    suspend fun mergeTransactionsWithResult(
+        primaryId: String,
+        secondaryId: String,
+        preview: MergeImpactPreview? = null
+    ): MergeExecutionResult = MainViewModelReconcileHelper.mergeWithResult(
+        store = store,
+        fusionEngine = fusionEngine,
+        primaryId = primaryId,
+        secondaryId = secondaryId,
+        preview = preview
+    )
+
+    suspend fun mergeSafeHighConfidenceDuplicates(groups: List<DuplicateSuspectGroup>): BatchMergeReport =
+        MainViewModelReconcileHelper.mergeSafeHighConfidence(
+            store = store,
+            fusionEngine = fusionEngine,
+            groups = groups,
+            accounts = uiState.value.accounts,
+            calibrationLogs = uiState.value.calibrationLogs
+        )
+
     fun assignRefund(tx: TransactionEntity, originalId: String?) {
         viewModelScope.launch {
             val message = runCatching {
@@ -530,15 +620,8 @@ class MainViewModel @Inject constructor(
 
     fun mergeTransactionsManually(primaryId: String, secondaryId: String) {
         viewModelScope.launch {
-            val feedback = runCatching {
-                val result = fusionEngine.mergeTransactionsManually(primaryId, secondaryId)
-                when (result?.status) {
-                    TransactionStatus.BOOKED -> "合并完成，已保留一笔入账"
-                    TransactionStatus.PENDING_REVIEW -> "凭据已合并，请核实账户及金额"
-                    else -> "未合并，请检查账户、订单冲突或关联退款"
-                }
-            }.getOrElse { "合并失败，已回滚。请刷新后重试" }
-            android.widget.Toast.makeText(appContext, feedback, android.widget.Toast.LENGTH_LONG).show()
+            val result = mergeTransactionsWithResult(primaryId, secondaryId)
+            android.widget.Toast.makeText(appContext, result.message, android.widget.Toast.LENGTH_LONG).show()
         }
     }
 
@@ -547,15 +630,8 @@ class MainViewModel @Inject constructor(
 
     fun mergeAllHighConfidenceDuplicates() {
         viewModelScope.launch {
-            val highGroups = uiState.value.duplicateSuspects.filter { it.highConfidence }
-            val consumedIds = mutableSetOf<String>()
-            for (group in highGroups) {
-                if (group.primary.id in consumedIds || group.duplicate.id in consumedIds) continue
-                val merged = fusionEngine.mergeTransactionsManually(group.primary.id, group.duplicate.id)
-                if (merged != null) {
-                    consumedIds += group.duplicate.id
-                }
-            }
+            val report = mergeSafeHighConfidenceDuplicates(uiState.value.duplicateSuspects)
+            android.widget.Toast.makeText(appContext, report.summary, android.widget.Toast.LENGTH_LONG).show()
         }
     }
 

@@ -78,7 +78,8 @@ internal fun ImportedBillRow.instrumentAccount(accounts: List<AccountEntity>): A
     return when {
         "花呗" in paymentMethod -> accounts.singleOrNull { it.id == com.howmuch.app.data.local.SeedData.ACC_HUABEI }
         paymentMethod == "零钱" || paymentMethod == "微信零钱" ||
-            ("微信" in sourceLabel && rawDirection == "收入" && sourceStatus == "已存入零钱" &&
+            ("微信" in sourceLabel && rawDirection == "收入" &&
+                sourceStatus in setOf("已存入零钱", "已收钱") &&
                 paymentMethod in setOf("", "/")) -> accounts.singleOrNull { it.type == AccountType.WECHAT }
         paymentMethod in listOf("余额","支付宝余额") -> accounts.singleOrNull { it.type == AccountType.ALIPAY }
         else -> null

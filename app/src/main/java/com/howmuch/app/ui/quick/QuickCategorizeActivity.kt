@@ -328,15 +328,20 @@ private fun QuickCategorizeHost(
                 Text("选择${selectedType.label}分类", style = MaterialTheme.typography.labelLarge)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     filteredCats.forEach { cat ->
+                        val catColor = com.howmuch.app.ui.theme.parseCategoryColor(cat.colorHex, typeColor)
                         FilterChip(
                             selected = selectedCategoryId == cat.id,
                             onClick = { selectedCategoryId = cat.id },
-                            leadingIcon = if (selectedCategoryId == cat.id) {
-                                { Icon(Icons.Default.Check, contentDescription = null) }
-                            } else null,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = com.howmuch.app.ui.theme.iconForCategoryKey(cat.iconKey, selectedType),
+                                    contentDescription = null,
+                                    tint = catColor
+                                )
+                            },
                             label = { Text(cat.name) }
                         )
                     }

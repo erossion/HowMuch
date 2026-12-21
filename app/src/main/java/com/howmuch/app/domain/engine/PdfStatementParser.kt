@@ -42,6 +42,17 @@ object PdfStatementParser {
         }
     }
 
+    private data class RawCmbRow(
+        val index: Int,
+        val dateStr: String,
+        val amtStr: String,
+        val balStr: String,
+        val rest: String
+    ) {
+        val hasCounterparty: Boolean
+            get() = cleanBankTokens(rest).size >= 2
+    }
+
     private fun parseCmbDebitPdf(
         lines: List<String>,
         preambleLast4: String?,
@@ -53,56 +64,85 @@ object PdfStatementParser {
         val out = mutableListOf<ImportedBillRow>()
         val skipped = linkedMapOf<String, Int>()
 
-        var i = 0
-        while (i < lines.size) {
-            val line = lines[i]
+        val headerIdx = lines.indexOfFirst { it.contains("记账日期") }
+        val dataLines = (if (headerIdx >= 0) lines.drop(headerIdx + 1) else lines)
+            .filterNot { isPageHeaderOrFooter(it) }
+
+        val rawRows = mutableListOf<RawCmbRow>()
+        for (idx in dataLines.indices) {
+            val line = dataLines[idx]
             val m = dateStartRegex.find(line)
             if (m != null) {
-                val dateStr = m.groupValues[1]
-                val amtStr = m.groupValues[2]
-                var rest = m.groupValues[4].trim()
-                if (i + 1 < lines.size && !dateOnlyStartRegex.containsMatchIn(lines[i + 1]) && !isPageHeaderOrFooter(lines[i + 1])) {
-                    rest = "$rest ${lines[i + 1]}".trim()
-                    i++
-                }
-                buildBankRow(
-                    sourceLabel = "招商银行储蓄卡流水 (PDF)",
-                    dateStr = dateStr,
-                    signedAmtStr = amtStr,
-                    restText = rest,
-                    cardLast4 = preambleLast4,
-                    isCreditCard = false
-                )?.let { out += it.copy(statementBalance = CsvBillParser.parseSignedCents(m.groupValues[3])) } ?: run {
-                    skipped["金额或日期无效"] = (skipped["金额或日期无效"] ?: 0) + 1
-                }
+                rawRows += RawCmbRow(
+                    index = idx,
+                    dateStr = m.groupValues[1],
+                    amtStr = m.groupValues[2],
+                    balStr = m.groupValues[3],
+                    rest = m.groupValues[4].trim()
+                )
             } else if (dateOnlyStartRegex.containsMatchIn(line)) {
-                var merged = line
-                if (i + 1 < lines.size && !dateOnlyStartRegex.containsMatchIn(lines[i + 1]) && !isPageHeaderOrFooter(lines[i + 1])) {
-                    merged = "$merged ${lines[i + 1]}"
-                    i++
-                }
-                val dateStr = dateOnlyStartRegex.find(merged)!!.groupValues[1]
-                val amounts = twoAmountsRegex.find(merged.removePrefix(dateStr))
+                val dateStr = dateOnlyStartRegex.find(line)!!.groupValues[1]
+                val amounts = twoAmountsRegex.find(line.removePrefix(dateStr))
                 if (amounts != null) {
-                    val rest = merged.removePrefix(dateStr).replace(amounts.value, "").trim()
-                    buildBankRow(
-                        sourceLabel = "招商银行储蓄卡流水 (PDF)",
+                    val rest = line.removePrefix(dateStr).replace(amounts.value, "").trim()
+                    rawRows += RawCmbRow(
+                        index = idx,
                         dateStr = dateStr,
-                        signedAmtStr = amounts.groupValues[1],
-                        restText = rest,
-                        cardLast4 = preambleLast4,
-                        isCreditCard = false
-                    )?.let { out += it.copy(statementBalance = CsvBillParser.parseSignedCents(amounts.groupValues[2])) }
+                        amtStr = amounts.groupValues[1],
+                        balStr = amounts.groupValues[2],
+                        rest = rest
+                    )
                 }
             }
-            i++
+        }
+
+        val preLines = Array(rawRows.size) { mutableListOf<String>() }
+        val postLines = Array(rawRows.size) { mutableListOf<String>() }
+
+        if (rawRows.isNotEmpty() && headerIdx >= 0 && rawRows[0].index > 0) {
+            preLines[0].addAll(dataLines.subList(0, rawRows[0].index))
+        }
+        for (k in 0 until rawRows.size - 1) {
+            val between = dataLines.subList(rawRows[k].index + 1, rawRows[k + 1].index)
+            if (between.isEmpty()) continue
+            val currHas = rawRows[k].hasCounterparty
+            val nextHas = rawRows[k + 1].hasCounterparty
+            when {
+                currHas && !nextHas -> preLines[k + 1].addAll(between)
+                !currHas && !nextHas && between.size >= 2 -> {
+                    postLines[k].add(between.first())
+                    preLines[k + 1].addAll(between.drop(1))
+                }
+                else -> postLines[k].addAll(between)
+            }
+        }
+        if (rawRows.isNotEmpty()) {
+            val lastIdx = rawRows.last().index
+            if (lastIdx + 1 < dataLines.size) {
+                postLines[rawRows.lastIndex].addAll(dataLines.subList(lastIdx + 1, dataLines.size))
+            }
+        }
+
+        rawRows.forEachIndexed { k, row ->
+            val wrapped = joinWrappedFragments(preLines[k] + postLines[k])
+            val combinedRest = if (wrapped.isBlank()) row.rest else "${row.rest} $wrapped".trim()
+            buildBankRow(
+                sourceLabel = "招商银行储蓄卡流水 (PDF)",
+                dateStr = row.dateStr,
+                signedAmtStr = row.amtStr,
+                restText = combinedRest,
+                cardLast4 = preambleLast4,
+                isCreditCard = false
+            )?.let { out += it.copy(statementBalance = CsvBillParser.parseSignedCents(row.balStr)) } ?: run {
+                skipped["金额或日期无效"] = (skipped["金额或日期无效"] ?: 0) + 1
+            }
         }
 
         return BillParseReport(
             rows = out,
             detectedFormat = "招商银行储蓄卡流水 (PDF)",
             detectedEncodingOrSheet = "PDFTextStripper",
-            headerRowIndex = lines.indexOfFirst { it.contains("记账日期") }.takeIf { it >= 0 } ?: 0,
+            headerRowIndex = headerIdx.takeIf { it >= 0 } ?: 0,
             totalRawRows = lines.size,
             skippedReasons = skipped,
             sampleLines = sampleLines
@@ -297,18 +337,10 @@ object PdfStatementParser {
             }
         }
 
-        val tokens = restText
-            .replace("人民币", "")
-            .replace("CNY", "")
-            .replace("RMB", "")
-            .replace("钞", "")
-            .replace("汇", "")
-            .trim()
-            .split(Regex("\\s+"))
-            .filter { it.isNotBlank() && it != "/" && it != "-" && it != "（空）" && !it.matches(Regex("\\d{4}\\*+\\d{4}")) }
-
+        val tokens = cleanBankTokens(restText)
         val summary = tokens.firstOrNull().orEmpty()
-        val merchant = tokens.drop(1).firstOrNull()?.takeIf { it.length >= 2 } ?: summary.ifBlank { sourceLabel }
+        val counterparty = tokens.drop(1).joinToString(" ").trim()
+        val merchant = counterparty.takeIf { it.length >= 2 } ?: summary.ifBlank { sourceLabel }
         val bankHint = when {
             sourceLabel.contains("工商") -> if (isCreditCard) "工商银行信用卡" else "工商银行储蓄卡"
             sourceLabel.contains("招商") -> if (isCreditCard) "招商银行信用卡" else "招商银行储蓄卡"
@@ -330,13 +362,43 @@ object PdfStatementParser {
         )
     }
 
+    private val currencyNoiseTokens = setOf("人民币", "CNY", "RMB", "钞", "汇", "现钞", "现汇", "钞汇", "/", "-", "（空）")
+    private val maskedCardTokenRegex = Regex("^\\d{4}\\*+\\d{4}$")
+
+    private fun cleanBankTokens(restText: String): List<String> = restText
+        .trim()
+        .split(Regex("\\s+"))
+        .filter { it.isNotBlank() && it !in currencyNoiseTokens && !maskedCardTokenRegex.matches(it) }
+
+    private fun joinWrappedFragments(parts: List<String>): String = parts
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
+        .fold("") { acc, part ->
+            if (acc.isEmpty()) part
+            else {
+                val prev = acc.last()
+                val next = part.first()
+                if (isCjkOrFullWidth(prev) || isCjkOrFullWidth(next)) acc + part else "$acc $part"
+            }
+        }
+
+    private fun isCjkOrFullWidth(ch: Char): Boolean = ch.code in 0x2E80..0x9FFF || ch.code in 0xFF00..0xFFEF
+
     private fun isPageHeaderOrFooter(line: String): Boolean {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return true
+        if (trimmed.matches(Regex("^\\d+\\s*/\\s*\\d+$"))) return true
+        if (trimmed.matches(Regex("^[—\\-=_─━·•*\\s]{4,}$"))) return true
+        if (trimmed.matches(Regex("^第\\s*\\d+\\s*页.*"))) return true
+        if (trimmed.contains("招商银行交易流水") ||
+            trimmed.contains("交易流水明细") ||
+            trimmed.contains("Date Currency Transaction Amount")
+        ) return true
         val markers = listOf(
             "第", "共", "页", "校验码", "打印日期", "打印时间",
             "记账日期", "交易日期", "交易时间", "交易摘要", "人民币金额",
             "联机余额", "Customer Type", "Transaction", "Page ", "合计", "期初余额", "期末余额"
         )
-        if (line.matches(Regex("^第\\s*\\d+\\s*页.*"))) return true
-        return markers.count { line.contains(it) } >= 2
+        return markers.count { trimmed.contains(it) } >= 2
     }
 }

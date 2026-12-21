@@ -218,14 +218,20 @@ class AccountingEngine @Inject constructor(
                 it.ledgerId == refundTx.ledgerId && it.accountId == refundTx.accountId && it.originalCurrency == refundTx.originalCurrency &&
                 !refundTx.merchant.isNullOrBlank() && it.merchant?.trim() == refundTx.merchant.trim()
         }
-        val best = candidates.singleOrNull() ?: return null
-        // A bank description alone cannot identify which purchase was returned.
-        if (refundTx.evidence.any { it.rowKey != null && it.platform == "WECHAT" } &&
-            best.evidence.none { it.sourceStatus.orEmpty().contains("退") }) return null
-        val already = store.getRelatedTransactions(best.id).filter {
-            it.id != refundTx.id && it.type == TransactionType.REFUND && it.status == TransactionStatus.BOOKED
-        }.sumOf { it.baseAmountCents }
-        if (already >= best.baseAmountCents || refundTx.baseAmountCents > best.baseAmountCents) return null
+        val isWeChatBillRefund = refundTx.evidence.any { it.rowKey != null && it.platform == "WECHAT" }
+        val eligibleCandidates = candidates.mapNotNull { exp ->
+            if (isWeChatBillRefund && exp.evidence.none { it.sourceStatus.orEmpty().contains("退") }) {
+                return@mapNotNull null
+            }
+            val already = store.getRelatedTransactions(exp.id).filter {
+                it.id != refundTx.id && it.type == TransactionType.REFUND && it.status == TransactionStatus.BOOKED
+            }.sumOf { it.baseAmountCents }
+            if (already >= exp.baseAmountCents || refundTx.baseAmountCents > exp.baseAmountCents) {
+                return@mapNotNull null
+            }
+            exp to already
+        }
+        val (best, already) = eligibleCandidates.singleOrNull() ?: return null
         val offsetNote = ReadableNoteFormatter.buildRefundOffsetNote(
             originalTitle = best.title,
             originalOccurredAt = best.occurredAt,
