@@ -313,9 +313,10 @@ private fun QuickCategorizeHost(
                             if (t == TransactionType.TRANSFER) {
                                 selectedCategoryId = null
                             } else {
-                                val matchingCat = categories.firstOrNull { it.id == selectedCategoryId && it.type == t }
+                                val targetCatType = if (t == TransactionType.INCOME) TransactionType.INCOME else TransactionType.EXPENSE
+                                val matchingCat = categories.firstOrNull { it.id == selectedCategoryId && it.type == targetCatType }
                                 if (matchingCat == null) {
-                                    selectedCategoryId = categories.firstOrNull { it.type == t && !it.isUncategorized }?.id
+                                    selectedCategoryId = categories.firstOrNull { it.type == targetCatType && !it.isUncategorized }?.id
                                 }
                             }
                         },

@@ -400,9 +400,45 @@ class DeduplicationFusionEngine @Inject constructor(
             originalAmountCents = existingTx.originalAmountCents
         )
 
+        val incomingProof = incoming.proof()
+        val sameSourceRefreshIndex = if (incoming.source in existingSources) {
+            existingTx.evidence.indexOfLast {
+                it.source == incomingProof.source &&
+                    (incomingProof.order == null || it.order == null || it.order == incomingProof.order)
+            }
+        } else -1
+        val isSameSourceRefresh = sameSourceRefreshIndex >= 0
+        val nextEvidence = if (isSameSourceRefresh) {
+            val prev = existingTx.evidence[sameSourceRefreshIndex]
+            val coalesced = prev.copy(
+                order = prev.order ?: incomingProof.order,
+                merchant = if (incomingProof.merchant.isNullOrBlank()) prev.merchant else incomingProof.merchant,
+                last4 = prev.last4 ?: incomingProof.last4,
+                channel = prev.channel ?: incomingProof.channel,
+                rowKey = prev.rowKey ?: incomingProof.rowKey,
+                reportedBalance = incomingProof.reportedBalance ?: prev.reportedBalance,
+                institution = prev.institution ?: incomingProof.institution,
+                instrument = prev.instrument ?: incomingProof.instrument,
+                rawDirection = prev.rawDirection ?: incomingProof.rawDirection,
+                business = prev.business ?: incomingProof.business,
+                sourceStatus = incomingProof.sourceStatus ?: prev.sourceStatus,
+                merchantOrder = prev.merchantOrder ?: incomingProof.merchantOrder,
+                feeCents = incomingProof.feeCents ?: prev.feeCents,
+                eventKey = prev.eventKey ?: incomingProof.eventKey
+            )
+            existingTx.evidence.toMutableList().apply { set(sameSourceRefreshIndex, coalesced) }
+        } else {
+            existingTx.evidence + incomingProof
+        }
+        val nextSourceCount = if (isSameSourceRefresh) {
+            existingTx.sourceCount.coerceAtLeast(1)
+        } else {
+            existingTx.sourceCount + 1
+        }
+
         val updated = existingTx.copy(
-            evidence = existingTx.evidence + incoming.proof(),
-            channel = existingTx.channel ?: incoming.proof().channel,
+            evidence = nextEvidence,
+            channel = existingTx.channel ?: incomingProof.channel,
             reviewReason = null,
             title = resolvedTitle,
             merchant = resolvedMerchant,
@@ -410,7 +446,7 @@ class DeduplicationFusionEngine @Inject constructor(
             categoryId = resolvedCategoryId,
             autoNote = mergedNote, // NEVER touches existingTx.userNote!
             confidence = maxOf(existingTx.confidence, incoming.confidence, 96),
-            sourceCount = existingTx.sourceCount + 1,
+            sourceCount = nextSourceCount,
             mergedSources = mergedSources.joinToString(",") { it.name },
             status = if (existingTx.status == TransactionStatus.PENDING_REVIEW && maxOf(existingTx.confidence, incoming.confidence) >= 75) {
                 TransactionStatus.BOOKED

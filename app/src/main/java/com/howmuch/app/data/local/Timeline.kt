@@ -20,6 +20,8 @@ data class ProofIndex(val owner:String,val stamp:Long)
 interface TimelineDao {
     @Query("SELECT COUNT(*) FROM transactions WHERE deletedAt IS NULL AND status='PENDING_REVIEW'") fun pending():Flow<Int>
     @Query("SELECT COUNT(*) FROM transactions WHERE deletedAt IS NULL AND status='BOOKED' AND categoryId IN (:categories)") suspend fun unclassified(categories:List<String>):Int
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND status='PENDING_REVIEW' ORDER BY occurredAt DESC, id DESC LIMIT :limit") suspend fun pendingReviewList(limit:Int):List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND status='BOOKED' AND categoryId IN (:categories) ORDER BY occurredAt DESC, id DESC LIMIT :limit") suspend fun unclassifiedList(categories:List<String>, limit:Int):List<TransactionEntity>
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL ORDER BY occurredAt DESC,id LIMIT 8") suspend fun latest():List<TransactionEntity>
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND (type='REFUND' OR id IN (SELECT relatedTransactionId FROM transactions WHERE type='REFUND' AND relatedTransactionId IS NOT NULL))")
     suspend fun refundRows():List<TransactionEntity>

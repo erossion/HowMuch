@@ -93,7 +93,9 @@ import com.howmuch.app.ui.components.TransactionRowCard
 import com.howmuch.app.ui.ordered
 import com.howmuch.app.ui.settings.writeVerified
 import com.howmuch.app.ui.theme.colorForTransactionType
+import com.howmuch.app.ui.theme.iconForCategoryKey
 import com.howmuch.app.ui.theme.maskMoney
+import com.howmuch.app.ui.theme.parseCategoryColor
 import com.howmuch.app.ui.theme.tabularNumberStyle
 import com.howmuch.app.ui.window
 import kotlinx.coroutines.Dispatchers
@@ -171,7 +173,7 @@ fun LedgerScreen(
     var history by remember { mutableStateOf(prefs.getStringSet("recent", emptySet()).orEmpty().toSet()) }
     var mergeSelectMode by remember { mutableStateOf(false) }
     var mergeSelectedIds by remember(query, selectedDate) { mutableStateOf<List<String>>(emptyList()) }
-    var batchTime by remember { mutableStateOf(false) }
+    var batchTimeRows by remember { mutableStateOf<List<TransactionEntity>?>(null) }
     var showBatchSheet by remember { mutableStateOf(false) }
 
     val accountMap = remember(state.accounts) { state.accounts.associateBy { it.id } }
@@ -276,7 +278,14 @@ fun LedgerScreen(
                         mergeSelectedIds = emptyList()
                     },
                     onBatchCategorize = { showBatchSheet = true },
-                    onBatchTime = { batchTime = true },
+                    onBatchTime = {
+                        val ids = mergeSelectedIds
+                        if (ids.isNotEmpty()) {
+                            scope.launch {
+                                batchTimeRows = vm.timeline.ordered(ids)
+                            }
+                        }
+                    },
                     onMergeSelected = {
                         if (mergeSelectedIds.size == 2) {
                             scope.launch {
@@ -762,9 +771,9 @@ fun LedgerScreen(
         }
     }
 
-    if (batchTime) {
-        BatchTimeDialog(vm, rows.filter { it.id in mergeSelectedIds }) {
-            batchTime = false
+    batchTimeRows?.let { selectedRows ->
+        BatchTimeDialog(vm, selectedRows) {
+            batchTimeRows = null
             mergeSelectMode = false
             mergeSelectedIds = emptyList()
         }
@@ -772,23 +781,55 @@ fun LedgerScreen(
 
     if (showBatchSheet) {
         val targetIds = if (mergeSelectMode && mergeSelectedIds.isNotEmpty()) mergeSelectedIds else uncatExpenses
-        val expCats = state.categories.filter { it.type == TransactionType.EXPENSE && !it.isUncategorized }
-        var chosenCatId by remember { mutableStateOf(expCats.firstOrNull()?.id.orEmpty()) }
+        val loadedSelected = remember(rows, targetIds) { rows.filter { it.id in targetIds } }
+        val defaultCatType = if (
+            mergeSelectMode &&
+            loadedSelected.isNotEmpty() &&
+            loadedSelected.all { it.type == TransactionType.INCOME }
+        ) TransactionType.INCOME else TransactionType.EXPENSE
+        var selectedCatType by remember(mergeSelectMode, targetIds) { mutableStateOf(defaultCatType) }
+        val availableCats = remember(state.categories, selectedCatType) {
+            state.categories.filter { it.type == selectedCatType && !it.isUncategorized }
+        }
+        var chosenCatId by remember(selectedCatType) { mutableStateOf(availableCats.firstOrNull()?.id.orEmpty()) }
         AlertDialog(
             onDismissRequest = { showBatchSheet = false },
             title = { Text("批量归类 (${targetIds.size} 笔)") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        if (mergeSelectMode) "仅对所选记录中已入账的支出应用分类，不学习商户。"
+                        if (mergeSelectMode) "仅对所选记录中已入账且类型匹配的流水应用分类（转账与不匹配类型自动跳过），不学习商户。"
                         else "$scopeLabel · 合计 ${format(uncatSum)} · 仅本次筛选内的待分类支出，不学习商户",
                         style = MaterialTheme.typography.bodySmall
                     )
+                    if (mergeSelectMode) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = selectedCatType == TransactionType.EXPENSE,
+                                onClick = { selectedCatType = TransactionType.EXPENSE },
+                                label = { Text("支出/退款分类") }
+                            )
+                            FilterChip(
+                                selected = selectedCatType == TransactionType.INCOME,
+                                onClick = { selectedCatType = TransactionType.INCOME },
+                                label = { Text("收入分类") }
+                            )
+                        }
+                    }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        expCats.forEach { cat ->
+                        availableCats.forEach { cat ->
+                            val cColor = parseCategoryColor(cat.colorHex, colorForTransactionType(selectedCatType))
                             FilterChip(
                                 selected = chosenCatId == cat.id,
                                 onClick = { chosenCatId = cat.id },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = iconForCategoryKey(cat.iconKey, selectedCatType),
+                                        contentDescription = null,
+                                        tint = cColor,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
                                 label = { Text(cat.name) }
                             )
                         }

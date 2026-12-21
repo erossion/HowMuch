@@ -361,8 +361,11 @@ fun TransactionDetailSheet(
                                     selectedType = t
                                     if (t == TransactionType.TRANSFER) {
                                         selectedCategoryId = null
-                                    } else if (state.categories.none { it.id == selectedCategoryId && it.type == t }) {
-                                        selectedCategoryId = state.categories.firstOrNull { it.type == t && !it.isUncategorized }?.id
+                                    } else {
+                                        val targetCatType = if (t == TransactionType.INCOME) TransactionType.INCOME else TransactionType.EXPENSE
+                                        if (state.categories.none { it.id == selectedCategoryId && it.type == targetCatType }) {
+                                            selectedCategoryId = state.categories.firstOrNull { it.type == targetCatType && !it.isUncategorized }?.id
+                                        }
                                     }
                                 },
                                 label = { Text(t.label) }
