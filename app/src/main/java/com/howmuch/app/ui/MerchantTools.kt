@@ -109,7 +109,7 @@ fun MerchantTools(state:MainUiState,vm:MainViewModel,manage:Boolean) {
                     Text("记住商户规则，以后匹配包含「"+label+"」的同类交易")
                 }
             }},confirmButton={Button(onClick={
-                vm.applyMerchantRows(preview,learn,data?.revision?:-1L)
+                vm.applyMerchantRows(preview,learn,data?.revision?:-1L,expectedRules=if(manage) rules else null)
                 preview=emptyList()
             }) {Text("确认归类")}},dismissButton={TextButton(onClick={preview=emptyList()}) {Text("取消")}})
     }

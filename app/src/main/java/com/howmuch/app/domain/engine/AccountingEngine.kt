@@ -406,6 +406,10 @@ class AccountingEngine @Inject constructor(
     suspend fun confirmIndependent(id: String, accountId: String, targetId: String? = null) = store.atomic {
         val old = store.getTransactionById(id) ?: return@atomic
         require(old.status == TransactionStatus.PENDING_REVIEW && old.baseAmountCents > 0)
+        require(!(old.dateOnly && old.fundsAt == null && old.coverage == null &&
+            hasSameDayCalibration(store, old.occurredAt, accountId, targetId))) {
+            "同日有余额校准，请先设置实际时分"
+        }
         val tx = old.copy(userConfirmed = true, accountId = accountId, targetAccountId = targetId, status = TransactionStatus.BOOKED,
             reviewReason = null, candidateId = null, syncVersion = old.syncVersion + 1)
         store.upsertTransaction(tx)
@@ -413,17 +417,54 @@ class AccountingEngine @Inject constructor(
         if (tx.type == TransactionType.REFUND) findAndLinkRefundTarget(tx)
     }
 
-    suspend fun changeTransactionStatus(txId: String, newStatus: TransactionStatus) = store.atomic {
-        val existing = store.getTransactionById(txId)?.takeIf { it.deletedAt == null } ?: return@atomic
-        if (existing.status == newStatus) return@atomic
-        if (newStatus == TransactionStatus.BOOKED && (existing.hasReviewReason ||
-            existing.baseAmountCents <= 0 || (existing.type == TransactionType.TRANSFER &&
-            (existing.targetAccountId == null || existing.targetAccountId == existing.accountId)))) return@atomic
+    suspend fun changeTransactionStatusChecked(
+        txId: String,
+        newStatus: TransactionStatus,
+        expectedVersion: Long? = null,
+        expectedStatus: TransactionStatus? = null
+    ): StatusChangeResult = store.atomic {
+        val existing = store.getTransactionById(txId)?.takeIf { it.deletedAt == null }
+            ?: return@atomic StatusChangeResult(StatusChangeKind.NOT_FOUND, "流水已不存在，请打开应用核对")
+        if (expectedVersion != null && existing.syncVersion != expectedVersion) {
+            return@atomic StatusChangeResult(StatusChangeKind.STALE, "流水已更新，请打开应用核对")
+        }
+        if (expectedStatus != null && existing.status != expectedStatus) {
+            return@atomic StatusChangeResult(StatusChangeKind.STALE, "流水状态已变化，请打开应用核对")
+        }
+        if (existing.status == newStatus) {
+            return@atomic StatusChangeResult(StatusChangeKind.UNCHANGED, "状态无变化")
+        }
+        if (newStatus != TransactionStatus.BOOKED && store.attachedPlan(txId) != null) {
+            return@atomic StatusChangeResult(
+                StatusChangeKind.BLOCKED_LINKED_PLAN,
+                "该流水已关联计划账单，无法直接忽略或退回待核对"
+            )
+        }
+        if (newStatus == TransactionStatus.BOOKED) {
+            if (existing.hasReviewReason || existing.baseAmountCents <= 0 ||
+                (existing.type == TransactionType.TRANSFER &&
+                    (existing.targetAccountId == null || existing.targetAccountId == existing.accountId))
+            ) {
+                return@atomic StatusChangeResult(
+                    StatusChangeKind.BLOCKED_INVALID,
+                    "请先在详情页核对金额、账户或异常原因"
+                )
+            }
+            if (existing.dateOnly && existing.fundsAt == null && existing.coverage == null &&
+                hasSameDayCalibration(store, existing.occurredAt, existing.accountId, existing.targetAccountId)
+            ) {
+                return@atomic StatusChangeResult(
+                    StatusChangeKind.BLOCKED_INVALID,
+                    "当天有余额校准，请在详情页设置实际时分后再入账"
+                )
+            }
+        }
         if (existing.status == TransactionStatus.BOOKED) {
             applyBalanceEffect(existing, reverse = true)
         }
         val updated = existing.copy(
             status = newStatus,
+            userConfirmed = existing.userConfirmed || newStatus == TransactionStatus.BOOKED,
             updatedAt = System.currentTimeMillis(),
             syncVersion = existing.syncVersion + 1
         )
@@ -431,11 +472,22 @@ class AccountingEngine @Inject constructor(
         if (newStatus == TransactionStatus.BOOKED) {
             applyBalanceEffect(updated, reverse = false)
         }
+        StatusChangeResult(StatusChangeKind.UPDATED, "状态已更新")
     }
 
-    suspend fun softDeleteTransaction(txId: String) = store.atomic {
-        store.relink(txId,null)
-        val existing = store.getTransactionById(txId)?.takeIf { it.deletedAt == null } ?: return@atomic
+    suspend fun changeTransactionStatus(txId: String, newStatus: TransactionStatus) {
+        val result = changeTransactionStatusChecked(txId, newStatus)
+        if (result.kind == StatusChangeKind.BLOCKED_LINKED_PLAN) {
+            throw IllegalArgumentException(result.message)
+        }
+    }
+
+    suspend fun softDeleteTransaction(txId: String, expectedVersion: Long? = null): Boolean = store.atomic {
+        val existing = store.getTransactionById(txId)?.takeIf { it.deletedAt == null } ?: return@atomic false
+        if (expectedVersion != null) {
+            require(existing.syncVersion == expectedVersion) { "流水已更新，请刷新核对" }
+        }
+        store.relink(txId, null)
         if (existing.status == TransactionStatus.BOOKED) {
             applyBalanceEffect(existing, reverse = true)
         }
@@ -447,6 +499,24 @@ class AccountingEngine @Inject constructor(
                 syncVersion = existing.syncVersion + 1
             )
         )
+        true
+    }
+}
+
+enum class StatusChangeKind { UPDATED, UNCHANGED, NOT_FOUND, STALE, BLOCKED_LINKED_PLAN, BLOCKED_INVALID }
+
+data class StatusChangeResult(val kind: StatusChangeKind, val message: String)
+
+internal suspend fun hasSameDayCalibration(
+    store: AccountingStore,
+    occurredAt: Long,
+    accountId: String,
+    targetAccountId: String?
+): Boolean {
+    val targetDay = occurredAt.ledgerDate()
+    val ids = listOfNotNull(accountId, targetAccountId)
+    return store.getCalibrationLogs().any {
+        it.accountId in ids && it.occurredAt.ledgerDate() == targetDay
     }
 }
 

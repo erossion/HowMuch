@@ -68,6 +68,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -114,6 +115,7 @@ import kotlin.math.roundToLong
 internal fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockManager) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val state by viewModel.uiState.collectAsState()
     var preview by remember { mutableStateOf<ReconciliationPreview?>(null) }
     var repair by remember { mutableStateOf<com.howmuch.app.domain.engine.RepairPlan?>(null) }
     var undoPrompt by remember { mutableStateOf(false) }
@@ -341,8 +343,9 @@ internal fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMan
                     }
                         .sumOf { if (it.row.type == TransactionType.EXPENSE) -it.row.amountCents else it.row.amountCents }
                     val gap = cutoff.unexplainedCents ?: cutoff.deltaCents
+                    val hide = state.hideAmounts
                     Text("${rows.first().account?.name} · 基准 ${AmountFormatter.formatDateTimeShort(cutoff.occurredAt)}")
-                    Text("本组净变动 ${AmountFormatter.formatCentsPlain(net)}，若已覆盖则余额不变，差额由 ${AmountFormatter.formatCentsPlain(gap)} 变为 ${AmountFormatter.formatCentsPlain(gap-net)}")
+                    Text("本组净变动 ${com.howmuch.app.ui.theme.maskMoney(AmountFormatter.formatCentsPlain(net), hide)}，若已覆盖则余额不变，差额由 ${com.howmuch.app.ui.theme.maskMoney(AmountFormatter.formatCentsPlain(gap), hide)} 变为 ${com.howmuch.app.ui.theme.maskMoney(AmountFormatter.formatCentsPlain(gap-net), hide)}")
                     Row {
                         TextButton(onClick = { covered = covered - cutoff.id }) { Text(if (choice == null) "✓ 自动" else "自动") }
                         TextButton(onClick = { covered = covered + (cutoff.id to true) }) { Text(if (choice == true) "✓ 已覆盖" else "已覆盖") }
@@ -372,7 +375,7 @@ internal fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMan
                             Text("[${row.type.label}] ${row.merchant}", fontWeight = FontWeight.SemiBold)
                             Text("${AmountFormatter.formatDateTimeShort(row.occurredAt)} · ${row.paymentMethod.ifBlank { row.sourceLabel }}", style = MaterialTheme.typography.bodySmall)
                         }
-                        Text(AmountFormatter.formatSigned(row.amountCents, row.type), fontWeight = FontWeight.Bold)
+                        Text(com.howmuch.app.ui.theme.maskMoney(AmountFormatter.formatSigned(row.amountCents, row.type), state.hideAmounts), fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -394,12 +397,13 @@ internal fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMan
         }) { Text("确认撤回") } },
         dismissButton = { TextButton(onClick = { undoPrompt = false }) { Text("取消") } })
     repair?.let { plan ->
+        val hide = state.hideAmounts
         AlertDialog(onDismissRequest = { repair = null },
             title = { Text("修复预览 · ${plan.changes.size} 条") },
             text = {
                 LazyColumn {
-                    items(plan.impacts) { Text(it, fontWeight = FontWeight.Bold) }
-                    items(plan.protected) { Text(it,color=MaterialTheme.colorScheme.error) }
+                    items(plan.impacts) { Text(com.howmuch.app.ui.theme.maskEmbeddedMoney(it, hide), fontWeight = FontWeight.Bold) }
+                    items(plan.protected) { Text(com.howmuch.app.ui.theme.maskEmbeddedMoney(it, hide), color=MaterialTheme.colorScheme.error) }
                     items(plan.skipped.toList()) { Text("跳过 ${it.second} 条 · ${it.first}") }
                     item {
                         Text("只保留最近一次修复的撤回记录。手工更改和资料不足的流水需单独核实。")
@@ -410,8 +414,8 @@ internal fun BillImportPage(viewModel: MainViewModel, appLockManager: AppLockMan
                     }
                     items(plan.changes) { c ->
                         Text("${AmountFormatter.formatDateTimeShort(c.before.occurredAt)} · ${c.before.title} · ${c.why}")
-                        Text(AmountFormatter.formatSigned(c.before.baseAmountCents,c.before.type) + " → " +
-                            AmountFormatter.formatSigned(c.after.baseAmountCents,c.after.type))
+                        Text(com.howmuch.app.ui.theme.maskMoney(AmountFormatter.formatSigned(c.before.baseAmountCents,c.before.type), hide) + " → " +
+                            com.howmuch.app.ui.theme.maskMoney(AmountFormatter.formatSigned(c.after.baseAmountCents,c.after.type), hide))
                     }
                 }
             },

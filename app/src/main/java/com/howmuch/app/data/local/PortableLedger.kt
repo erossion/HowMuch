@@ -12,6 +12,29 @@ internal fun SupportSQLiteDatabase.number(query: String) = query(query).use { c 
     c.getLong(0)
 }
 internal fun SupportSQLiteDatabase.revision() = number("SELECT rev FROM book_stamp WHERE id=1")
+internal fun SupportSQLiteDatabase.statsRevision() = number("SELECT rev FROM stats_stamp WHERE id=1")
+
+data class BrokenPlanLink(
+    val planId: String,
+    val seriesId: String?,
+    val periodIndex: Int?,
+    val planTitle: String,
+    val linkedTxId: String,
+    val txStatus: String?,
+    val reason: String
+)
+
+data class LedgerHealthReport(
+    val brokenPlanLinks: List<BrokenPlanLink>,
+    val otherErrors: List<String>
+) {
+    val healthy: Boolean get() = brokenPlanLinks.isEmpty() && otherErrors.isEmpty()
+}
+
+class LedgerIntegrityException(
+    val report: LedgerHealthReport,
+    message: String
+) : IllegalStateException(message)
 
 internal data class Stamp(val time:Long,val rev:Long,val count:Long)
 private const val END = 0x454e4421
@@ -98,9 +121,21 @@ internal object PortableLedger {
     private fun columns(table: String, version: Int): List<String> =
         schemaFor(version)[table] ?: error("备份表不支持: $table")
 
-    fun export(db:SupportSQLiteDatabase, target:File, password:String, version:Int=CURRENT_PORTABLE_VERSION):Stamp {
-        val rev = if(version>=6) db.revision() else 0L
-        val stamp = Stamp(System.currentTimeMillis(),rev,db.number("SELECT count(*) FROM transactions WHERE deletedAt IS NULL"))
+    fun export(
+        db: SupportSQLiteDatabase,
+        target: File,
+        password: String,
+        version: Int = CURRENT_PORTABLE_VERSION,
+        validateSemantics: Boolean = false
+    ): Stamp {
+        val rev = if (version >= 6) db.revision() else 0L
+        if (validateSemantics && version >= CURRENT_PORTABLE_VERSION) {
+            val report = diagnoseHealth(db)
+            if (!report.healthy) {
+                throw LedgerIntegrityException(report, "检测到账本完整性异常，已暂停导出并保留健康旧档")
+            }
+        }
+        val stamp = Stamp(System.currentTimeMillis(), rev, db.number("SELECT count(*) FROM transactions WHERE deletedAt IS NULL"))
         val tmp = File.createTempFile("export-", ".partial",target.parentFile)
         val hash = MessageDigest.getInstance("SHA-256")
         try {
@@ -194,16 +229,14 @@ internal object PortableLedger {
             stamp
         }
 
-    fun validate(db:SupportSQLiteDatabase) {
-        check(db.number("SELECT count(*) FROM accounts")>0 && db.number("SELECT count(*) FROM categories")>0)
-        for(sql in listOf(
-            "schedules WHERE id='' OR (seriesId IS NULL)!=(periodIndex IS NULL) OR periodIndex<0 OR (seriesId IS NOT NULL AND seriesId NOT IN (SELECT id FROM schedule_series)) OR (linked IS NOT NULL AND (closed=0 OR linked NOT IN (SELECT id FROM transactions WHERE deletedAt IS NULL AND status='BOOKED')))",
-            "schedule_series WHERE id='' OR frequency NOT IN ('WEEK','MONTH') OR revision<1 OR paused NOT IN (0,1) OR stopped NOT IN (0,1) OR (SELECT count(*) FROM schedules WHERE seriesId=schedule_series.id AND closed=0)<>(1-stopped)",
-            """schedule_series s WHERE NOT EXISTS(SELECT 1 FROM schedules WHERE seriesId=s.id)
+    private val scheduleAndEntryChecks = listOf(
+        "schedules WHERE id='' OR (seriesId IS NULL)!=(periodIndex IS NULL) OR periodIndex<0 OR (seriesId IS NOT NULL AND seriesId NOT IN (SELECT id FROM schedule_series)) OR (linked IS NOT NULL AND (closed=0 OR linked NOT IN (SELECT id FROM transactions WHERE deletedAt IS NULL AND status='BOOKED')))",
+        "schedule_series WHERE id='' OR frequency NOT IN ('WEEK','MONTH') OR revision<1 OR paused NOT IN (0,1) OR stopped NOT IN (0,1) OR (SELECT count(*) FROM schedules WHERE seriesId=schedule_series.id AND closed=0)<>(1-stopped)",
+        """schedule_series s WHERE NOT EXISTS(SELECT 1 FROM schedules WHERE seriesId=s.id)
                 OR (SELECT count(*) FROM schedules WHERE seriesId=s.id) <>
                    (SELECT max(periodIndex)+1 FROM schedules WHERE seriesId=s.id)
                 OR (SELECT count(*) FROM schedules WHERE seriesId=s.id AND closeReason='STOPPED')<>stopped""",
-            """schedules WHERE closed NOT IN (0,1) OR reminded NOT IN (0,1)
+        """schedules WHERE closed NOT IN (0,1) OR reminded NOT IN (0,1)
                 OR (seriesId IS NULL AND closeReason IS NOT NULL)
                 OR (seriesId IS NOT NULL AND (periodIndex>=100000 OR
                   (closed=0 AND closeReason IS NOT NULL) OR
@@ -211,15 +244,121 @@ internal object PortableLedger {
                   (linked IS NOT NULL AND closeReason<>'LINKED') OR (linked IS NULL AND closeReason='LINKED') OR
                   ((closed=0 OR closeReason='STOPPED') AND EXISTS(SELECT 1 FROM schedules later
                     WHERE later.seriesId=schedules.seriesId AND later.periodIndex>schedules.periodIndex))))""",
-            "transactions WHERE accountId NOT IN (SELECT id FROM accounts) OR targetAccountId NOT IN (SELECT id FROM accounts) OR baseAmountCents<0 OR originalAmountCents<0",
-            "balance_calibration_logs WHERE accountId NOT IN (SELECT id FROM accounts)",
-            "transaction_tags WHERE transactionId NOT IN (SELECT id FROM transactions) OR tagId NOT IN (SELECT id FROM tags)",
-            "transactions t WHERE (SELECT COUNT(*) FROM ledger_entries e WHERE e.transactionId=t.id) <> CASE WHEN deletedAt IS NOT NULL OR status<>'BOOKED' THEN 0 WHEN type='TRANSFER' AND targetAccountId IS NOT NULL THEN 2 ELSE 1 END",
-            """ledger_entries e LEFT JOIN transactions t ON t.id=e.transactionId WHERE t.id IS NULL OR
+        "transactions t WHERE (SELECT COUNT(*) FROM ledger_entries e WHERE e.transactionId=t.id) <> CASE WHEN deletedAt IS NOT NULL OR status<>'BOOKED' THEN 0 WHEN type='TRANSFER' AND targetAccountId IS NOT NULL THEN 2 ELSE 1 END",
+        """ledger_entries e LEFT JOIN transactions t ON t.id=e.transactionId WHERE t.id IS NULL OR
                t.baseAmountCents<=0 OR e.occurredAt<>coalesce(t.fundsAt,t.occurredAt) OR
                NOT (e.accountId=t.accountId AND e.deltaCents=CASE WHEN t.type IN ('EXPENSE','TRANSFER') THEN -t.baseAmountCents ELSE t.baseAmountCents END
                OR t.type='TRANSFER' AND t.targetAccountId IS NOT NULL AND e.accountId=t.targetAccountId AND e.deltaCents=t.baseAmountCents)"""
-        )) check(db.number("SELECT EXISTS(SELECT 1 FROM $sql)")==0L)
+    )
+
+    private val referenceChecks = listOf(
+        "transactions WHERE accountId NOT IN (SELECT id FROM accounts) OR targetAccountId NOT IN (SELECT id FROM accounts) OR baseAmountCents<0 OR originalAmountCents<0",
+        "balance_calibration_logs WHERE accountId NOT IN (SELECT id FROM accounts)",
+        "transaction_tags WHERE transactionId NOT IN (SELECT id FROM transactions) OR tagId NOT IN (SELECT id FROM tags)"
+    )
+
+    fun validateScheduleAndEntryIntegrity(db: SupportSQLiteDatabase) {
+        for (sql in scheduleAndEntryChecks) {
+            check(db.number("SELECT EXISTS(SELECT 1 FROM $sql)") == 0L)
+        }
+    }
+
+    fun diagnoseHealth(db: SupportSQLiteDatabase): LedgerHealthReport {
+        val broken = mutableListOf<BrokenPlanLink>()
+        val other = mutableListOf<String>()
+        val json = kotlinx.serialization.json.Json
+        try {
+            db.query(
+                """SELECT p.id, p.seriesId, p.periodIndex, p.draft, p.linked, p.closed,
+                          t.id, t.status, t.deletedAt, t.ledgerId, t.type, t.accountId,
+                          t.targetAccountId, t.originalCurrency, t.originalAmountCents, t.baseAmountCents
+                   FROM schedules AS p
+                   LEFT JOIN transactions AS t ON t.id = p.linked
+                   WHERE p.linked IS NOT NULL"""
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val planId = c.getString(0)
+                    val seriesId = if (c.isNull(1)) null else c.getString(1)
+                    val periodIndex = if (c.isNull(2)) null else c.getInt(2)
+                    val draftJson = c.getString(3)
+                    val linkedId = c.getString(4)
+                    val closed = c.getInt(5) != 0
+                    val txId = if (c.isNull(6)) null else c.getString(6)
+                    val txStatus = if (c.isNull(7)) null else c.getString(7)
+                    val txDeleted = !c.isNull(8)
+                    val tpl = runCatching {
+                        json.decodeFromString<com.howmuch.app.data.local.entity.TransactionEntity>(draftJson)
+                    }.getOrNull()
+                    if (tpl == null) {
+                        broken += BrokenPlanLink(planId, seriesId, periodIndex, "损坏计划", linkedId, txStatus, "计划模板解析失败")
+                        continue
+                    }
+                    val reason = when {
+                        !closed -> "计划仍为未关闭但已挂接流水"
+                        txId == null -> "关联的流水已不存在"
+                        txDeleted -> "关联的流水已被删除"
+                        txStatus != "BOOKED" -> "关联流水状态异常（当前：$txStatus）"
+                        else -> {
+                            val ledgerId = c.getString(9)
+                            val txType = c.getString(10)
+                            val accId = c.getString(11)
+                            val targetId = if (c.isNull(12)) null else c.getString(12)
+                            val currency = c.getString(13)
+                            val originalAmount = c.getLong(14)
+                            val baseAmount = c.getLong(15)
+                            when {
+                                tpl.ledgerId != ledgerId -> "关联流水账本与计划不符"
+                                tpl.type.name != txType -> "关联流水类型与计划不符"
+                                tpl.accountId != accId || tpl.targetAccountId != targetId -> "关联流水账户与计划不符"
+                                !tpl.originalCurrency.equals(currency, ignoreCase = true) ||
+                                    tpl.originalAmountCents != originalAmount -> "关联流水原币金额与计划不符"
+                                tpl.originalCurrency.equals("CNY", ignoreCase = true) &&
+                                    tpl.baseAmountCents != baseAmount -> "关联流水人民币金额与计划不符"
+                                else -> null
+                            }
+                        }
+                    }
+                    if (reason != null) {
+                        broken += BrokenPlanLink(planId, seriesId, periodIndex, tpl.title, linkedId, txStatus, reason)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            other += "计划关联扫描失败：${e.message ?: "数据库读取异常"}"
+        }
+        val checkLabels = listOf(
+            "基础账户或分类缺失" to { db.number("SELECT count(*) FROM accounts") > 0 && db.number("SELECT count(*) FROM categories") > 0 },
+            "计划与流水引用异常" to {
+                db.number(
+                    """SELECT EXISTS(SELECT 1 FROM schedules WHERE id='' OR (seriesId IS NULL)!=(periodIndex IS NULL) OR periodIndex<0
+                       OR (seriesId IS NOT NULL AND seriesId NOT IN (SELECT id FROM schedule_series)))"""
+                ) == 0L
+            },
+            "循环计划系列状态异常" to {
+                db.number("SELECT EXISTS(SELECT 1 FROM ${scheduleAndEntryChecks[1]})") == 0L &&
+                    db.number("SELECT EXISTS(SELECT 1 FROM ${scheduleAndEntryChecks[2]})") == 0L &&
+                    db.number("SELECT EXISTS(SELECT 1 FROM ${scheduleAndEntryChecks[3]})") == 0L
+            },
+            "流水外键或金额异常" to { db.number("SELECT EXISTS(SELECT 1 FROM ${referenceChecks[0]})") == 0L },
+            "余额校准账户引用异常" to { db.number("SELECT EXISTS(SELECT 1 FROM ${referenceChecks[1]})") == 0L },
+            "标签关联引用异常" to { db.number("SELECT EXISTS(SELECT 1 FROM ${referenceChecks[2]})") == 0L },
+            "复式分录数量或金额不一致" to {
+                db.number("SELECT EXISTS(SELECT 1 FROM ${scheduleAndEntryChecks[4]})") == 0L &&
+                    db.number("SELECT EXISTS(SELECT 1 FROM ${scheduleAndEntryChecks[5]})") == 0L
+            }
+        )
+        for ((label, checkFn) in checkLabels) {
+            val ok = runCatching(checkFn).getOrDefault(false)
+            if (!ok) other += label
+        }
+        return LedgerHealthReport(broken, other)
+    }
+
+    fun validate(db:SupportSQLiteDatabase) {
+        check(db.number("SELECT count(*) FROM accounts")>0 && db.number("SELECT count(*) FROM categories")>0)
+        for (sql in scheduleAndEntryChecks + referenceChecks) {
+            check(db.number("SELECT EXISTS(SELECT 1 FROM $sql)") == 0L)
+        }
     }
 
     fun copy(source:SupportSQLiteDatabase,db:SupportSQLiteDatabase) {

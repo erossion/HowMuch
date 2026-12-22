@@ -1,7 +1,10 @@
 package com.howmuch.app.data.repository
 
 import com.howmuch.app.data.local.HowMuchDatabase
+import com.howmuch.app.data.local.PortableLedger
+import com.howmuch.app.data.local.Schedule
 import com.howmuch.app.data.local.entity.*
+import com.howmuch.app.domain.engine.acceptsLinkedTransaction
 import kotlinx.serialization.json.Json
 import java.util.UUID
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -30,6 +33,7 @@ internal suspend fun HowMuchDatabase.revertLatest(token: String): List<String> {
     val parts = history.parts(token)
     require(parts.isNotEmpty()) { "已有后续记账，未执行撤销" }
     val transactions = mutableListOf<String>()
+    val schedules = mutableListOf<String>()
     for (part in parts) {
         val old = Json.decodeFromString(PreviousValues.serializer(),part.payload)
         val id = old.id
@@ -56,7 +60,10 @@ internal suspend fun HowMuchDatabase.revertLatest(token: String): List<String> {
             "log" -> old.calibration?.let { balanceCalibrationDao().upsert(it) } ?: history.removeLog(id)
             "rule" -> old.rule?.let { merchantCategoryRuleDao().upsert(it) } ?: history.removeRule(id)
             "series" -> old.series?.let { timeline().saveSeries(it) } ?: timeline().removeSeries(id)
-            "schedule" -> old.plan?.let { timeline().save(it) } ?: timeline().removePlan(id)
+            "schedule" -> {
+                schedules += id
+                old.plan?.let { timeline().save(it) } ?: timeline().removePlan(id)
+            }
             "raw" -> when {
                 !old.rawExisted -> rawEventDao().deleteById(id)
                 old.rawMerged!=null && old.rawUpdated!=null -> history.restoreEvent(id,old.rawOwner,old.rawMerged,old.rawUpdated)
@@ -64,6 +71,21 @@ internal suspend fun HowMuchDatabase.revertLatest(token: String): List<String> {
             }
         }
     }
+    val checkedPlans = linkedMapOf<String, com.howmuch.app.data.local.Schedule>()
+    for (txId in transactions.distinct()) {
+        timeline().linked(txId)?.let { checkedPlans[it.id] = it }
+    }
+    for (planId in schedules.distinct()) {
+        timeline().plan(planId)?.let { checkedPlans[it.id] = it }
+    }
+    for (plan in checkedPlans.values) {
+        val linkedId = plan.linked ?: continue
+        val tx = transactionDao().getById(linkedId)
+        require(plan.closed && tx != null && plan.acceptsLinkedTransaction(tx)) {
+            "撤销将破坏计划关联，已取消撤销"
+        }
+    }
+    com.howmuch.app.data.local.PortableLedger.validateScheduleAndEntryIntegrity(openHelper.writableDatabase)
     if (history.repairToken() == token) history.clearRepair()
     history.clearUndo()
     return transactions

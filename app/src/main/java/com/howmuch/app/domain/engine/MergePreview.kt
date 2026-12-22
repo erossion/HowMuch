@@ -32,7 +32,10 @@ data class MergeImpactPreview(
     val primaryButtonLabel: String,
     val requiresSecondConfirm: Boolean = false,
     val explanation: String
-)
+) {
+    fun actionLabel(hideAmounts: Boolean): String =
+        if (hideAmounts && caseKind == MergeCaseKind.B_BOOK_ONCE) "合并并入账" else primaryButtonLabel
+}
 
 data class MergeExecutionResult(
     val succeeded: Boolean,

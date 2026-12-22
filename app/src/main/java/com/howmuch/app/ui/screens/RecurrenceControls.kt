@@ -14,7 +14,7 @@ import kotlinx.serialization.json.Json
 import com.howmuch.app.data.local.entity.TransactionEntity
 
 @Composable
-internal fun RecurrenceControls(vm:MainViewModel,plan:Schedule) {
+internal fun RecurrenceControls(vm: MainViewModel, plan: Schedule, hideAmounts: Boolean = false) {
     val all by vm.series.collectAsState()
     val item=all.find { it.id==plan.seriesId }
     if(plan.seriesId!=null && item==null) return
@@ -28,8 +28,12 @@ internal fun RecurrenceControls(vm:MainViewModel,plan:Schedule) {
         val next=BookTime(item.dateAt(requireNotNull(plan.periodIndex)+1),draft.dateOnly)
         val rule=Json.decodeFromString<TransactionEntity>(item.draft)
         val frequency=if(item.frequency=="MONTH") "每月" else "每周"
+        val nextAmount = com.howmuch.app.ui.theme.maskMoney(
+            rule.originalAmountCents.toBigDecimal().movePointLeft(2).toPlainString() + " " + rule.originalCurrency,
+            hideAmounts
+        )
         Text(frequency+" · 第 "+(plan.periodIndex+1)+" 期"+(if(item.paused) " · 提醒暂停" else "")+
-            "\n下期 "+next.display()+" · "+rule.originalAmountCents.toBigDecimal().movePointLeft(2)+" "+rule.originalCurrency,
+            "\n下期 "+next.display()+" · "+nextAmount,
             style=MaterialTheme.typography.bodySmall)
         if(due.size>1) Text("已有 "+due.size+" 期到期，核对从最早一期开始",color=MaterialTheme.colorScheme.primary)
     }

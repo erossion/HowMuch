@@ -76,7 +76,9 @@ import com.howmuch.app.domain.engine.MergeExecutionResult
 import com.howmuch.app.domain.engine.MergeImpactPreview
 import com.howmuch.app.domain.engine.bookTime
 import com.howmuch.app.domain.engine.formatAccountLabel
+import com.howmuch.app.domain.engine.isFxBaseMismatchWith
 import com.howmuch.app.domain.engine.mergeBlock
+import com.howmuch.app.domain.engine.sameOriginalPayment
 import com.howmuch.app.domain.engine.samePayment
 import com.howmuch.app.domain.engine.statementPair
 import com.howmuch.app.domain.engine.template
@@ -91,6 +93,9 @@ import com.howmuch.app.ui.MainViewModel
 import com.howmuch.app.ui.components.MiniStatusPill
 import com.howmuch.app.ui.theme.colorForTransactionType
 import com.howmuch.app.ui.theme.iconForCategoryKey
+import com.howmuch.app.ui.theme.maskEmbeddedMoney
+import com.howmuch.app.ui.theme.maskMoney
+import com.howmuch.app.ui.theme.maskedMoneySemantics
 import com.howmuch.app.ui.theme.parseCategoryColor
 import com.howmuch.app.ui.theme.tabularNumberStyle
 import com.howmuch.app.ui.theme.warningColor
@@ -118,6 +123,7 @@ fun SingleDuplicateReconcileSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
+    val hide = state.hideAmounts
     val accountMap = remember(state.accounts) { state.accounts.associateBy { it.id } }
 
     var chosen by remember(group.pairKey) { mutableStateOf(group.alternatives.size <= 1) }
@@ -153,6 +159,7 @@ fun SingleDuplicateReconcileSheet(
                 remainingGroups = state.duplicateSuspects.size,
                 remainingPending = state.pendingReviewCount,
                 lastOperationToken = lastOperationToken,
+                hideAmounts = hide,
                 onViewLedger = {
                     onDismiss()
                     onViewLedger()
@@ -185,9 +192,10 @@ fun SingleDuplicateReconcileSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${effectiveGroup.duplicate.title} · ${AmountFormatter.formatSigned(effectiveGroup.duplicate.baseAmountCents, effectiveGroup.duplicate.type, effectiveGroup.duplicate.originalAmountCents, effectiveGroup.duplicate.originalCurrency)}",
+                        text = "${effectiveGroup.duplicate.title} · ${maskMoney(AmountFormatter.formatSigned(effectiveGroup.duplicate.baseAmountCents, effectiveGroup.duplicate.type, effectiveGroup.duplicate.originalAmountCents, effectiveGroup.duplicate.originalCurrency), hide)}",
                         style = tabularNumberStyle(MaterialTheme.typography.bodySmall, bold = true),
-                        color = colorForTransactionType(effectiveGroup.duplicate.type)
+                        color = colorForTransactionType(effectiveGroup.duplicate.type),
+                        modifier = Modifier.maskedMoneySemantics(hide)
                     )
                 }
                 IconButton(enabled = !submitting, onClick = onDismiss) {
@@ -209,10 +217,10 @@ fun SingleDuplicateReconcileSheet(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = effectiveGroup.reason,
+                        text = maskEmbeddedMoney(effectiveGroup.reason, hide),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).maskedMoneySemantics(hide)
                     )
                 }
 
@@ -256,9 +264,10 @@ fun SingleDuplicateReconcileSheet(
                                         )
                                         Text(
                                             text = "$acct · ${if (candidate.dateOnly) "仅日期" else AmountFormatter.formatDateTimeShort(candidate.occurredAt)}" +
-                                                (balance?.let { " · 汇报余额 ${AmountFormatter.formatCentsPlain(it)}" } ?: ""),
+                                                (balance?.let { " · 汇报余额 ${maskMoney(AmountFormatter.formatCentsPlain(it), hide)}" } ?: ""),
                                             style = tabularNumberStyle(MaterialTheme.typography.bodySmall),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.maskedMoneySemantics(hide && balance != null)
                                         )
                                     }
                                     MiniStatusPill(
@@ -310,7 +319,7 @@ fun SingleDuplicateReconcileSheet(
                 if (currentPreview == null) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 } else {
-                    MergeImpactCard(currentPreview)
+                    MergeImpactCard(currentPreview, hide)
                 }
 
                 if (secondConfirm && preview != null) {
@@ -333,10 +342,11 @@ fun SingleDuplicateReconcileSheet(
                                 text = if (preview!!.caseKind == MergeCaseKind.D_REVERSAL_DUPLICATE) {
                                     "将冲回 1 笔重复支出并保留两份凭据，账面仅保留 1 笔有效分录。仅更新账本，不会向银行发起退款。"
                                 } else {
-                                    preview!!.explanation
+                                    maskEmbeddedMoney(preview!!.explanation, hide)
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.maskedMoneySemantics(hide)
                             )
                         }
                     }
@@ -379,7 +389,7 @@ fun SingleDuplicateReconcileSheet(
                 submitting -> "正在写入账本..."
                 secondConfirm && currentPreview?.caseKind == MergeCaseKind.D_REVERSAL_DUPLICATE -> "确认冲回并保留 1 笔"
                 secondConfirm -> "确认执行合并"
-                else -> currentPreview?.primaryButtonLabel ?: "计算影响中..."
+                else -> currentPreview?.actionLabel(hide) ?: "计算影响中..."
             }
 
             Button(
@@ -528,7 +538,7 @@ private fun EvidenceCompareCard(
 }
 
 @Composable
-private fun MergeImpactCard(preview: MergeImpactPreview) {
+private fun MergeImpactCard(preview: MergeImpactPreview, hideAmounts: Boolean) {
     val isWarn = preview.caseKind in setOf(
         MergeCaseKind.BLOCKED,
         MergeCaseKind.D_REVERSAL_DUPLICATE,
@@ -568,21 +578,24 @@ private fun MergeImpactCard(preview: MergeImpactPreview) {
             if (preview.balanceBeforeCents != null && preview.balanceAfterCents != null) {
                 val label = if (preview.isCreditCardBalance) "账面欠款" else "账面余额"
                 Text(
-                    text = "$label：${AmountFormatter.formatCentsPlain(preview.balanceBeforeCents)} → ${AmountFormatter.formatCentsPlain(preview.balanceAfterCents)}",
+                    text = "$label：${maskMoney(AmountFormatter.formatCentsPlain(preview.balanceBeforeCents), hideAmounts)} → ${maskMoney(AmountFormatter.formatCentsPlain(preview.balanceAfterCents), hideAmounts)}",
                     style = tabularNumberStyle(MaterialTheme.typography.titleLarge, bold = true),
-                    color = if (isWarn) warningColor() else MaterialTheme.colorScheme.onPrimaryContainer
+                    color = if (isWarn) warningColor() else MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.maskedMoneySemantics(hideAmounts)
                 )
             } else if (preview.uncertaintyNote != null) {
                 Text(
-                    text = "暂不预估精确余额：${preview.uncertaintyNote}",
+                    text = "暂不预估精确余额：${maskEmbeddedMoney(preview.uncertaintyNote, hideAmounts)}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (isWarn) warningColor() else MaterialTheme.colorScheme.onPrimaryContainer
+                    color = if (isWarn) warningColor() else MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.maskedMoneySemantics(hideAmounts)
                 )
             }
             Text(
-                text = preview.explanation,
+                text = maskEmbeddedMoney(preview.explanation, hideAmounts),
                 style = MaterialTheme.typography.bodySmall,
-                color = if (isWarn) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onPrimaryContainer
+                color = if (isWarn) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.maskedMoneySemantics(hideAmounts)
             )
         }
     }
@@ -594,6 +607,7 @@ private fun MergeResultReceiptContent(
     remainingGroups: Int,
     remainingPending: Int,
     lastOperationToken: String?,
+    hideAmounts: Boolean,
     onViewLedger: () -> Unit,
     onUndo: (String) -> Unit,
     onDone: () -> Unit
@@ -623,9 +637,10 @@ private fun MergeResultReceiptContent(
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = result.message,
+            text = maskEmbeddedMoney(result.message, hideAmounts),
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.maskedMoneySemantics(hideAmounts)
         )
         Surface(
             shape = RoundedCornerShape(16.dp),
@@ -634,8 +649,16 @@ private fun MergeResultReceiptContent(
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (preview?.balanceBeforeCents != null && preview.balanceAfterCents != null) {
-                    ReceiptRow("操作前 · ${preview.affectedAccountName ?: "账户"}", AmountFormatter.formatCentsPlain(preview.balanceBeforeCents))
-                    ReceiptRow("操作后 · ${preview.affectedAccountName ?: "账户"}", AmountFormatter.formatCentsPlain(preview.balanceAfterCents))
+                    ReceiptRow(
+                        "操作前 · ${preview.affectedAccountName ?: "账户"}",
+                        maskMoney(AmountFormatter.formatCentsPlain(preview.balanceBeforeCents), hideAmounts),
+                        hideSemantics = hideAmounts
+                    )
+                    ReceiptRow(
+                        "操作后 · ${preview.affectedAccountName ?: "账户"}",
+                        maskMoney(AmountFormatter.formatCentsPlain(preview.balanceAfterCents), hideAmounts),
+                        hideSemantics = hideAmounts
+                    )
                 }
                 if (preview != null) {
                     ReceiptRow("有效分录变化", "${preview.bookedBefore} 笔 → ${preview.bookedAfter} 笔")
@@ -657,10 +680,14 @@ private fun MergeResultReceiptContent(
 }
 
 @Composable
-private fun ReceiptRow(label: String, value: String) {
+private fun ReceiptRow(label: String, value: String, hideSemantics: Boolean = false) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, style = tabularNumberStyle(MaterialTheme.typography.bodySmall, bold = true))
+        Text(
+            value,
+            style = tabularNumberStyle(MaterialTheme.typography.bodySmall, bold = true),
+            modifier = Modifier.maskedMoneySemantics(hideSemantics)
+        )
     }
 }
 
@@ -680,7 +707,9 @@ fun PendingCenterSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val hide = state.hideAmounts
     var activeTab by remember(initialTab) { mutableStateOf(initialTab) }
+    var confirmingId by remember { mutableStateOf<String?>(null) }
     val accountMap = remember(state.accounts) { state.accounts.associateBy { it.id } }
 
     val uncatIds = remember { listOf(SeedData.CAT_EXPENSE_UNCATEGORIZED, SeedData.CAT_INCOME_UNCATEGORIZED) }
@@ -798,9 +827,10 @@ fun PendingCenterSheet(
                                         ) {
                                             Text(tx.title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                                             Text(
-                                                if (tx.baseAmountCents == 0L) "待补金额" else AmountFormatter.formatSigned(tx.baseAmountCents, tx.type),
+                                                if (tx.baseAmountCents == 0L) "待补金额" else maskMoney(AmountFormatter.formatSigned(tx.baseAmountCents, tx.type), hide),
                                                 style = tabularNumberStyle(MaterialTheme.typography.titleSmall, bold = true),
-                                                color = if (tx.baseAmountCents == 0L) warningColor() else colorForTransactionType(tx.type)
+                                                color = if (tx.baseAmountCents == 0L) warningColor() else colorForTransactionType(tx.type),
+                                                modifier = Modifier.maskedMoneySemantics(hide && tx.baseAmountCents > 0L)
                                             )
                                         }
                                         val acctText = if (tx.unknownAccount) "资金账户待定" else accountMap[tx.accountId]?.let { formatAccountLabel(it) } ?: "未知账户"
@@ -825,9 +855,21 @@ fun PendingCenterSheet(
                                                     Text("选择账户并入账")
                                                 }
                                             } else if (tx.baseAmountCents > 0L && !tx.hasReviewReason) {
-                                                Button(onClick = {
-                                                    vm.confirmPendingTransaction(tx.id)
-                                                }) { Text("确认入账") }
+                                                Button(
+                                                    enabled = confirmingId == null && !processing,
+                                                    onClick = {
+                                                        if (confirmingId != null || processing) return@Button
+                                                        confirmingId = tx.id
+                                                        scope.launch {
+                                                            val res = try {
+                                                                vm.confirmPendingTransactionChecked(tx.id, tx.syncVersion)
+                                                            } finally {
+                                                                confirmingId = null
+                                                            }
+                                                            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                                                        }
+                                                    }
+                                                ) { Text(if (confirmingId == tx.id) "入账中..." else "确认入账") }
                                             }
                                         }
                                     }
@@ -904,16 +946,18 @@ fun PendingCenterSheet(
                                                 else MaterialTheme.colorScheme.onPrimaryContainer
                                             )
                                             Text(
-                                                AmountFormatter.formatSigned(group.duplicate.baseAmountCents, group.duplicate.type),
+                                                maskMoney(AmountFormatter.formatSigned(group.duplicate.baseAmountCents, group.duplicate.type), hide),
                                                 style = tabularNumberStyle(MaterialTheme.typography.titleSmall, bold = true),
-                                                color = colorForTransactionType(group.duplicate.type)
+                                                color = colorForTransactionType(group.duplicate.type),
+                                                modifier = Modifier.maskedMoneySemantics(hide)
                                             )
                                         }
                                         Text(group.duplicate.title, style = MaterialTheme.typography.titleSmall)
                                         Text(
-                                            text = group.reason,
+                                            text = maskEmbeddedMoney(group.reason, hide),
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.maskedMoneySemantics(hide)
                                         )
                                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                                             TextButton(onClick = { onOpenDuplicateGroup(group) }) {
@@ -961,9 +1005,10 @@ fun PendingCenterSheet(
                                             Text(tx.title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                                             Spacer(Modifier.width(8.dp))
                                             Text(
-                                                AmountFormatter.formatSigned(tx.baseAmountCents, tx.type),
+                                                maskMoney(AmountFormatter.formatSigned(tx.baseAmountCents, tx.type), hide),
                                                 style = tabularNumberStyle(MaterialTheme.typography.titleSmall, bold = true),
-                                                color = colorForTransactionType(tx.type)
+                                                color = colorForTransactionType(tx.type),
+                                                modifier = Modifier.maskedMoneySemantics(hide)
                                             )
                                         }
                                         Row(
@@ -1029,6 +1074,7 @@ fun PendingCenterSheet(
                             PlanPendingItem(vm = vm, state = state, plan = plan)
                         }
                         items(unresolvedLogs, key = { "cal_" + it.id }) { log ->
+                            val diffText = java.math.BigDecimal.valueOf(log.unexplainedCents ?: log.deltaCents, 2).toPlainString() + " 元"
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = MaterialTheme.colorScheme.secondaryContainer,
@@ -1042,9 +1088,10 @@ fun PendingCenterSheet(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("未解释余额差额", style = MaterialTheme.typography.titleSmall)
                                         Text(
-                                            log.note + "\n差额 " +
-                                                java.math.BigDecimal.valueOf(log.unexplainedCents ?: log.deltaCents, 2).toPlainString() + " 元",
-                                            style = MaterialTheme.typography.bodySmall
+                                            if (hide) "已自动校准余额（金额已隐藏）\n差额 ${maskMoney(diffText, true)}"
+                                            else "${log.note}\n差额 $diffText",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.maskedMoneySemantics(hide)
                                         )
                                     }
                                     TextButton(onClick = { onResolveCalibrationLog(log) }) { Text("已知晓") }
@@ -1067,8 +1114,9 @@ fun PendingCenterSheet(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "${tx.title} · ${AmountFormatter.formatSigned(tx.baseAmountCents, tx.type)}\n不会默认记入现金账户，请确认实际扣/收款账户。",
-                        style = MaterialTheme.typography.bodySmall
+                        "${tx.title} · ${maskMoney(AmountFormatter.formatSigned(tx.baseAmountCents, tx.type), hide)}\n不会默认记入现金账户，请确认实际扣/收款账户。",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.maskedMoneySemantics(hide)
                     )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         candidates.forEach { acc ->
@@ -1119,8 +1167,10 @@ fun PendingCenterSheet(
                             val time=java.time.Instant.ofEpochMilli(tx.occurredAt).atZone(java.time.ZoneId.of("Asia/Shanghai"))
                                 .format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm:ss"))
                             Text((if(tx.status==TransactionStatus.BOOKED) "保留 " else "补充 ")+time+" · "+tx.mergedSources+
-                                " · "+(tx.merchant?:tx.title)+" · "+AmountFormatter.formatSigned(tx.baseAmountCents,tx.type)+
-                                " · "+accountMap[tx.accountId]?.let { formatAccountLabel(it) },style=MaterialTheme.typography.bodySmall)
+                                " · "+(tx.merchant?:tx.title)+" · "+maskMoney(AmountFormatter.formatSigned(tx.baseAmountCents,tx.type), hide)+
+                                " · "+accountMap[tx.accountId]?.let { formatAccountLabel(it) },
+                                style=MaterialTheme.typography.bodySmall,
+                                modifier=Modifier.maskedMoneySemantics(hide))
                         }
                     }
                     HorizontalDivider()
@@ -1145,7 +1195,10 @@ fun PendingCenterSheet(
 @Composable
 private fun PlanPendingItem(vm: MainViewModel, state: MainUiState, plan: Schedule) {
     val draft = plan.template()
+    val hide = state.hideAmounts
+    val rejectedSet = remember(plan.rejected) { plan.rejected.split(",").filter { it.isNotBlank() }.toSet() }
     var entire by remember(plan.id) { mutableStateOf(false) }
+    var pendingFxResolve by remember(plan.id) { mutableStateOf<Pair<TransactionEntity, TransactionEntity?>?>(null) }
     val matches by produceState<List<TransactionEntity>?>(null, plan, state.revision, entire) {
         value = null
         value = vm.suggestions(plan, entire)
@@ -1159,8 +1212,9 @@ private fun PlanPendingItem(vm: MainViewModel, state: MainUiState, plan: Schedul
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(draft.title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                 Text(
-                    AmountFormatter.formatCentsPlain(draft.originalAmountCents, draft.originalCurrency),
-                    style = tabularNumberStyle(MaterialTheme.typography.titleSmall, bold = true)
+                    maskMoney(AmountFormatter.formatCentsPlain(draft.originalAmountCents, draft.originalCurrency), hide),
+                    style = tabularNumberStyle(MaterialTheme.typography.titleSmall, bold = true),
+                    modifier = Modifier.maskedMoneySemantics(hide)
                 )
             }
             Text(
@@ -1171,9 +1225,12 @@ private fun PlanPendingItem(vm: MainViewModel, state: MainUiState, plan: Schedul
             )
             if (matches == null) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             matches.orEmpty().forEach { row ->
+                val fxMismatch = draft.isFxBaseMismatchWith(row)
                 val pair = state.duplicateSuspects.singleOrNull { group ->
-                    group.primary.id == row.id && group.alternatives.size <= 1 &&
-                        (group.duplicate.unknownAccount || draft.samePayment(group.duplicate)) &&
+                    group.primary.id == row.id &&
+                        group.alternatives.size <= 1 &&
+                        group.duplicate.id !in rejectedSet &&
+                        (group.duplicate.unknownAccount || draft.sameOriginalPayment(group.duplicate)) &&
                         mergeBlock(row, group.duplicate) == null
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1187,18 +1244,50 @@ private fun PlanPendingItem(vm: MainViewModel, state: MainUiState, plan: Schedul
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f)
                         )
-                        TextButton(onClick = { vm.resolve(plan, row) }) {
+                        TextButton(onClick = {
+                            if (fxMismatch) {
+                                pendingFxResolve = row to null
+                            } else {
+                                vm.resolve(plan, row)
+                            }
+                        }) {
                             Text(if (row.status == TransactionStatus.BOOKED) "关联已有" else "核对并入账")
                         }
                         TextButton(onClick = { vm.resolve(plan, row, "reject") }) { Text("不匹配") }
                     }
+                    if (fxMismatch) {
+                        val diff = row.baseAmountCents - draft.baseAmountCents
+                        val diffSign = if (diff >= 0) "+" else "−"
+                        val absDiff = kotlin.math.abs(diff)
+                        Text(
+                            "外币折算差额 · 原币 ${maskMoney(AmountFormatter.formatCentsPlain(row.originalAmountCents, row.originalCurrency), hide)}" +
+                                " · 计划基币 ${maskMoney(AmountFormatter.formatCentsPlain(draft.baseAmountCents), hide)}" +
+                                " · 流水基币 ${maskMoney(AmountFormatter.formatCentsPlain(row.baseAmountCents), hide)}" +
+                                " · 差额 ${maskMoney("$diffSign${AmountFormatter.formatCentsPlain(absDiff)}", hide)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = warningColor(),
+                            modifier = Modifier.maskedMoneySemantics(hide)
+                        )
+                    }
                     if (pair != null) {
+                        val pairFxMismatch = fxMismatch || draft.isFxBaseMismatchWith(pair.duplicate)
                         Text(
                             "另一来源 · ${pair.duplicate.title} · ${pair.duplicate.bookTime().display()}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary
                         )
-                        TextButton(onClick = { vm.resolve(plan, row, companion = pair.duplicate) }) {
+                        TextButton(onClick = {
+                            if (pairFxMismatch) {
+                                pendingFxResolve = row to pair.duplicate
+                            } else {
+                                vm.resolve(
+                                    plan,
+                                    row,
+                                    companion = pair.duplicate,
+                                    expectedCandidateIds = matches.orEmpty().map { it.id }
+                                )
+                            }
+                        }) {
                             Text("同一笔，合并并完成计划")
                         }
                     }
@@ -1216,8 +1305,55 @@ private fun PlanPendingItem(vm: MainViewModel, state: MainUiState, plan: Schedul
                 }
                 if(plan.seriesId==null) TextButton(onClick = { vm.resolve(plan, action = "cancel") }) { Text("取消计划") }
             }
-            RecurrenceControls(vm,plan)
+            RecurrenceControls(vm, plan, hide)
         }
+    }
+
+    pendingFxResolve?.let { (row, companion) ->
+        val fxTarget = if (draft.isFxBaseMismatchWith(row)) row else companion ?: row
+        val diff = fxTarget.baseAmountCents - draft.baseAmountCents
+        val diffSign = if (diff >= 0) "+" else "−"
+        val absDiff = kotlin.math.abs(diff)
+        AlertDialog(
+            onDismissRequest = { pendingFxResolve = null },
+            title = { Text("确认外币折算差额") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "原币金额一致：${maskMoney(AmountFormatter.formatCentsPlain(fxTarget.originalAmountCents, fxTarget.originalCurrency), hide)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.maskedMoneySemantics(hide)
+                    )
+                    Text(
+                        "计划基币金额：${maskMoney(AmountFormatter.formatCentsPlain(draft.baseAmountCents), hide)}\n" +
+                            "流水基币金额：${maskMoney(AmountFormatter.formatCentsPlain(fxTarget.baseAmountCents), hide)}\n" +
+                            "差额：${maskMoney("$diffSign${AmountFormatter.formatCentsPlain(absDiff)}", hide)}",
+                        style = tabularNumberStyle(MaterialTheme.typography.bodySmall),
+                        modifier = Modifier.maskedMoneySemantics(hide)
+                    )
+                    Text(
+                        "确认后仅建立计划关联，不会重算汇率或改动账户余额。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = warningColor()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    pendingFxResolve = null
+                    vm.resolve(
+                        plan,
+                        row,
+                        companion = companion,
+                        allowFxDifference = true,
+                        expectedCandidateIds = if (companion != null) matches.orEmpty().map { it.id } else null
+                    )
+                }) { Text("核对汇率差额后关联") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingFxResolve = null }) { Text("取消") }
+            }
+        )
     }
 }
 

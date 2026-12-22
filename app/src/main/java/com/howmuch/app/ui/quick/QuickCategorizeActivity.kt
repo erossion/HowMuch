@@ -52,6 +52,8 @@ import com.howmuch.app.data.local.entity.TransactionEntity
 import com.howmuch.app.data.preferences.AppPreferencesRepository
 import com.howmuch.app.domain.engine.AccountingEngine
 import com.howmuch.app.domain.engine.LocalRuleCategoryClassifier
+import com.howmuch.app.domain.engine.TransactionSaveResult
+import com.howmuch.app.domain.engine.executeSafeTransactionSave
 import com.howmuch.app.domain.interfaces.AccountingStore
 import com.howmuch.app.domain.model.AmountFormatter
 import com.howmuch.app.domain.model.TransactionStatus
@@ -61,11 +63,16 @@ import com.howmuch.app.domain.model.hasReviewReason
 import com.howmuch.app.service.NotificationHubManager
 import com.howmuch.app.ui.security.AppLockManager
 import com.howmuch.app.ui.security.BiometricHelper
+import com.howmuch.app.ui.security.SessionPrivacyState
 import com.howmuch.app.ui.theme.HowMuchTheme
 import com.howmuch.app.ui.theme.colorForTransactionType
+import com.howmuch.app.ui.theme.maskMoney
+import com.howmuch.app.ui.theme.maskedMoneySemantics
 import com.howmuch.app.ui.theme.tabularNumberStyle
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.mutableIntStateOf
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -77,13 +84,20 @@ class QuickCategorizeActivity : FragmentActivity() {
     @Inject lateinit var preferencesRepository: AppPreferencesRepository
     @Inject lateinit var notificationHubManager: NotificationHubManager
     @Inject lateinit var appLockManager: AppLockManager
+    @Inject lateinit var sessionPrivacyState: SessionPrivacyState
 
     private var currentId by mutableStateOf("")
+    private var expectedVersion by mutableStateOf<Long?>(null)
+    private var launchSeq by mutableIntStateOf(0)
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         currentId = intent.getStringExtra(NotificationHubManager.EXTRA_TX_ID) ?: return finish()
+        expectedVersion = if (intent.hasExtra(NotificationHubManager.EXTRA_TX_VERSION)) {
+            intent.getLongExtra(NotificationHubManager.EXTRA_TX_VERSION, -1L).takeIf { it > 0L }
+        } else null
+        launchSeq++
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -95,12 +109,18 @@ class QuickCategorizeActivity : FragmentActivity() {
         }
 
         currentId = txId
+        expectedVersion = if (intent.hasExtra(NotificationHubManager.EXTRA_TX_VERSION)) {
+            intent.getLongExtra(NotificationHubManager.EXTRA_TX_VERSION, -1L).takeIf { it > 0L }
+        } else null
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
             HowMuchTheme {
-                androidx.compose.runtime.key(currentId) {
+                val hideAmounts by sessionPrivacyState.hideAmounts.collectAsState()
+                androidx.compose.runtime.key(currentId, launchSeq) {
                 QuickCategorizeHost(
                     txId = currentId,
+                    expectedVersion = expectedVersion,
+                    hideAmounts = hideAmounts,
                     activity = this,
                     store = store,
                     accountingEngine = accountingEngine,
@@ -120,6 +140,8 @@ class QuickCategorizeActivity : FragmentActivity() {
 @Composable
 private fun QuickCategorizeHost(
     txId: String,
+    expectedVersion: Long?,
+    hideAmounts: Boolean,
     activity: FragmentActivity,
     store: AccountingStore,
     accountingEngine: AccountingEngine,
@@ -133,6 +155,10 @@ private fun QuickCategorizeHost(
     var authorized by remember { mutableStateOf(false) }
     var authChecked by remember { mutableStateOf(false) }
     var tx by remember { mutableStateOf<TransactionEntity?>(null) }
+    var linkedPlanExists by remember { mutableStateOf(false) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
     var categories by remember { mutableStateOf<List<CategoryEntity>>(emptyList()) }
     var allTags by remember { mutableStateOf<List<TagEntity>>(emptyList()) }
     var selectedTagIds by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -142,7 +168,7 @@ private fun QuickCategorizeHost(
     var amountText by remember { mutableStateOf("") }
     var rememberMerchant by remember { mutableStateOf(true) }
 
-    LaunchedEffect(txId) {
+    LaunchedEffect(txId, expectedVersion) {
         val settings = preferencesRepository.current()
         if (settings.flagSecureEnabled) {
             activity.window.setFlags(
@@ -171,10 +197,16 @@ private fun QuickCategorizeHost(
 
         val loaded = store.getTransactionById(txId)
         if (loaded == null) {
-            onDone()
+            loadError = "流水已不存在，请打开应用核对"
             return@LaunchedEffect
         }
         tx = loaded
+        linkedPlanExists = store.attachedPlan(loaded.id) != null
+        loadError = when {
+            loaded.status == TransactionStatus.IGNORED -> "该流水已忽略，请打开应用核对后再操作"
+            expectedVersion != null && loaded.syncVersion != expectedVersion -> "该流水已更新或已忽略，请打开应用核对"
+            else -> null
+        }
         selectedType = loaded.type
         selectedCategoryId = loaded.categoryId
         userNote = loaded.userNote
@@ -219,7 +251,19 @@ private fun QuickCategorizeHost(
             return@ModalBottomSheet
         }
 
-        val currentTx = tx ?: return@ModalBottomSheet
+        val currentTx = tx
+        if (currentTx == null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(loadError ?: "加载中...", color = if (loadError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                TextButton(onClick = onDone) { Text("关闭") }
+            }
+            return@ModalBottomSheet
+        }
         val typeColor = colorForTransactionType(selectedType)
         val isZeroPlaceholder = currentTx.baseAmountCents == 0L
         val enteredCents = if (isZeroPlaceholder) {
@@ -271,16 +315,50 @@ private fun QuickCategorizeHost(
                     text = if (isZeroPlaceholder && enteredCents <= 0L) {
                         "待补金额"
                     } else {
-                        AmountFormatter.formatSigned(
-                            baseCents = enteredCents,
-                            type = selectedType,
-                            originalCents = if (isZeroPlaceholder) enteredCents else currentTx.originalAmountCents,
-                            originalCurrency = currentTx.originalCurrency
+                        maskMoney(
+                            AmountFormatter.formatSigned(
+                                baseCents = enteredCents,
+                                type = selectedType,
+                                originalCents = if (isZeroPlaceholder) enteredCents else currentTx.originalAmountCents,
+                                originalCurrency = currentTx.originalCurrency
+                            ),
+                            hideAmounts
                         )
                     },
                     style = tabularNumberStyle(MaterialTheme.typography.headlineSmall, bold = true),
-                    color = typeColor
+                    color = typeColor,
+                    modifier = Modifier.maskedMoneySemantics(hideAmounts)
                 )
+            }
+
+            loadError?.let { msg ->
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            if (linkedPlanExists) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "此流水已关联计划账单，快捷浮窗仅支持修改分类、标签与备注。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
             }
 
             if (isZeroPlaceholder) {
@@ -297,16 +375,17 @@ private fun QuickCategorizeHost(
 
             if (currentTx.autoNote.isNotBlank()) {
                 Text(
-                    text = currentTx.autoNote,
+                    text = if (hideAmounts) "金额已隐藏 · 系统明细已收起" else currentTx.autoNote,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
-            // Type quick switcher (Expense / Income / Transfer)
+            // Type quick switcher (Expense / Income / Refund)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(TransactionType.EXPENSE, TransactionType.INCOME, TransactionType.REFUND).forEach { t ->
                     FilterChip(
+                        enabled = !linkedPlanExists && loadError == null,
                         selected = selectedType == t,
                         onClick = {
                             selectedType = t
@@ -388,57 +467,82 @@ private fun QuickCategorizeHost(
                 }
             }
 
+            saveError?.let { msg ->
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 16.dp),
                 horizontalArrangement = Arrangement.End
             ) {
-                OutlinedButton(onClick = onDone) { Text("取消") }
+                OutlinedButton(enabled = !saving, onClick = onDone) { Text(if (loadError != null) "关闭" else "取消") }
                 Spacer(Modifier.width(12.dp))
                 Button(
-                    enabled = enteredCents > 0L && selectedType != TransactionType.TRANSFER && !currentTx.hasReviewReason,
+                    enabled = !saving && loadError == null && enteredCents > 0L && selectedType != TransactionType.TRANSFER && !currentTx.hasReviewReason,
                     onClick = {
+                        if (saving) return@Button
+                        saving = true
+                        saveError = null
                         scope.launch {
-                            store.atomic {
-                            val old = store.getTransactionById(currentTx.id) ?: return@atomic
-                            if (old.syncVersion != currentTx.syncVersion || old.deletedAt != null) return@atomic
-                            if (old.status == TransactionStatus.BOOKED) {
-                                accountingEngine.applyBalanceEffect(old, reverse = true)
+                            try {
+                                val result = executeSafeTransactionSave(
+                                    store = store,
+                                    accountingEngine = accountingEngine,
+                                    txId = currentTx.id,
+                                    newType = selectedType,
+                                    newTitle = if (isZeroPlaceholder) {
+                                        com.howmuch.app.domain.model.ReviewReasonCodec.stripPendingAmountPrefix(currentTx.title, currentTx.title)
+                                    } else {
+                                        currentTx.title
+                                    },
+                                    newCategoryId = selectedCategoryId,
+                                    newAccountId = currentTx.accountId,
+                                    newTargetAccountId = currentTx.targetAccountId,
+                                    newUserNote = userNote,
+                                    newTagIds = selectedTagIds.toList(),
+                                    learnMerchant = rememberMerchant,
+                                    expectedVersion = currentTx.syncVersion,
+                                    newAmountCents = if (isZeroPlaceholder) enteredCents else null,
+                                    allowRebookIgnored = false,
+                                    onLearnMerchant = { merchant, type, catId ->
+                                        classifier.learnMerchantMapping(merchant, type, catId)
+                                    }
+                                )
+                                when (result) {
+                                    is TransactionSaveResult.Success -> {
+                                        notificationHubManager.cancelTransactionNotification(currentTx.id)
+                                        onDone()
+                                    }
+                                    is TransactionSaveResult.Conflict -> {
+                                        saveError = result.message
+                                    }
+                                    is TransactionSaveResult.ValidationError -> {
+                                        saveError = result.message
+                                    }
+                                    is TransactionSaveResult.Failure -> {
+                                        saveError = result.message
+                                    }
+                                }
+                            } finally {
+                                saving = false
                             }
-                            val finalTitle = if (isZeroPlaceholder) {
-                                com.howmuch.app.domain.model.ReviewReasonCodec.stripPendingAmountPrefix(old.title, old.title)
-                            } else {
-                                old.title
-                            }
-                            val updated = old.copy(
-                                type = selectedType,
-                                transferSubType = if (selectedType == TransactionType.TRANSFER) {
-                                    old.transferSubType ?: TransferSubType.GENERAL_TRANSFER
-                                } else null,
-                                status = TransactionStatus.BOOKED,
-                                title = finalTitle,
-                                originalAmountCents = if (isZeroPlaceholder) enteredCents else old.originalAmountCents,
-                                baseAmountCents = if (isZeroPlaceholder) enteredCents else old.baseAmountCents,
-                                categoryId = if (selectedType == TransactionType.TRANSFER) null else selectedCategoryId,
-                                userNote = userNote.trim(),
-                                confidence = if (isZeroPlaceholder) 100 else old.confidence,
-                                updatedAt = System.currentTimeMillis(),
-                                syncVersion = old.syncVersion + 1
-                            )
-                            store.upsertTransaction(updated)
-                            accountingEngine.applyBalanceEffect(updated, reverse = false)
-                            store.setTransactionTags(updated.id, selectedTagIds.toList())
-                            if (rememberMerchant && !old.merchant.isNullOrBlank() && selectedCategoryId != null && selectedType != TransactionType.TRANSFER) {
-                                classifier.learnMerchantMapping(old.merchant, selectedType, selectedCategoryId!!)
-                            }
-                            }
-                            notificationHubManager.cancelTransactionNotification(currentTx.id)
-                            onDone()
                         }
                     }
                 ) {
-                    Text("保存并关闭")
+                    Text(if (saving) "保存中..." else "保存并关闭")
                 }
             }
         }

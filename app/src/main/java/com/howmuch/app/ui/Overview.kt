@@ -1,7 +1,7 @@
 package com.howmuch.app.ui
 
 import com.howmuch.app.data.local.HowMuchDatabase
-import com.howmuch.app.data.local.revision
+import com.howmuch.app.data.local.statsRevision
 import com.howmuch.app.domain.engine.*
 import com.howmuch.app.domain.model.AmountFormatter
 import com.howmuch.app.domain.model.TransactionType
@@ -62,5 +62,5 @@ internal fun HowMuchDatabase.overviewText(state:MainUiState,cash:Boolean,hide:Bo
         append(if(cash) "资金流入含退款 · 支出商户前五" else "消费已扣关联退款 · 支出商户前五")
         top.forEach { append("\n"+it.key+"  "+money(it.value)) }
     }
-    return if(sql.revision()==state.revision) result else "记录已变化，请重新展开"
+    return if(sql.statsRevision()==state.revision) result else "记录已变化，请重新展开"
 }

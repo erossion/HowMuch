@@ -82,6 +82,7 @@ class BillImportReconciler @Inject constructor(
         val paidPlans=Candidates(planned=true)
         store.bookedPlans().forEach(paidPlans::add)
         val existing = store.importCandidates(rows)
+        val protectedIds = store.protectedTransactionIds(existing.map { it.id })
         val accounts = store.getAccounts().filterNot { it.isArchived || it.deletedAt != null }
         val logs = store.getCalibrationLogs()
         val wallet = accounts.singleOrNull { it.type == AccountType.WECHAT }
@@ -215,6 +216,7 @@ class BillImportReconciler @Inject constructor(
             val anchor = bank && !row.hasTimeOfDay && account != null && cutoff == null &&
                 row.type != TransactionType.TRANSFER && sameOrder.isEmpty() && possible.isNotEmpty() &&
                 possible.all { tx ->
+                    tx.id !in protectedIds &&
                     !tx.userConfirmed && tx.userNote.isBlank() && tx.separateDecisions == null &&
                         tx.coverage == null && tx.originalCurrency == "CNY" && !tx.unknownAccount &&
                         tx.evidence.singleOrNull()?.let { it.source == "BILL_IMPORT" &&
@@ -283,6 +285,9 @@ class BillImportReconciler @Inject constructor(
                 }
                 for (id in line.superseded.keys) {
                     if (!moved.add(id)) continue
+                    require(store.attachedPlan(id) == null && store.getRelatedTransactions(id).isEmpty()) {
+                        "流水已关联计划或退款，请重新预览"
+                    }
                     val old = requireNotNull(store.getTransactionById(id))
                     require(old.syncVersion == line.superseded[id])
                     postingEngine.applyBalanceEffect(old,true)

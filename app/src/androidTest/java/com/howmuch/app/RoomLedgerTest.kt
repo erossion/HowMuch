@@ -815,4 +815,563 @@ class RoomLedgerTest {
             assertEquals(fourth,dao.watch().first().single())
         }
     }
+
+    @Test fun linkedPlanGuardsAndSafeBackupReset() = runBlocking {
+        val dir = java.io.File(context.noBackupFilesDir, name).apply { mkdirs() }
+        val app = context
+        val isolated = object : android.content.ContextWrapper(app) {
+            override fun getNoBackupFilesDir() = dir
+            override fun getSharedPreferences(key: String, mode: Int) = app.getSharedPreferences("$name-$key", mode)
+            override fun getDatabasePath(key: String) = app.getDatabasePath(name)
+        }
+        try {
+            withDatabase { db ->
+                DatabaseSeeder(db).ensureSeeded()
+                val s = store(db)
+                val dao = db.timeline()
+                val accounting = AccountingEngine(s)
+                val fusion = DeduplicationFusionEngine(s, accounting)
+                val actions = PlanActions(s, dao, accounting, fusion)
+                val ts = 1700000000000L
+                val ev1 = SourceEvidence(
+                    source = "CMB_APP",
+                    platform = "CMB",
+                    order = "L1",
+                    time = ts,
+                    amount = 1500L,
+                    merchant = "Coffee",
+                    last4 = "4321",
+                    channel = null
+                )
+                val ev2 = SourceEvidence(
+                    source = "ALIPAY_NOTIFY",
+                    platform = "ALIPAY",
+                    order = "L2",
+                    time = ts + 10_000L,
+                    amount = 1500L,
+                    merchant = "Coffee",
+                    last4 = "4321",
+                    channel = "支付宝"
+                )
+                val draft = TransactionEntity(
+                    id = "plan-link-tx",
+                    type = TransactionType.EXPENSE,
+                    title = "Coffee",
+                    merchant = "Coffee",
+                    accountId = SeedData.ACC_CMB_DEBIT,
+                    categoryId = "cat_exp_food",
+                    baseAmountCents = 1500L,
+                    originalAmountCents = 1500L,
+                    occurredAt = ts,
+                    evidence = listOf(ev1, ev2),
+                    sourceCount = 2
+                )
+                val plan = Schedule(draft.id, draft.occurredAt, kotlinx.serialization.json.Json.encodeToString(TransactionEntity.serializer(), draft), "[]")
+                s.atomic { s.savePlan(plan) }
+                actions.changePlan(plan, null, "MONTH")
+                val first = dao.watch().first().single()
+                actions.resolve(first, action = "book")
+                val booked = requireNotNull(s.getTransactionById(draft.id))
+
+                // Guard checks on linked transaction
+                assertEquals(
+                    StatusChangeKind.BLOCKED_LINKED_PLAN,
+                    accounting.changeTransactionStatusChecked(booked.id, TransactionStatus.IGNORED).kind
+                )
+                assertTrue(runCatching { accounting.softDeleteTransaction(booked.id) }.isFailure)
+                assertTrue(runCatching { fusion.splitMergedTransaction(booked.id) }.isFailure)
+
+                val badEdit = executeSafeTransactionSave(
+                    store = s,
+                    accountingEngine = accounting,
+                    txId = booked.id,
+                    newType = booked.type,
+                    newTitle = booked.title,
+                    newCategoryId = booked.categoryId,
+                    newAccountId = SeedData.ACC_CASH,
+                    newTargetAccountId = null,
+                    newUserNote = "",
+                    newTagIds = emptyList(),
+                    learnMerchant = false,
+                    expectedVersion = booked.syncVersion
+                )
+                assertTrue(badEdit is TransactionSaveResult.ValidationError)
+
+                val goodEdit = executeSafeTransactionSave(
+                    store = s,
+                    accountingEngine = accounting,
+                    txId = booked.id,
+                    newType = booked.type,
+                    newTitle = "Morning Coffee",
+                    newCategoryId = "cat_exp_shopping",
+                    newAccountId = booked.accountId,
+                    newTargetAccountId = null,
+                    newUserNote = "kept link",
+                    newTagIds = emptyList(),
+                    learnMerchant = false,
+                    expectedVersion = booked.syncVersion
+                )
+                assertTrue(goodEdit is TransactionSaveResult.Success)
+                assertEquals(first.id, dao.linked(booked.id)?.id)
+
+                // Healthy backup succeeds first
+                val provider = LocalEncryptedBackupProvider(s, kotlinx.serialization.json.Json { encodeDefaults = true })
+                val backups = com.howmuch.app.service.ManagedBackups(isolated, provider, db)
+                try {
+                    backups.enable("reset-check-key", null)
+                    val healthyCopy = backups.info().copies.single()
+                    val healthyBytes = healthyCopy.readBytes()
+                    assertTrue(backups.info().health.healthy)
+
+                    // Simulate legacy broken plan link in SQLite (linked tx downgraded to IGNORED with entries removed)
+                    val live = db.openHelper.writableDatabase
+                    live.execSQL("UPDATE transactions SET status='IGNORED' WHERE id=?", arrayOf(booked.id))
+                    live.execSQL("DELETE FROM ledger_entries WHERE transactionId=?", arrayOf(booked.id))
+
+                    val unhealthy = PortableLedger.diagnoseHealth(live)
+                    assertFalse(unhealthy.healthy)
+                    assertEquals(listOf(first.id), unhealthy.brokenPlanLinks.map { it.planId })
+                    assertTrue(unhealthy.otherErrors.isEmpty())
+
+                    // Regular/scheduled backup refuses export and preserves last healthy copy
+                    val scheduledMsg = backups.runScheduled()
+                    assertTrue(scheduledMsg.contains("已暂停自动备份"))
+                    assertArrayEquals(healthyBytes, healthyCopy.readBytes())
+
+                    // Rescue export (validateSemantics = false) remains unobstructed
+                    val rescue = java.io.File(dir, "rescue.hmenc")
+                    PortableLedger.export(live, rescue, "rescue-key", validateSemantics = false)
+                    assertTrue(rescue.length() > 0L)
+
+                    // Minimal safe reset fixes only broken plan links and leaves transaction/balance untouched
+                    val txBeforeReset = s.getTransactionById(booked.id)
+                    val balBeforeReset = s.getAccountById(SeedData.ACC_CMB_DEBIT)!!.balanceCents
+                    val resetMsg = backups.resetBrokenPlanLinks(setOf(first.id))
+                    assertTrue(resetMsg.contains("已安全重置"))
+                    assertTrue(backups.info().health.healthy)
+                    assertEquals(txBeforeReset, s.getTransactionById(booked.id))
+                    assertEquals(balBeforeReset, s.getAccountById(SeedData.ACC_CMB_DEBIT)!!.balanceCents)
+                    assertNull(dao.linked(booked.id))
+                    val afterResetMsg = backups.runScheduled()
+                    assertTrue(afterResetMsg.contains("已回读校验"))
+                } finally {
+                    backups.disable()
+                }
+
+                // UndoFrame refuses to restore a broken plan-link state
+                val uTx = draft.copy(
+                    id = "undo-link-tx",
+                    status = TransactionStatus.PENDING_REVIEW,
+                    originalAmountCents = 800L,
+                    baseAmountCents = 800L,
+                    evidence = emptyList(),
+                    sourceCount = 1
+                )
+                s.atomic { s.upsertTransaction(uTx) }
+                s.atomic {
+                    assertEquals(
+                        StatusChangeKind.UPDATED,
+                        accounting.changeTransactionStatusChecked(uTx.id, TransactionStatus.BOOKED).kind
+                    )
+                }
+                val tok = requireNotNull(s.undoToken().first())
+                val uBooked = requireNotNull(s.getTransactionById(uTx.id))
+                dao.save(
+                    Schedule(
+                        id = "u-plan",
+                        due = ts,
+                        draft = kotlinx.serialization.json.Json.encodeToString(TransactionEntity.serializer(), uBooked),
+                        tags = "[]",
+                        linked = uTx.id,
+                        closed = true
+                    )
+                )
+                assertTrue(runCatching { s.undo(tok) }.isFailure)
+                assertEquals(TransactionStatus.BOOKED, s.getTransactionById(uTx.id)?.status)
+            }
+        } finally {
+            context.deleteDatabase(name)
+            context.deleteSharedPreferences("$name-backup_schedule_v1")
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun overviewAndMerchantRevisionDecoupled() = runBlocking {
+        withDatabase { db ->
+            DatabaseSeeder(db).ensureSeeded()
+            val s = store(db)
+            val dao = db.timeline()
+            val sql = db.openHelper.writableDatabase
+            val ts = 1700000000000L
+            val tx = TransactionEntity(
+                id = "rev-tx",
+                title = "Shop",
+                merchant = "StarCafe",
+                type = TransactionType.EXPENSE,
+                accountId = SeedData.ACC_CMB_DEBIT,
+                categoryId = SeedData.CAT_EXPENSE_UNCATEGORIZED,
+                originalAmountCents = 2000L,
+                baseAmountCents = 2000L,
+                occurredAt = ts
+            )
+            s.atomic {
+                s.upsertTransaction(tx)
+                AccountingEngine(s).applyBalanceEffect(tx)
+            }
+            val statsBefore = sql.statsRevision()
+            val bookBefore = sql.revision()
+
+            // Non-stats tables must advance book_stamp WITHOUT advancing stats_stamp
+            val series = ScheduleSeries(
+                "rev-series",
+                ts,
+                "MONTH",
+                kotlinx.serialization.json.Json.encodeToString(TransactionEntity.serializer(), tx),
+                "[]"
+            )
+            s.atomic {
+                s.saveSeries(series)
+                s.savePlan(series.instance(0))
+                s.upsertTag(TagEntity(id = "rev-tag", name = "TagA"))
+                s.upsertParseRule(
+                    ParseRuleEntity(
+                        id = "rev-rule",
+                        name = "RuleA",
+                        packageName = "cmb.pb",
+                        source = DataSource.CMB_SMS,
+                        direction = TransactionType.EXPENSE,
+                        contentRegex = "abc",
+                        priority = 10
+                    )
+                )
+                s.upsertCalibrationLog(
+                    BalanceCalibrationLogEntity(
+                        id = "rev-cal",
+                        accountId = SeedData.ACC_CMB_DEBIT,
+                        expectedBalanceCents = 0L,
+                        reportedBalanceCents = 0L,
+                        deltaCents = 0L,
+                        resolved = true,
+                        source = DataSource.CMB_SMS,
+                        note = "ok",
+                        occurredAt = ts
+                    )
+                )
+                s.upsertMerchantRule(
+                    MerchantCategoryRuleEntity(
+                        id = "rev-mr",
+                        merchantKeyword = "StarCafe",
+                        transactionType = TransactionType.EXPENSE,
+                        categoryId = "cat_exp_food"
+                    )
+                )
+            }
+            assertTrue(sql.revision() > bookBefore)
+            assertEquals(statsBefore, sql.statsRevision())
+
+            val uiState = MainUiState(
+                transactions = listOf(tx),
+                cycleOffset = 0,
+                revision = statsBefore,
+                settings = com.howmuch.app.data.preferences.AppSettings(budgetCycleStartDay = 1),
+                refunds = refundAllocations(listOf(tx))
+            )
+            val overviewOk = db.overviewText(uiState, false, false, ts)
+            assertFalse(overviewOk, overviewOk == "记录已变化，请重新展开")
+
+            // Merchant backfill detects the new rule even while statsRevision stayed unchanged
+            val liveRows = dao.merchantRows(SeedData.CAT_EXPENSE_UNCATEGORIZED, SeedData.CAT_INCOME_UNCATEGORIZED)
+            val liveRules = s.getMerchantRules()
+            assertEquals(1, com.howmuch.app.ui.backfill(liveRows, liveRules).size)
+
+            // Updating transactions DOES advance stats_stamp and invalidates stale overview
+            s.atomic { s.upsertTransaction(tx.copy(baseAmountCents = 2500L, originalAmountCents = 2500L)) }
+            assertTrue(sql.statsRevision() > statsBefore)
+            val overviewStale = db.overviewText(uiState, false, false, ts)
+            assertEquals("记录已变化，请重新展开", overviewStale)
+        }
+    }
+
+    @Test fun batchSupplementGuardsAndAtomicRollback() = runBlocking {
+        withDatabase { db ->
+            DatabaseSeeder(db).ensureSeeded()
+            val s = store(db)
+            val dao = db.timeline()
+            val accounting = AccountingEngine(s)
+            val fusion = DeduplicationFusionEngine(s, accounting)
+            val runner = BatchSupplementRunner(s, dao, fusion)
+            val account = SeedData.ACC_CMB_DEBIT
+            s.upsertAccount(s.getAccountById(account)!!.copy(cardLast4 = "4321"))
+            val ts = 1700000000000L
+
+            // Pair 1 satisfies BatchMatch.ORDER
+            val ev1a = SourceEvidence(
+                source = "ALIPAY_NOTIFY",
+                platform = "ALIPAY",
+                order = "ORDER-10001",
+                time = ts + 1000L,
+                amount = 1501L,
+                merchant = "Cafe",
+                last4 = "4321",
+                channel = "支付宝"
+            )
+            val ev1b = SourceEvidence(
+                source = "BILL_IMPORT",
+                platform = "ALIPAY",
+                order = "ORDER-10001",
+                time = ts + 1500L,
+                amount = 1501L,
+                merchant = "Cafe",
+                last4 = "4321",
+                channel = "支付宝"
+            )
+            val a1 = TransactionEntity(
+                id = "bs-a-1",
+                title = "Cafe",
+                merchant = "Cafe",
+                type = TransactionType.EXPENSE,
+                accountId = account,
+                occurredAt = ev1a.time,
+                originalAmountCents = ev1a.amount,
+                baseAmountCents = ev1a.amount,
+                mergedSources = "ALIPAY_NOTIFY",
+                externalOrderNo = ev1a.order,
+                channel = "支付宝",
+                evidence = listOf(ev1a)
+            )
+            val b1 = a1.copy(
+                id = "bs-b-1",
+                mergedSources = "BILL_IMPORT",
+                status = TransactionStatus.PENDING_REVIEW,
+                reviewReason = ReviewReasonCodec.encode(ReviewReasonKind.SUSPECT_DUPLICATE_OR_CONFLICT),
+                evidence = listOf(ev1b)
+            )
+
+            // Pair 2 satisfies BatchMatch.CARD
+            val ev2a = SourceEvidence(
+                source = "CMB_APP",
+                platform = "CMB",
+                order = null,
+                time = ts + 5000L,
+                amount = 1502L,
+                merchant = "Cafe",
+                last4 = "4321",
+                channel = "支付宝"
+            )
+            val ev2b = SourceEvidence(
+                source = "ALIPAY_NOTIFY",
+                platform = "ALIPAY",
+                order = null,
+                time = ts + 5500L,
+                amount = 1502L,
+                merchant = "Cafe",
+                last4 = "4321",
+                channel = "支付宝"
+            )
+            val a2 = TransactionEntity(
+                id = "bs-a-2",
+                title = "Cafe",
+                merchant = "Cafe",
+                type = TransactionType.EXPENSE,
+                accountId = account,
+                occurredAt = ev2a.time,
+                originalAmountCents = ev2a.amount,
+                baseAmountCents = ev2a.amount,
+                mergedSources = "CMB_APP",
+                externalOrderNo = null,
+                channel = "支付宝",
+                evidence = listOf(ev2a)
+            )
+            val b2 = a2.copy(
+                id = "bs-b-2",
+                mergedSources = "ALIPAY_NOTIFY",
+                status = TransactionStatus.PENDING_REVIEW,
+                reviewReason = ReviewReasonCodec.encode(ReviewReasonKind.SUSPECT_DUPLICATE_OR_CONFLICT),
+                evidence = listOf(ev2b)
+            )
+
+            s.atomic {
+                listOf(a1, b1, a2, b2).forEach {
+                    s.upsertTransaction(it)
+                    accounting.applyBalanceEffect(it)
+                }
+            }
+            val startBal = s.getAccountById(account)!!.balanceCents
+            val suspects = DuplicateDetector.detectSuspects(collectSuspectCandidates(dao), emptySet())
+            val options = runner.computeOptions(suspects)
+            assertEquals(2, options.size)
+
+            // Successful 2-group supplement runs atomically with zero balance change and single-token undo
+            val report = runner.supplement(options, emptySet())
+            assertEquals(2, report.mergedCount)
+            assertEquals(startBal, s.getAccountById(account)!!.balanceCents)
+            assertEquals(1, s.entries(a1.id).size)
+            assertEquals(1, s.entries(a2.id).size)
+            s.undo(requireNotNull(s.undoToken().first()))
+            assertEquals(4, s.getAllTransactions().size)
+            assertEquals(startBal, s.getAccountById(account)!!.balanceCents)
+
+            // Stale/plan-linked group causes full-batch rejection with zero partial writes
+            val p1 = Schedule("bs-plan", a2.occurredAt, kotlinx.serialization.json.Json.encodeToString(TransactionEntity.serializer(), a2), "[]", linked = a2.id, closed = true)
+            s.atomic { s.savePlan(p1) }
+            val rejected = runner.supplement(options, emptySet())
+            assertEquals(0, rejected.mergedCount)
+            assertEquals(2, rejected.failedCount)
+            assertEquals(4, s.getAllTransactions().size)
+            assertEquals(startBal, s.getAccountById(account)!!.balanceCents)
+
+            // Reset plan link and verify refund-protected tx is excluded from computeOptions & supplement
+            s.atomic { s.savePlan(p1.copy(linked = null, closed = false)) }
+            val refund = a1.copy(
+                id = "bs-refund",
+                type = TransactionType.REFUND,
+                relatedTransactionId = a1.id,
+                originalAmountCents = 500L,
+                baseAmountCents = 500L
+            )
+            s.atomic { s.upsertTransaction(refund) }
+            val balWithRefund = s.getAccountById(account)!!.balanceCents
+            val rejectedRefund = runner.supplement(options, emptySet())
+            assertEquals(0, rejectedRefund.mergedCount)
+            assertEquals(balWithRefund, s.getAccountById(account)!!.balanceCents)
+            val remainingOptions = runner.computeOptions(suspects)
+            assertEquals(1, remainingOptions.size)
+
+            // Same-day calibration at or after pair times blocks supplement cleanly
+            s.atomic {
+                s.upsertCalibrationLog(
+                    BalanceCalibrationLogEntity(
+                        id = "bs-cal",
+                        accountId = account,
+                        expectedBalanceCents = balWithRefund,
+                        reportedBalanceCents = balWithRefund,
+                        deltaCents = 0L,
+                        resolved = true,
+                        source = DataSource.CMB_SMS,
+                        note = "cal",
+                        occurredAt = ts + 10_000L
+                    )
+                )
+            }
+            assertTrue(runner.computeOptions(suspects).isEmpty())
+            val rejectedCal = runner.supplement(remainingOptions, emptySet())
+            assertEquals(0, rejectedCal.mergedCount)
+            assertEquals(balWithRefund, s.getAccountById(account)!!.balanceCents)
+        }
+    }
+
+    @Test fun planForeignCurrencyAndCalibrationGuards() = runBlocking {
+        withDatabase { db ->
+            DatabaseSeeder(db).ensureSeeded()
+            val s = store(db)
+            val dao = db.timeline()
+            val accounting = AccountingEngine(s)
+            val fusion = DeduplicationFusionEngine(s, accounting)
+            val actions = PlanActions(s, dao, accounting, fusion)
+            val ts = 1700000000000L
+
+            val draft = TransactionEntity(
+                id = "fx-plan-tx",
+                type = TransactionType.EXPENSE,
+                title = "Cloud",
+                merchant = "Cloud",
+                accountId = SeedData.ACC_CMB_DEBIT,
+                originalCurrency = "USD",
+                originalAmountCents = 1000L,
+                baseAmountCents = 7200L,
+                exchangeRate = 7.2,
+                occurredAt = ts
+            )
+            val series = ScheduleSeries("fx-series", ts, "MONTH", kotlinx.serialization.json.Json.encodeToString(TransactionEntity.serializer(), draft), "[]")
+            val first = series.instance(0)
+            s.atomic { s.saveSeries(series); s.savePlan(first) }
+
+            val bookedFx = draft.copy(
+                id = "fx-booked",
+                baseAmountCents = 7350L,
+                exchangeRate = 7.35,
+                status = TransactionStatus.BOOKED,
+                occurredAt = ts + 3600_000L
+            )
+            val otherLedger = bookedFx.copy(id = "fx-other-ledger", ledgerId = "other")
+            s.atomic {
+                s.upsertTransaction(bookedFx)
+                accounting.applyBalanceEffect(bookedFx)
+                s.upsertTransaction(otherLedger)
+            }
+            val startBal = s.getAccountById(SeedData.ACC_CMB_DEBIT)!!.balanceCents
+
+            // Candidate list includes same-ledger FX diff tx, excludes cross-ledger tx
+            val suggested = actions.suggestions(first, entire = false)
+            assertEquals(listOf("fx-booked"), suggested.map { it.id })
+            assertTrue(runCatching { actions.resolve(first, action = "book") }.isFailure)
+            assertTrue(runCatching { actions.resolve(first, otherLedger, allowFxDifference = true) }.isFailure)
+            assertTrue(runCatching { actions.resolve(first, bookedFx, allowFxDifference = false) }.isFailure)
+
+            // Explicit allowFxDifference links without altering booked baseAmountCents, rate, or balance
+            actions.resolve(first, bookedFx, allowFxDifference = true)
+            assertEquals(1, dao.watch().first().single().periodIndex)
+            assertEquals(7350L, s.getTransactionById("fx-booked")!!.baseAmountCents)
+            assertEquals(7.35, s.getTransactionById("fx-booked")!!.exchangeRate, 0.0001)
+            assertEquals(startBal, s.getAccountById(SeedData.ACC_CMB_DEBIT)!!.balanceCents)
+
+            // Rejected companion and stale expectedCandidateIds are blocked
+            val second = dao.watch().first().single()
+            val p2Draft = second.template()
+            val mainTx = p2Draft.copy(
+                id = "fx-main-2",
+                baseAmountCents = 7200L,
+                exchangeRate = 7.2,
+                status = TransactionStatus.BOOKED,
+                mergedSources = "CMB_APP"
+            )
+            val compTx = mainTx.copy(
+                id = "fx-comp-2",
+                status = TransactionStatus.PENDING_REVIEW,
+                mergedSources = "ALIPAY_NOTIFY",
+                reviewReason = ReviewReasonCodec.encode(ReviewReasonKind.SUSPECT_DUPLICATE_OR_CONFLICT)
+            )
+            val extraTx = mainTx.copy(id = "fx-extra-2")
+            s.atomic {
+                s.upsertTransaction(mainTx)
+                accounting.applyBalanceEffect(mainTx)
+                s.upsertTransaction(compTx)
+            }
+            val rejectedPlan = second.copy(rejected = compTx.id)
+            s.atomic { s.savePlan(rejectedPlan) }
+            assertTrue(runCatching { actions.resolve(rejectedPlan, mainTx, companion = compTx) }.isFailure)
+
+            s.atomic { s.savePlan(second); s.upsertTransaction(extraTx) }
+            assertTrue(
+                runCatching {
+                    actions.resolve(second, mainTx, companion = compTx, expectedCandidateIds = listOf(mainTx.id))
+                }.isFailure
+            )
+
+            // Same-day calibration blocks dateOnly pending confirmation via plan resolve and confirmIndependent
+            val calTs = 1700500000000L
+            val calDraft = draft.copy(id = "cal-plan-tx", originalCurrency = "CNY", originalAmountCents = 900L, baseAmountCents = 900L, exchangeRate = 1.0, occurredAt = calTs, dateOnly = true)
+            val calPlan = Schedule("cal-plan", calTs, kotlinx.serialization.json.Json.encodeToString(TransactionEntity.serializer(), calDraft), "[]")
+            val calPending = calDraft.copy(id = "cal-pending", status = TransactionStatus.PENDING_REVIEW, dateOnly = true)
+            s.atomic {
+                s.savePlan(calPlan)
+                s.upsertTransaction(calPending)
+                s.upsertCalibrationLog(
+                    BalanceCalibrationLogEntity(
+                        id = "cal-log",
+                        accountId = SeedData.ACC_CMB_DEBIT,
+                        expectedBalanceCents = 0L,
+                        reportedBalanceCents = 0L,
+                        deltaCents = 0L,
+                        resolved = true,
+                        source = DataSource.CMB_SMS,
+                        note = "cal",
+                        occurredAt = calTs
+                    )
+                )
+            }
+            assertTrue(runCatching { accounting.confirmIndependent(calPending.id, calPending.accountId) }.isFailure)
+            assertTrue(runCatching { actions.resolve(calPlan, calPending) }.isFailure)
+        }
+    }
 }
