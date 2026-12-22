@@ -1043,7 +1043,7 @@ class MainViewModel @Inject constructor(
             billImportReconciler.applyReconciliation(preview, localClassifier, importMissing = true, covered = covered, feeIncluded = feeIncluded, progress = progress)
         }
 
-    suspend fun restoreWithRollback(input:java.io.InputStream, password:String,file:java.io.File,migration:Boolean=false,approve:suspend (String)->Boolean) =
+    suspend fun restoreWithRollback(input:java.io.InputStream, password:String,file:java.io.File,migration:Int?=null,approve:suspend (String)->Boolean) =
         input.use { restoreGuard.restore(it,password,file,migration,approve) }
 
     suspend fun exportCsvText(): String =

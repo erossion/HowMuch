@@ -24,7 +24,7 @@ class RestoreGuard @Inject constructor(
     private val mutex = Mutex()
 
     suspend fun restore(input: InputStream, password: String, previous: File,
-                        migration:Boolean=false, approve:suspend (String)->Boolean): SyncResult = withContext(Dispatchers.IO) {
+                        migration:Int?=null, approve:suspend (String)->Boolean): SyncResult = withContext(Dispatchers.IO) {
         mutex.withLock {
             val root = context.noBackupFilesDir
             val file = File(root,"trial-${UUID.randomUUID()}.db")
@@ -36,13 +36,14 @@ class RestoreGuard @Inject constructor(
                 stream.mark(4)
                 val magic = DataInputStream(stream).readInt()
                 stream.reset()
-                val readKey=if(migration) {
+                val readKey=if(migration!=null) {
+                    require(magic==StreamEnvelope.MAGIC && migration in 5..6)
                     val secret=context.getSharedPreferences("upgrade-guard",0).getString("protected",null).orEmpty()
                     com.howmuch.app.data.preferences.MigrationSecret.open(secret)
                 } else password
                 val stamp = if(magic == StreamEnvelope.MAGIC) {
                     stage.withTransaction {
-                        PortableLedger.read(stage.openHelper.writableDatabase,stream,readKey,root.usableSpace/2,true)
+                        PortableLedger.read(stage.openHelper.writableDatabase,stream,readKey,root.usableSpace/2,true,migration)
                     }
                 } else {
                     val snapshot = provider.decodeLegacy(stream.readBounded(),password)
@@ -50,7 +51,7 @@ class RestoreGuard @Inject constructor(
                     Stamp(snapshot.exportedAt,0,snapshot.transactions.count { it.deletedAt==null }.toLong())
                 }
                 val trial = stage.openHelper.writableDatabase
-                if(migration) {
+                if(migration!=null) {
                     require(magic==StreamEnvelope.MAGIC)
                     DatabaseSeeder(stage).ensureSeeded()
                 }

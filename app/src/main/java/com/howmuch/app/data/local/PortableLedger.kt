@@ -159,9 +159,10 @@ internal object PortableLedger {
         } finally { tmp.delete() }
     }
 
-    fun read(db:SupportSQLiteDatabase,source:InputStream,password:String,limit:Long,insert:Boolean):Stamp =
+    fun read(db:SupportSQLiteDatabase,source:InputStream,password:String,limit:Long,insert:Boolean,sourceVersion:Int?=null):Stamp =
         StreamEnvelope.read(source,password,limit) { input ->
             val version = input.readInt()
+            require(sourceVersion==null || version==sourceVersion) { "保护文件与升级来源不一致" }
             val stamp = Stamp(input.readLong(),input.readLong(),input.readLong())
             for (table in tables(version)) {
                 val cols = columns(table,version)
@@ -196,7 +197,7 @@ internal object PortableLedger {
     fun validate(db:SupportSQLiteDatabase) {
         check(db.number("SELECT count(*) FROM accounts")>0 && db.number("SELECT count(*) FROM categories")>0)
         for(sql in listOf(
-            "schedules WHERE id='' OR (seriesId IS NULL)!=(periodIndex IS NULL) OR periodIndex<0 OR seriesId NOT IN (SELECT id FROM schedule_series) OR (linked IS NOT NULL AND (closed=0 OR linked NOT IN (SELECT id FROM transactions WHERE deletedAt IS NULL AND status='BOOKED')))",
+            "schedules WHERE id='' OR (seriesId IS NULL)!=(periodIndex IS NULL) OR periodIndex<0 OR (seriesId IS NOT NULL AND seriesId NOT IN (SELECT id FROM schedule_series)) OR (linked IS NOT NULL AND (closed=0 OR linked NOT IN (SELECT id FROM transactions WHERE deletedAt IS NULL AND status='BOOKED')))",
             "schedule_series WHERE id='' OR frequency NOT IN ('WEEK','MONTH') OR revision<1 OR paused NOT IN (0,1) OR stopped NOT IN (0,1) OR (SELECT count(*) FROM schedules WHERE seriesId=schedule_series.id AND closed=0)<>(1-stopped)",
             """schedule_series s WHERE NOT EXISTS(SELECT 1 FROM schedules WHERE seriesId=s.id)
                 OR (SELECT count(*) FROM schedules WHERE seriesId=s.id) <>

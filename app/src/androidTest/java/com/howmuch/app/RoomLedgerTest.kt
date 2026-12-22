@@ -239,8 +239,11 @@ class RoomLedgerTest {
                 assertTrue(upgrade.length()>21L)
                 val guard=com.howmuch.app.data.repository.RestoreGuard(isolated,
                     LocalEncryptedBackupProvider(s,kotlinx.serialization.json.Json { encodeDefaults=true }),db)
+                assertFalse(upgrade.inputStream().use {
+                    guard.restore(it,"backup-key",java.io.File(dir,"wrong.hmenc"),5) { true }.success
+                })
                 assertTrue(upgrade.inputStream().use {
-                    guard.restore(it,"backup-key",java.io.File(dir,"copy.hmenc"),true) { true }.success
+                    guard.restore(it,"backup-key",java.io.File(dir,"copy.hmenc"),6) { true }.success
                 })
                 assertEquals(97500L,s.getAccountById("D")!!.balanceCents)
                 val legacy = requireNotNull(s.getTransactionById("T"))
@@ -554,12 +557,24 @@ class RoomLedgerTest {
                 if(version==6) {
                     db.execSQL("CREATE TABLE book_stamp(id INTEGER PRIMARY KEY,rev INTEGER NOT NULL)")
                     db.execSQL("INSERT INTO book_stamp VALUES(1,731)")
+                    val draft=TransactionEntity(id="legacy-plan",title="one",type=TransactionType.EXPENSE,
+                        originalAmountCents=1234,baseAmountCents=1234,accountId="legacy",occurredAt=1800000000000L)
+                    db.execSQL("INSERT INTO schedules(id,due,draft,tags,closed,rejected,reminded) VALUES(?,?,?,'[]',0,'',0)",
+                        arrayOf(draft.id,draft.occurredAt,kotlinx.serialization.json.Json.encodeToString(TransactionEntity.serializer(),draft)))
                 }
                 db.version = version
             }
             withDatabase { database ->
                 assertEquals(7300L, database.accountDao().getById("legacy")!!.balanceCents)
-                if(version==6) assertEquals(731L,database.openHelper.readableDatabase.revision())
+                if(version==6) {
+                    assertEquals(731L,database.openHelper.readableDatabase.revision())
+                    val plan=database.timeline().watch().first().single()
+                    assertNull(plan.seriesId)
+                    assertNull(plan.periodIndex)
+                    assertFalse(plan.reminded)
+                    assertEquals(1234L,plan.template().baseAmountCents)
+                    assertTrue(database.timeline().watchSeries().first().isEmpty())
+                }
             }
         }
     }

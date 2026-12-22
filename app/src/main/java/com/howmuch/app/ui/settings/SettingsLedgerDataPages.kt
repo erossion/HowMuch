@@ -769,7 +769,7 @@ internal fun BackupExtensionsPage(
                         else if (local) fallback.inputStream()
                         else ctx.contentResolver.openInputStream(requireNotNull(uri))
                             ?: error("无法读取备份")
-                    viewModel.restoreWithRollback(data,key,fallback,protection!=null) { summary ->
+                    viewModel.restoreWithRollback(data,key,fallback,protection?.nameWithoutExtension?.removePrefix("upgrade-")?.toInt()) { summary ->
                         val response = kotlinx.coroutines.CompletableDeferred<Boolean>()
                         withContext(Dispatchers.Main) { approval=summary to response }
                         response.await()
