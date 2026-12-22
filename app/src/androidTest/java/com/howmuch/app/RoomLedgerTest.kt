@@ -919,7 +919,7 @@ class RoomLedgerTest {
                 val backups = com.howmuch.app.service.ManagedBackups(isolated, provider, db)
                 try {
                     backups.enable("reset-check-key", null)
-                    val healthyCopy = backups.info().copies.single()
+                    val healthyCopy = backups.info().copies.single { it.name.startsWith("snapshot-") }
                     val healthyBytes = healthyCopy.readBytes()
                     assertTrue(backups.info().health.healthy)
 
@@ -936,6 +936,7 @@ class RoomLedgerTest {
                     // Regular/scheduled backup refuses export and preserves last healthy copy
                     val scheduledMsg = backups.runScheduled()
                     assertTrue(scheduledMsg.contains("已暂停自动备份"))
+                    assertEquals(1, backups.info().copies.count { it.name.startsWith("snapshot-") })
                     assertArrayEquals(healthyBytes, healthyCopy.readBytes())
 
                     // Rescue export (validateSemantics = false) remains unobstructed
