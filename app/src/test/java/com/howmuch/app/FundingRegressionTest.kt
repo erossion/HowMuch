@@ -181,4 +181,21 @@ class FundingRegressionTest {
         assertTrue(runCatching{bills.applyReconciliation(p,cl)}.isFailure)
         assertTrue(s.transactions.isEmpty()&&s.postings.isEmpty())
     }
+
+    @Test fun midnightImportAcrossSmallAndIndexedBuckets() = runTest {
+        bind()
+        val day=java.time.LocalDate.parse("2025-01-01").atStartOfDay(ledgerZone).toInstant().toEpochMilli()
+        val old=TransactionEntity(id="midnight",title="Coffee",merchant="Coffee",channel="微信",
+            accountId=card,type=EXPENSE,originalAmountCents=1000,baseAmountCents=1000,
+            occurredAt=day-60000L,mergedSources="CMB_APP")
+        s.upsertTransaction(old)
+        val incoming=row.copy(occurredAt=day+60000L,merchant="Coffee")
+        for(size in 1..17) {
+            if(size>1) s.upsertTransaction(old.copy(id="old-"+size,occurredAt=day-86400000L*size))
+            if(size==1 || size>=16) {
+                assertEquals("midnight",r.preview(listOf(incoming)).lines.single().matchedId)
+                assertNull(r.preview(listOf(incoming.copy(occurredAt=day+240001L))).lines.single().matchedId)
+            }
+        }
+    }
 }
