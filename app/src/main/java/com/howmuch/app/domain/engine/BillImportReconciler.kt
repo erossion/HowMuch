@@ -64,12 +64,31 @@ class BillImportReconciler @Inject constructor(
         val accounts = store.getAccounts().filterNot { it.isArchived || it.deletedAt != null }
         val logs = store.getCalibrationLogs()
         val wallet = accounts.singleOrNull { it.type == AccountType.WECHAT }
-        val rowIds = existing.flatMap { tx -> tx.evidence.mapNotNull { it.rowKey?.let { key -> key to tx } } }.toMap()
-        val identities = existing.flatMap { tx -> tx.evidence.mapNotNull { it.eventKey?.let { k -> k to tx } } }.groupBy({it.first},{it.second})
-        val byAmount = existing.filter { it.deletedAt == null && it.status != TransactionStatus.IGNORED }.groupBy { it.baseAmountCents to (it.sourceAt ?: it.occurredAt).ledgerDate() }
-        val byOrder = existing.flatMap { tx ->
-            (tx.evidence.mapNotNull { it.order } + listOfNotNull(tx.externalOrderNo)).distinct().map { it to tx }
-        }.groupBy({ it.first }, { it.second })
+        // Only allocate lookup buckets for keys this file can actually request.
+        val amounts=rows.mapTo(hashSetOf(0L)) { it.amountCents }
+        val orderNumbers=rows.mapNotNullTo(hashSetOf()) { it.externalOrderNo?.trim() }
+        val rowIds=hashMapOf<String,TransactionEntity>()
+        val identities=hashMapOf<String,TransactionEntity>()
+        val byAmount=hashMapOf<Pair<Long,java.time.LocalDate>,MutableList<TransactionEntity>>()
+        val byOrder=hashMapOf<String,MutableList<TransactionEntity>>()
+        val prefix="$digest/"
+        for(tx in existing) {
+            if(tx.baseAmountCents in amounts && tx.deletedAt==null && tx.status!=TransactionStatus.IGNORED) {
+                val day=(tx.sourceAt ?: tx.occurredAt).ledgerDate()
+                byAmount.getOrPut(tx.baseAmountCents to day) { mutableListOf() }.add(tx)
+            }
+            fun indexOrder(number:String?) {
+                if(number==null || number !in orderNumbers) return
+                val hits=byOrder.getOrPut(number) { mutableListOf() }
+                if(hits.lastOrNull()!==tx) hits.add(tx)
+            }
+            for(e in tx.evidence) {
+                e.rowKey?.takeIf { it.startsWith(prefix) }?.let { rowIds[it]=tx }
+                e.eventKey?.let { identities.putIfAbsent(it,tx) }
+                indexOrder(e.order)
+            }
+            indexOrder(tx.externalOrderNo)
+        }
         val occurrences = mutableMapOf<String,Int>()
         val used = mutableSetOf<String>()
         val numbers = mutableSetOf<List<String?>>()
@@ -102,7 +121,7 @@ class BillImportReconciler @Inject constructor(
             fun orders(t: TransactionEntity) = t.evidence.filter { it.platform == platform }.mapNotNull { it.order } +
                 listOfNotNull(t.externalOrderNo.takeIf { t.evidence.isEmpty() && t.mergedSources.contains(platform) })
             val sameOrder = byOrder[order].orEmpty().filter { tx -> order != null && order in orders(tx) }
-            val replay = rowIds[key] ?: identities[identity]?.firstOrNull() ?: sameOrder.firstOrNull { tx ->
+            val replay = rowIds[key] ?: identities[identity] ?: sameOrder.firstOrNull { tx ->
                 tx.evidence.any { e -> e.rowKey != null && e.platform == platform && e.order == order &&
                     e.amount == row.amountCents && e.time == row.occurredAt && e.last4 == row.cardLast4 &&
                     (e.rawDirection == null || e.rawDirection == row.rawDirection) }
