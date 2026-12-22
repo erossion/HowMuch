@@ -110,7 +110,7 @@ jobs:
                       failure = next(iter(case))
                       detail = (failure.get("message") or "") + " " + (failure.text or "")
                       print("::error::" + name + " " + detail.replace("\n", " ")[:420])
-          for name in ["planActionsUseOneSettlementPath","seriesAdvanceRetryUndoAndRestore","largeEncryptedFileRoundTrip","threeSupplementsUndoAsOneCommand","eachSchemaOpens", "signedOverviewAndRefundCycles", "cashAndPendingTies", "hugeLedgerProtectionAndOldBackup","movedEvidenceUndoAndPlan","repairSurvivesRestartAndProtectsLaterChanges", "storagePageShowsUsageAndStartsDisabled", "encryptedRotationAndTrialRestore", "calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries", "v5AndV6BackupRestoreAndCrossMonthSuspectRecall"]:
+          for name in ["planActionsUseOneSettlementPath","seriesAdvanceRetryUndoAndRestore","largeEncryptedFileRoundTrip","threeSupplementsUndoAsOneCommand","eachSchemaOpens", "signedOverviewAndRefundCycles", "cashAndPendingTies", "hugeLedgerProtectionAndOldBackup","movedEvidenceUndoAndPlan","repairSurvivesRestartAndProtectsLaterChanges", "storagePageShowsUsageAndStartsDisabled", "encryptedRotationAndTrialRestore", "calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries", "v5AndV6BackupRestoreAndCrossMonthSuspectRecall", "linkedPlanGuardsAndSafeBackupReset", "overviewAndMerchantRevisionDecoupled", "batchSupplementGuardsAndAtomicRollback", "planForeignCurrencyAndCalibrationGuards"]:
               if not cases.get(name):
                   raise RuntimeError("Missing or failing test " + name)
               print("::notice::Passed " + name)
@@ -259,7 +259,16 @@ jobs:
             echo '请下载 **app-release.apk**。安装前请将加密备份另存到应用外，并保管密码。正式版沿用原签名，可以直接覆盖升级。'
             echo
             echo 'Beta 和正式版使用独立账本。若从 Beta 切换，请先备份两个账本，恢复备份会替换目标账本。'
-            if [[ "$TAG" == v2.4.0 ]]; then
+            if [[ "$TAG" == v2.4.1 ]]; then
+              echo
+              echo '本版为稳定性与资金安全热修版本（数据库保持 v7 无迁移，保留全部 OriginOS 7 适配）：'
+              echo '- 交互防崩溃：删除、拆分、确认入账与忽略操作统一改为安全异步反馈，失败时保留弹窗并提示原因，避免未捕获异常闪退；'
+              echo '- 计划关联与备份防护：堵死状态变更、通知忽略、快捷补填、编辑保存、账单导入核对、历史修复、微信提现融合与撤销等写入旁路对已关联计划流水的误改；常规/自动加密备份导出前执行只读健康检查，异常时阻止导出并保留最后一份健康旧档（救援导出不受阻）；备份与存储页仅在检测到损坏计划关联时显示极简安全重置入口；'
+              echo '- 统计与商户规则解耦：总览与按商户批量归类改用独立派生表 `stats_stamp` 跟踪变更，避免非账务表写入导致误报失效；'
+              echo '- 批量补充凭据原子加固：移除事务内线程切换并强化整批状态复核与失败全回滚；'
+              echo '- 外币计划与校准守卫：跨账本拒配、外币原币相同但基币差额时保留候选并需二次确认（不重算汇率与余额）、同日有校准时拦截纯日期流水直接入账/合并，并强化伴随候选复核；'
+              echo '- 隐私隐藏金额补齐：覆盖详情页、系统明细、原始快照、合并预览与回执、快捷浮窗、校准差额与无障碍播报。'
+            elif [[ "$TAG" == v2.4.0 ]]; then
               echo "- 支持每周、每月循环计划，在待处理中心设置。到期提醒，确认发生后才入账。可改期、调整金额、暂停、跳过漏期或停止。"
               echo "- 旧计划保留为单次。升级时自动生成本机保护副本。建议先另存加密备份并留足空间，升级时请等待账本打开。"
               echo "- 继续支持旧版备份。整账恢复后请核对计划并手动恢复提醒。"

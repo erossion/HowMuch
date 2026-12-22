@@ -111,6 +111,68 @@ internal fun ManagedBackupPanel(
                 if (state.external) Text("外部目录已回读校验  ${date(state.lastExternal)}（网盘实际上传进度请在文件服务中确认）", style = MaterialTheme.typography.bodySmall)
                 Text("当前未启用多设备同步", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (state.changed && state.enabled) Text("有尚未备份的账本变更")
+                if (!state.health.healthy) {
+                    var confirmReset by remember(state.health.brokenPlanLinks) { mutableStateOf(false) }
+                    if (confirmReset) {
+                        val ids = state.health.brokenPlanLinks.map { it.planId }.toSet()
+                        AlertDialog(
+                            onDismissRequest = { confirmReset = false },
+                            title = { Text("确认重置损坏的计划关联？") },
+                            text = {
+                                Text("将重置以上 ${ids.size} 条损坏的计划关联，不会修改任何流水或账户余额；单次计划将恢复待核对，已推进的循环历史期将标为已跳过。")
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        confirmReset = false
+                                        transfer { backups.resetBrokenPlanLinks(ids) }
+                                    }
+                                ) { Text("确认重置") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { confirmReset = false }) { Text("取消") }
+                            }
+                        )
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "账本完整性异常 · 已暂停常规备份（保留健康旧档）",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                fontWeight = FontWeight.Bold
+                            )
+                            state.health.brokenPlanLinks.forEach { broken ->
+                                val periodLabel = broken.periodIndex?.let { " · 第 ${it + 1} 期" }.orEmpty()
+                                Text(
+                                    "${broken.planTitle}$periodLabel：${broken.reason}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                            state.health.otherErrors.forEach { err ->
+                                Text(
+                                    "异常项：$err",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                            if (state.health.brokenPlanLinks.isNotEmpty() && state.health.otherErrors.isEmpty()) {
+                                OutlinedButton(
+                                    enabled = !busy,
+                                    onClick = { confirmReset = true }
+                                ) {
+                                    Text("安全重置损坏的计划关联")
+                                }
+                            }
+                        }
+                    }
+                }
                 TextButton(onClick={ transfer { backups.monthly(!state.monthly); "月度保留设置已更新" } }) {
                     Text("每月保留一份，最近 12 个月 · "+if(state.monthly) "已开启" else "已关闭")
                 }

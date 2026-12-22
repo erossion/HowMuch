@@ -30,6 +30,21 @@ class InMemoryAccountingStore(seedDefaults: Boolean = true) : AccountingStore {
     val parseRules = linkedMapOf<String, ParseRuleEntity>()
     val merchantRules = linkedMapOf<String, MerchantCategoryRuleEntity>()
     val calibrationLogs = linkedMapOf<String, BalanceCalibrationLogEntity>()
+    val schedules = linkedMapOf<String, com.howmuch.app.data.local.Schedule>()
+
+    override suspend fun attachedPlan(id: String): com.howmuch.app.data.local.Schedule? =
+        schedules.values.firstOrNull { it.linked == id }
+
+    override suspend fun relink(id: String, target: String?) {
+        val plan = attachedPlan(id) ?: return
+        require(target == null || attachedPlan(target) == null)
+        require(target != null || plan.seriesId == null) { "周期已推进，请先核对后续期次，无法直接删除关联流水" }
+        schedules[plan.id] = plan.copy(linked = target, closed = target != null, reminded = true)
+    }
+
+    override suspend fun bookedPlans(): List<TransactionEntity> =
+        schedules.values.mapNotNull { it.linked }
+            .mapNotNull { transactions[it]?.takeIf { tx -> tx.deletedAt == null && tx.mergedSources == "MANUAL" } }
 
     init {
         if (seedDefaults) {
@@ -187,7 +202,7 @@ class InMemoryAccountingStore(seedDefaults: Boolean = true) : AccountingStore {
     }
 
     override suspend fun <T> atomic(block: suspend () -> T): T {
-        val undo = listOf(postings, accounts, categories, tags, transactions, rawEvents, budgets, parseRules, merchantRules, calibrationLogs)
+        val undo = listOf(postings, accounts, categories, tags, transactions, rawEvents, budgets, parseRules, merchantRules, calibrationLogs, schedules)
             .map { map -> snapshotMap(map) }
         val before = tagRefs.toList()
         try {

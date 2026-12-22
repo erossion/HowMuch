@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.hilt.work.HiltWorker
+import androidx.room.withTransaction
 import androidx.work.*
 import com.howmuch.app.data.local.*
 import java.util.UUID
@@ -33,7 +34,8 @@ data class BackupInfo(
     val enabled: Boolean, val external: Boolean, val message: String, val lastLocal: Long,
     val lastExternal: Long, val copies: List<File>, val databaseBytes: Long, val journalBytes: Long,
     val reusableBytes: Long, val cacheBytes: Long, val cleanableBytes: Long,
-    val rollbackBytes: Long, val availableBytes: Long, val monthly:Boolean=false, val changed:Boolean=false
+    val rollbackBytes: Long, val availableBytes: Long, val monthly:Boolean=false, val changed:Boolean=false,
+    val health: LedgerHealthReport = LedgerHealthReport(emptyList(), emptyList())
 )
 
 private const val PERIODIC = "encrypted-ledger-backup"
@@ -57,7 +59,8 @@ class ManagedBackups @Inject constructor(
 
     suspend fun info(): BackupInfo = withContext(Dispatchers.IO) {
         val main = context.getDatabasePath("howmuch.db")
-        fun scalar(sql: String) = db.openHelper.readableDatabase.query(sql).use {
+        val readable = db.openHelper.readableDatabase
+        fun scalar(sql: String) = readable.query(sql).use {
             check(it.moveToFirst())
             it.getLong(0)
         }
@@ -69,8 +72,45 @@ class ManagedBackups @Inject constructor(
             scalar("PRAGMA page_size") * scalar("PRAGMA freelist_count"),
             cache.walkTopDown().filter { it.isFile }.sumOf { it.length() },
             staleImports(cache, System.currentTimeMillis()).sumOf { it.length() },
-            File(context.noBackupFilesDir, "pre-restore.hmenc").length(), main.usableSpace, prefs.getBoolean("monthly",false), prefs.getLong("rev",-1L)!=db.openHelper.readableDatabase.revision()
+            File(context.noBackupFilesDir, "pre-restore.hmenc").length(), main.usableSpace,
+            prefs.getBoolean("monthly",false), prefs.getLong("rev",-1L)!=readable.revision(),
+            PortableLedger.diagnoseHealth(readable)
         )
+    }
+
+    suspend fun resetBrokenPlanLinks(expectedPlanIds: Set<String>): String = withContext(Dispatchers.IO) {
+        lock.withLock {
+            db.withTransaction {
+                val live = db.openHelper.writableDatabase
+                val report = PortableLedger.diagnoseHealth(live)
+                require(
+                    expectedPlanIds.isNotEmpty() &&
+                        report.otherErrors.isEmpty() &&
+                        report.brokenPlanLinks.map { it.planId }.toSet() == expectedPlanIds
+                ) { "异常清单已变化或存在其他账目问题，未修改账本" }
+                val dao = db.timeline()
+                val allPlans = dao.allPlans()
+                for (broken in report.brokenPlanLinks) {
+                    val plan = requireNotNull(dao.plan(broken.planId))
+                    if (plan.seriesId == null) {
+                        dao.save(plan.copy(linked = null, closed = false, closeReason = null, reminded = true))
+                    } else {
+                        val series = requireNotNull(dao.series(plan.seriesId))
+                        val siblings = allPlans.filter { it.seriesId == plan.seriesId && it.id != plan.id }
+                        val hasOpenOrLater = siblings.any {
+                            !it.closed || (it.periodIndex ?: -1) > (plan.periodIndex ?: -1)
+                        }
+                        if (series.stopped || hasOpenOrLater) {
+                            dao.save(plan.copy(linked = null, closed = true, closeReason = "SKIPPED", reminded = true))
+                        } else {
+                            dao.save(plan.copy(linked = null, closed = false, closeReason = null, reminded = true))
+                        }
+                    }
+                }
+                PortableLedger.validate(live)
+            }
+            "已安全重置 ${expectedPlanIds.size} 条损坏的计划关联，未改动流水和余额，可重新备份"
+        }
     }
 
     suspend fun cleanImports(): String = withContext(Dispatchers.IO) {
@@ -102,9 +142,11 @@ class ManagedBackups @Inject constructor(
         lock.withLock {
             val file = File(context.noBackupFilesDir,"export-${UUID.randomUUID()}.partial")
             try {
-                PortableLedger.export(db.openHelper.readableDatabase,file,key)
+                PortableLedger.export(db.openHelper.readableDatabase,file,key,validateSemantics = true)
                 writeFile(file,uri)
                 "HME2 加密文件已回读校验，网盘上传状态由文件服务确认"
+            } catch (_: LedgerIntegrityException) {
+                "检测到计划关联或账目异常，已阻止导出并保留旧档，请在备份与存储页处理后重试"
             } finally { file.delete() }
         }
     }
@@ -120,10 +162,12 @@ class ManagedBackups @Inject constructor(
         lock.withLock {
             val file=File(context.noBackupFilesDir,"export-${UUID.randomUUID()}.partial")
             try {
-                val stamp=PortableLedger.export(db.openHelper.readableDatabase,file,password)
+                val stamp=PortableLedger.export(db.openHelper.readableDatabase,file,password,validateSemantics = true)
                 val count=copies().size
                 archives(file,stamp.rev,null,annualOnly=true)
                 if(copies().size>count) "已生成本机年度快照" else "暂无待归档的往年变更"
+            } catch (_: LedgerIntegrityException) {
+                "检测到计划关联或账目异常，已阻止导出并保留旧档，请在备份与存储页处理后重试"
             } finally { file.delete() }
         }
     }
@@ -246,16 +290,42 @@ class ManagedBackups @Inject constructor(
         val result = try {
             val secret = BackupSecret.open(prefs.getString("sealed", null).orEmpty())
             check(secret.isNotBlank())
-            val copy = File(daily,"snapshot-${System.currentTimeMillis()}-${UUID.randomUUID()}.hmenc")
-            val stamp = PortableLedger.export(db.openHelper.readableDatabase,copy,secret)
-            archive.copies().filterNot { it==copy }.drop(6).forEach { it.delete() }
-            prefs.edit().putLong("rev",stamp.rev).apply()
+            var copy: File? = null
+            var stamp: Stamp? = null
+            var lastWriteConflict: IllegalStateException? = null
+            repeat(3) { attempt ->
+                if (stamp != null) return@repeat
+                val candidate = File(daily, "snapshot-${System.currentTimeMillis()}-${UUID.randomUUID()}.hmenc")
+                try {
+                    stamp = PortableLedger.export(
+                        db.openHelper.readableDatabase,
+                        candidate,
+                        secret,
+                        validateSemantics = true
+                    )
+                    copy = candidate
+                } catch (e: LedgerIntegrityException) {
+                    candidate.delete()
+                    throw e
+                } catch (e: IllegalStateException) {
+                    candidate.delete()
+                    if (e.message == "备份期间新增流水，请重试" && attempt < 2) {
+                        lastWriteConflict = e
+                    } else {
+                        throw e
+                    }
+                }
+            }
+            val finalCopy = requireNotNull(copy) { lastWriteConflict?.message ?: "备份期间新增流水，请重试" }
+            val finalStamp = requireNotNull(stamp)
+            archive.copies().filterNot { it == finalCopy }.drop(6).forEach { it.delete() }
+            prefs.edit().putLong("rev", finalStamp.rev).apply()
             localVerified = true
             prefs.edit().putLong("local", System.currentTimeMillis()).apply()
             val destination = tree
-            val kept = archives(copy,stamp.rev,destination)
+            val kept = archives(finalCopy, finalStamp.rev, destination)
             if (destination != null) {
-                val rotated = mirror(destination, copy,"daily",7) && kept
+                val rotated = mirror(destination, finalCopy, "daily", 7) && kept
                 prefs.edit().putLong("external", System.currentTimeMillis()).apply()
                 alert = !rotated
                 if (rotated) "本机及所选目录已回读校验。网盘上传状态由文件服务确认。"
@@ -263,6 +333,9 @@ class ManagedBackups @Inject constructor(
             } else "本机加密备份已回读校验"
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: LedgerIntegrityException) {
+            alert = true
+            "检测到计划关联或账目异常，已暂停自动备份并保留上一份健康旧档，请在本页核对处理"
         } catch (_: BackupTooLarge) {
             alert = true
             "账本备份超过 32 MiB。新副本未生成，已有副本继续保留。"

@@ -636,7 +636,7 @@ internal fun PermissionHealthPage(
                     Text(
                         "· 侧载 APK（尤其启用“应用信息 → 右上角⋮ → 允许受限设置”前）：系统虽允许打开通知开关，但可能拒绝绑定服务，开启受限设置后点上方「强制重启监听组件」即可接通。\n" +
                             "· OriginOS 切到后台若仍清理无障碍服务，属系统节能机制；已在无障碍服务加入异常保护与多态运行检测。\n" +
-                            "· 当前通知模式为「${state.settings.notificationMode.label}」：智能混合模式下默认单笔支出 ≥ ¥${state.settings.hybridExpenseThresholdCents / 100} 才即时提醒，小额会静默进入「流水」页。",
+                            "· 当前通知模式为「${state.settings.notificationMode.label}」：智能混合模式下默认单笔支出 ≥ ${com.howmuch.app.ui.theme.maskMoney("¥${state.settings.hybridExpenseThresholdCents / 100}", state.hideAmounts)} 才即时提醒，小额会静默进入「流水」页。",
                         style = MaterialTheme.typography.bodySmall
                     )
                     ToggleRow("启用轻量常驻保活前台通知（推荐在 OriginOS 开启）", state.settings.keepAliveServiceEnabled) {
@@ -786,7 +786,11 @@ internal fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
                                 Icon(Icons.Default.Delete, contentDescription = "删除此日志", modifier = Modifier.size(18.dp))
                             }
                         }
-                        Text("${ev.rawTitle}  ${ev.rawContent}".trim(), style = MaterialTheme.typography.bodySmall, maxLines = 4)
+                        Text(
+                            if (state.hideAmounts) "金额已隐藏 · 关闭隐藏开关后查看原始通知" else "${ev.rawTitle}  ${ev.rawContent}".trim(),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 4
+                        )
                         if (ev.transactionId == null || !ev.isMerged) {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                                 OutlinedButton(onClick = { bookingRawEvent = ev }) {
@@ -835,8 +839,9 @@ internal fun RuleSandboxPage(state: MainUiState, viewModel: MainViewModel) {
                                 if (parsed == null) {
                                     Text("未提取到交易：${res.ignoreReason ?: "格式不匹配"}", color = HowMuchColors.ExpenseLight)
                                 } else {
-                                    Text("方向：${parsed.direction.label} | 金额：${AmountFormatter.formatSigned(parsed.baseAmountCents, parsed.direction, parsed.originalAmountCents, parsed.originalCurrency)}")
-                                    Text("商户：${parsed.merchant ?: "无"} | 尾号：${parsed.cardLast4 ?: "无"} | 余额：${parsed.reportedBalanceCents?.let { AmountFormatter.formatCentsPlain(it) } ?: "无"}")
+                                    val hide = state.hideAmounts
+                                    Text("方向：${parsed.direction.label} | 金额：${com.howmuch.app.ui.theme.maskMoney(AmountFormatter.formatSigned(parsed.baseAmountCents, parsed.direction, parsed.originalAmountCents, parsed.originalCurrency), hide)}")
+                                    Text("商户：${parsed.merchant ?: "无"} | 尾号：${parsed.cardLast4 ?: "无"} | 余额：${parsed.reportedBalanceCents?.let { com.howmuch.app.ui.theme.maskMoney(AmountFormatter.formatCentsPlain(it), hide) } ?: "无"}")
                                     Text("置信度：${parsed.confidence}%")
                                 }
                             }

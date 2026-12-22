@@ -47,6 +47,8 @@ class NotificationHubManager @Inject constructor(
         const val CHANNEL_KEEP_ALIVE = "keep_alive"
 
         const val EXTRA_TX_ID = "extra_tx_id"
+        const val EXTRA_TX_VERSION = "extra_tx_version"
+        const val EXTRA_TX_STATUS = "extra_tx_status"
         const val EXTRA_OPEN_SETTINGS_PAGE = "extra_open_settings_page"
         const val SUMMARY_NOTIFICATION_ID = 9001
         const val KEEP_ALIVE_NOTIFICATION_ID = 9002
@@ -222,6 +224,8 @@ class NotificationHubManager @Inject constructor(
         val quickCatIntent = Intent(context, QuickCategorizeActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_TX_ID, tx.id)
+            putExtra(EXTRA_TX_VERSION, tx.syncVersion)
+            putExtra(EXTRA_TX_STATUS, tx.status.name)
         }
         val quickCatPi = PendingIntent.getActivity(
             context,
@@ -233,6 +237,8 @@ class NotificationHubManager @Inject constructor(
         val ignoreIntent = Intent(context, NotificationActionReceiver::class.java).apply {
             action = NotificationActionReceiver.ACTION_IGNORE_TX
             putExtra(EXTRA_TX_ID, tx.id)
+            putExtra(EXTRA_TX_VERSION, tx.syncVersion)
+            putExtra(EXTRA_TX_STATUS, tx.status.name)
         }
         val ignorePi = PendingIntent.getBroadcast(
             context,
@@ -393,6 +399,8 @@ class NotificationHubManager @Inject constructor(
         val quickIntent = Intent(context, QuickCategorizeActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_TX_ID, tx.id)
+            putExtra(EXTRA_TX_VERSION, tx.syncVersion)
+            putExtra(EXTRA_TX_STATUS, tx.status.name)
         }
         val pi = PendingIntent.getActivity(
             context,
@@ -403,6 +411,8 @@ class NotificationHubManager @Inject constructor(
         val ignoreIntent = Intent(context, NotificationActionReceiver::class.java).apply {
             action = NotificationActionReceiver.ACTION_IGNORE_TX
             putExtra(EXTRA_TX_ID, tx.id)
+            putExtra(EXTRA_TX_VERSION, tx.syncVersion)
+            putExtra(EXTRA_TX_STATUS, tx.status.name)
         }
         val ignorePi = PendingIntent.getBroadcast(
             context,

@@ -64,14 +64,21 @@ internal class PlanActions(
         if(entire) {
             val draft=plan.template()
             return timeline.findPayment(draft.originalCurrency,draft.originalAmountCents,draft.accountId)
-                .filter { draft.samePayment(it) && it.id !in plan.rejected.split(",") }
+                .filter { draft.sameOriginalPayment(it) && it.id !in plan.rejected.split(",") }
         }
         val span=3*86400000L
         val candidates=plan.candidates(store.byProof(plan.due-span,plan.due+span))
         val linked=candidates.map { it.id }.chunked(400).flatMap { timeline.linkedIds(it) }.toSet()
         return candidates.filter { it.id !in linked && !it.unknownAccount }
     }
-    suspend fun resolve(plan:Schedule, match:TransactionEntity?=null, action:String="link", companion:TransactionEntity?=null) {
+    suspend fun resolve(
+        plan: Schedule,
+        match: TransactionEntity? = null,
+        action: String = "link",
+        companion: TransactionEntity? = null,
+        allowFxDifference: Boolean = false,
+        expectedCandidateIds: List<String>? = null
+    ) {
         store.atomic {
             require(timeline.plan(plan.id)==plan && !plan.closed) { "计划已更新" }
             val draft=plan.template()
@@ -88,9 +95,7 @@ internal class PlanActions(
                 "book" -> {
                     require(!draft.bookTime().future() && suggestions(plan).isEmpty()) { "请先核对日期和候选流水" }
                     require(store.getTransactionById(draft.id)==null)
-                    require(!draft.dateOnly || store.getCalibrationLogs().none {
-                        it.accountId in listOf(draft.accountId,draft.targetAccountId) && it.occurredAt.ledgerDate()==draft.occurredAt.ledgerDate()
-                    }) { "同日有余额校准，请设置实际时分" }
+                    require(!draft.dateOnly || !hasSameDayCalibration(store, draft.occurredAt, draft.accountId, draft.targetAccountId)) { "同日有余额校准，请设置实际时分" }
                     val tx=draft.copy(status=TransactionStatus.BOOKED,reviewReason=null,candidateId=null,userConfirmed=true,createdAt=System.currentTimeMillis(),updatedAt=System.currentTimeMillis())
                     store.upsertTransaction(tx)
                     accountingEngine.applyBalanceEffect(tx)
@@ -102,12 +107,27 @@ internal class PlanActions(
                 }
                 "link" -> {
                     val row=requireNotNull(match)
-                    require(!row.unknownAccount && row.id !in plan.rejected.split(","))
-                    require(store.getTransactionById(row.id)==row && draft.samePayment(row) && timeline.linked(row.id)==null) { "流水已变化、账户不符或已关联其他计划" }
+                    val rejected=plan.rejected.split(",").toSet()
+                    require(!row.unknownAccount && row.id !in rejected)
+                    require(store.getTransactionById(row.id)==row && timeline.linked(row.id)==null) { "流水已变化或已关联其他计划" }
+                    require(draft.sameOriginalPayment(row)) { "账本、账户、类型或原币金额与计划不符" }
+                    if(draft.isFxBaseMismatchWith(row)) {
+                        require(allowFxDifference) { "外币折算基币金额与计划不同，请确认差额后再关联" }
+                    }
                     if(companion!=null) {
-                        require(store.getTransactionById(companion.id)==companion && timeline.linked(companion.id)==null)
+                        require(companion.id !in rejected && companion.id != row.id) { "伴随流水已排除或无效，请刷新核对" }
+                        require(store.getTransactionById(companion.id)==companion && timeline.linked(companion.id)==null) { "伴随流水已变化，请刷新核对" }
+                        require(companion.ledgerId==draft.ledgerId && (companion.unknownAccount || draft.sameOriginalPayment(companion))) { "伴随流水与计划不符" }
+                        if(expectedCandidateIds!=null) {
+                            val freshIds=suggestions(plan,entire=false).map { it.id }.toSet()
+                            require(freshIds.all { it in expectedCandidateIds }) { "新增了同额候选流水，请刷新重新核对" }
+                        }
+                        val suspects=DuplicateDetector.detectSuspects(collectSuspectCandidates(timeline),emptySet())
+                        if(suspects.any { (it.primary.id==row.id || it.duplicate.id==row.id || it.primary.id==companion.id || it.duplicate.id==companion.id) && it.alternatives.size>1 }) {
+                            require(false) { "候选关系已变化，请刷新重新核对" }
+                        }
                         val merged=fusionEngine.mergeTransactionsManually(row.id,companion.id)
-                        require(merged!=null && merged.status==TransactionStatus.BOOKED && draft.samePayment(merged)) { "请先核对两份来源和资金账户" }
+                        require(merged!=null && merged.status==TransactionStatus.BOOKED && draft.sameOriginalPayment(merged) && (allowFxDifference || draft.samePayment(merged))) { "请先核对两份来源、资金账户与同日校准" }
                         plan.copy(linked=merged.id,closed=true)
                     } else {
                         if(row.status!=TransactionStatus.BOOKED) {

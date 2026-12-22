@@ -17,6 +17,8 @@ sealed interface TransactionSaveResult {
     data class Failure(val message: String) : TransactionSaveResult
 }
 
+data class ActionFeedback(val succeeded: Boolean, val message: String)
+
 internal suspend fun executeSafeTransactionSave(
     store: AccountingStore,
     accountingEngine: AccountingEngine,
@@ -32,6 +34,7 @@ internal suspend fun executeSafeTransactionSave(
     expectedVersion: Long,
     newAmountCents: Long? = null,
     time: BookTime? = null,
+    allowRebookIgnored: Boolean = true,
     checkLinks: suspend (TransactionEntity) -> Unit = {},
     onLearnMerchant: suspend (merchant: String, type: TransactionType, categoryId: String) -> Unit = { _, _, _ -> }
 ): TransactionSaveResult = try {
@@ -43,6 +46,9 @@ internal suspend fun executeSafeTransactionSave(
         }
         if (old.syncVersion != expectedVersion) {
             return@atomic TransactionSaveResult.Conflict("流水已更新，请重新核对最新版本", old)
+        }
+        if (!allowRebookIgnored && old.status == TransactionStatus.IGNORED) {
+            return@atomic TransactionSaveResult.Conflict("该流水已忽略，请在应用内流水页核对", old)
         }
         if (newAccountId.isBlank()) {
             return@atomic TransactionSaveResult.ValidationError("请选择账户")
@@ -63,19 +69,45 @@ internal suspend fun executeSafeTransactionSave(
             return@atomic TransactionSaveResult.ValidationError("金额必须大于 0")
         }
         val filledAmount = newAmountCents?.takeIf { it > 0L }
-        val resolvedBase = filledAmount ?: old.baseAmountCents
         val resolvedOriginal = filledAmount ?: old.originalAmountCents
+        val resolvedBase = if (filledAmount == null) {
+            old.baseAmountCents
+        } else if (old.originalCurrency.equals("CNY", ignoreCase = true)) {
+            filledAmount
+        } else {
+            kotlin.math.round(filledAmount * old.exchangeRate).toLong().coerceAtLeast(1L)
+        }
         if (resolvedBase <= 0L || resolvedOriginal <= 0L) {
             return@atomic TransactionSaveResult.ValidationError("金额必须大于 0")
         }
 
         val resolvedTargetId = if (newType == TransactionType.TRANSFER) newTargetAccountId else null
+        val linkedPlan = store.attachedPlan(old.id)
+        if (linkedPlan != null) {
+            val identityUnchanged = newType == old.type &&
+                sourceAccount.id == old.accountId &&
+                resolvedTargetId == old.targetAccountId &&
+                resolvedOriginal == old.originalAmountCents &&
+                resolvedBase == old.baseAmountCents
+            if (!identityUnchanged) {
+                return@atomic TransactionSaveResult.ValidationError(
+                    "该流水已关联计划账单，不可直接修改类型、账户或金额；分类、备注、标签和合规时间可正常编辑"
+                )
+            }
+        }
+
         val timed = try {
             old.retime(time ?: old.bookTime())
         } catch (e: IllegalArgumentException) {
             return@atomic TransactionSaveResult.ValidationError(e.message ?: "时间无效")
         } catch (e: IllegalStateException) {
             return@atomic TransactionSaveResult.ValidationError(e.message ?: "时间无效")
+        }
+
+        val needsCalibrationCheck = (timed != old || old.status != TransactionStatus.BOOKED) &&
+            timed.fundsAt == null && timed.dateOnly && old.coverage == null
+        if (needsCalibrationCheck && hasSameDayCalibration(store, timed.occurredAt, newAccountId, resolvedTargetId)) {
+            return@atomic TransactionSaveResult.ValidationError("当天有校准，请选实际时分")
         }
 
         val feeUpdates = if (timed != old) {
@@ -88,14 +120,6 @@ internal suspend fun executeSafeTransactionSave(
             }
             if (timed.categoryId == SeedData.CAT_EXPENSE_FEE && timed.relatedTransactionId != null) {
                 return@atomic TransactionSaveResult.ValidationError("请在关联转账中调整")
-            }
-            val logs = store.getCalibrationLogs()
-            val hasSameDayCalibration = timed.fundsAt == null && timed.dateOnly && logs.any {
-                it.accountId in listOfNotNull(newAccountId, resolvedTargetId) &&
-                    it.occurredAt.ledgerDate() == timed.occurredAt.ledgerDate()
-            }
-            if (hasSameDayCalibration) {
-                return@atomic TransactionSaveResult.ValidationError("当天有校准，请选实际时分")
             }
             if (timed.type == TransactionType.TRANSFER) {
                 store.getRelatedTransactions(timed.id)

@@ -59,8 +59,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.howmuch.app.data.local.Schedule
 import com.howmuch.app.data.local.entity.RawEventEntity
 import com.howmuch.app.data.local.entity.TransactionEntity
+import com.howmuch.app.domain.engine.ActionFeedback
 import com.howmuch.app.domain.engine.BookTime
 import com.howmuch.app.domain.engine.TransactionSaveResult
 import com.howmuch.app.domain.engine.bookTime
@@ -80,6 +82,9 @@ import com.howmuch.app.ui.components.TimeField
 import com.howmuch.app.ui.theme.CategoryIconWell
 import com.howmuch.app.ui.theme.colorForTransactionType
 import com.howmuch.app.ui.theme.iconForCategoryKey
+import com.howmuch.app.ui.theme.maskEmbeddedMoney
+import com.howmuch.app.ui.theme.maskMoney
+import com.howmuch.app.ui.theme.maskedMoneySemantics
 import com.howmuch.app.ui.theme.parseCategoryColor
 import com.howmuch.app.ui.theme.tabularNumberStyle
 import com.howmuch.app.ui.theme.warningColor
@@ -108,17 +113,18 @@ fun TransactionDetailSheet(
         newAmountCents: Long?,
         time: BookTime
     ) -> TransactionSaveResult,
-    onConfirmPending: () -> Unit,
+    onConfirmPending: suspend () -> ActionFeedback,
     onRefund: (String?) -> Unit,
     onSame: (String) -> Unit,
     visibleIds: List<String>,
     onNavigate: (String) -> Unit,
     onReloadLatest: (TransactionEntity) -> Unit,
-    onSplit: () -> Unit,
-    onDelete: () -> Unit
+    onSplit: suspend () -> ActionFeedback,
+    onDelete: suspend () -> ActionFeedback
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val sheetScope = rememberCoroutineScope()
+    val hide = state.hideAmounts
     var activeTab by remember(tx.id) { mutableIntStateOf(0) } // 0=编辑账目, 1=来源与凭据
     var rawExpanded by remember(tx.id) { mutableStateOf(false) }
 
@@ -140,6 +146,7 @@ fun TransactionDetailSheet(
     var learnMerchant by remember(tx.id) { mutableStateOf(true) }
     var time by remember(tx.id) { mutableStateOf(tx.bookTime()) }
     var rawEvents by remember(tx.id) { mutableStateOf<List<RawEventEntity>>(emptyList()) }
+    var linkedPlan by remember(tx.id) { mutableStateOf<Schedule?>(null) }
     var saving by remember(tx.id) { mutableStateOf(false) }
     var saveError by remember(tx.id) { mutableStateOf<String?>(null) }
     var conflictTx by remember(tx.id) { mutableStateOf<TransactionEntity?>(null) }
@@ -157,8 +164,9 @@ fun TransactionDetailSheet(
     val accountMap = remember(state.accounts) { state.accounts.associateBy { it.id } }
     val categoryMap = remember(state.categories) { state.categories.associateBy { it.id } }
 
-    LaunchedEffect(tx.id) {
+    LaunchedEffect(tx.id, tx.syncVersion) {
         rawEvents = loadRawEvents(tx.id)
+        linkedPlan = vm.attachedPlan(tx.id)
     }
 
     val filteredCats = remember(state.categories, selectedType) {
@@ -199,15 +207,19 @@ fun TransactionDetailSheet(
                 }
                 Text(
                     text = if (isZeroPlaceholder && resolvedAmountCents <= 0L) "待补金额"
-                    else AmountFormatter.formatSigned(
-                        baseCents = resolvedAmountCents,
-                        type = selectedType,
-                        originalCents = if (isZeroPlaceholder) resolvedAmountCents else tx.originalAmountCents,
-                        originalCurrency = tx.originalCurrency
+                    else maskMoney(
+                        AmountFormatter.formatSigned(
+                            baseCents = resolvedAmountCents,
+                            type = selectedType,
+                            originalCents = if (isZeroPlaceholder) resolvedAmountCents else tx.originalAmountCents,
+                            originalCurrency = tx.originalCurrency
+                        ),
+                        hide
                     ),
                     style = tabularNumberStyle(MaterialTheme.typography.headlineSmall, bold = true),
                     color = if (isZeroPlaceholder && resolvedAmountCents <= 0L) warningColor()
-                    else colorForTransactionType(selectedType)
+                    else colorForTransactionType(selectedType),
+                    modifier = Modifier.maskedMoneySemantics(hide)
                 )
             }
 
@@ -257,6 +269,24 @@ fun TransactionDetailSheet(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (activeTab == 0) {
+                    linkedPlan?.let { plan ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (plan.seriesId != null) {
+                                    "已关联循环计划（第 ${(plan.periodIndex ?: 0) + 1} 期）：不可直接修改类型、账户或金额，不可直接删除或拆分；分类、标签、备注与合规时间可正常编辑。"
+                                } else {
+                                    "已关联计划账单：不可直接修改类型、账户或金额；分类、标签、备注与合规时间可正常编辑。"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
                     if (tx.status == TransactionStatus.PENDING_REVIEW) {
                         Surface(color = warningContainerColor(), shape = RoundedCornerShape(14.dp)) {
                             Row(
@@ -272,7 +302,22 @@ fun TransactionDetailSheet(
                                     modifier = Modifier.weight(1f)
                                 )
                                 if (!isZeroPlaceholder && !tx.hasReviewReason) {
-                                    Button(onClick = { onConfirmPending(); onDismiss() }) { Text("确认入账") }
+                                    Button(
+                                        enabled = !saving,
+                                        onClick = {
+                                            if (saving) return@Button
+                                            saving = true
+                                            saveError = null
+                                            sheetScope.launch {
+                                                try {
+                                                    val res = onConfirmPending()
+                                                    if (res.succeeded) onDismiss() else saveError = res.message
+                                                } finally {
+                                                    saving = false
+                                                }
+                                            }
+                                        }
+                                    ) { Text("确认入账") }
                                 }
                             }
                         }
@@ -311,7 +356,7 @@ fun TransactionDetailSheet(
                                             TextButton(onClick = { onRefund(original.id); onDismiss() }) {
                                                 Text(
                                                     AmountFormatter.formatDateTimeShort(original.occurredAt) + " · " +
-                                                        original.title + " · " + AmountFormatter.formatCentsPlain(original.baseAmountCents) +
+                                                        original.title + " · " + maskMoney(AmountFormatter.formatCentsPlain(original.baseAmountCents), hide) +
                                                         " · " + (accountMap[original.accountId]?.name.orEmpty())
                                                 )
                                             }
@@ -342,7 +387,7 @@ fun TransactionDetailSheet(
                     Text("消费日期 · 中国标准时间", style = MaterialTheme.typography.labelLarge)
                     TimeField(time) { time = it }
                     if (time != tx.bookTime()) {
-                        Text(vm.impact(tx, time), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        Text(maskEmbeddedMoney(vm.impact(tx, time), hide), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     }
 
                     OutlinedTextField(
@@ -501,8 +546,9 @@ fun TransactionDetailSheet(
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
-                                        "发现已入账候选 · ${candidate.title} · ${accountMap[candidate.accountId]?.let { formatAccountLabel(it) } ?: "未知账户"} · ${AmountFormatter.formatCentsPlain(candidate.baseAmountCents)}",
-                                        style = MaterialTheme.typography.bodySmall
+                                        "发现已入账候选 · ${candidate.title} · ${accountMap[candidate.accountId]?.let { formatAccountLabel(it) } ?: "未知账户"} · ${maskMoney(AmountFormatter.formatCentsPlain(candidate.baseAmountCents), hide)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.maskedMoneySemantics(hide)
                                     )
                                     if (candidate.type == tx.type && candidate.baseAmountCents == tx.baseAmountCents && tx.type != TransactionType.TRANSFER) {
                                         OutlinedButton(onClick = { onSame(id); onDismiss() }) {
@@ -522,7 +568,25 @@ fun TransactionDetailSheet(
                         ) {
                             Text("已关联来源凭据 (${tx.evidence.size} 份)", style = MaterialTheme.typography.titleSmall)
                             if (tx.evidence.size > 1 && tx.type != TransactionType.TRANSFER) {
-                                OutlinedButton(onClick = { onSplit(); onDismiss() }) {
+                                OutlinedButton(
+                                    enabled = !saving,
+                                    onClick = {
+                                        if (saving) return@OutlinedButton
+                                        saving = true
+                                        saveError = null
+                                        conflictTx = null
+                                        val seq = ++requestSeq
+                                        sheetScope.launch {
+                                            val res = try {
+                                                onSplit()
+                                            } finally {
+                                                if (seq == requestSeq) saving = false
+                                            }
+                                            if (seq != requestSeq) return@launch
+                                            if (res.succeeded) onDismiss() else saveError = res.message
+                                        }
+                                    }
+                                ) {
                                     Icon(Icons.Rounded.CallSplit, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("拆出待核对")
@@ -545,10 +609,11 @@ fun TransactionDetailSheet(
                                             proof.last4?.let { "尾号 $it" },
                                             proof.order?.let { "单号 $it" },
                                             BookTime(proof.time, proof.dateOnly).display(),
-                                            AmountFormatter.formatCentsPlain(proof.amount)
+                                            maskMoney(AmountFormatter.formatCentsPlain(proof.amount), hide)
                                         ).joinToString(" · "),
                                         style = tabularNumberStyle(MaterialTheme.typography.bodySmall),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.maskedMoneySemantics(hide)
                                     )
                                 }
                             }
@@ -563,7 +628,12 @@ fun TransactionDetailSheet(
                         ) {
                             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text("系统自动明细（只读）", style = MaterialTheme.typography.labelLarge)
-                                Text(tx.autoNote, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    if (hide) "金额已隐藏 · 关闭隐藏开关后查看系统明细" else tx.autoNote,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.maskedMoneySemantics(hide)
+                                )
                             }
                         }
                     }
@@ -589,7 +659,11 @@ fun TransactionDetailSheet(
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.Bold
                                         )
-                                        Text("${raw.rawTitle} ${raw.rawContent}".trim(), style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            if (hide) "金额已隐藏 · 关闭隐藏开关后查看原始快照" else "${raw.rawTitle} ${raw.rawContent}".trim(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.maskedMoneySemantics(hide)
+                                        )
                                     }
                                 }
                             }
@@ -630,7 +704,25 @@ fun TransactionDetailSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                OutlinedButton(enabled = !saving, onClick = { onDelete(); onDismiss() }) {
+                OutlinedButton(
+                    enabled = !saving,
+                    onClick = {
+                        if (saving) return@OutlinedButton
+                        saving = true
+                        saveError = null
+                        conflictTx = null
+                        val seq = ++requestSeq
+                        sheetScope.launch {
+                            val res = try {
+                                onDelete()
+                            } finally {
+                                if (seq == requestSeq) saving = false
+                            }
+                            if (seq != requestSeq) return@launch
+                            if (res.succeeded) onDismiss() else saveError = res.message
+                        }
+                    }
+                ) {
                     Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("删除")

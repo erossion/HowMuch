@@ -9,8 +9,11 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -59,6 +62,17 @@ fun tabularNumberStyle(base: TextStyle, bold: Boolean = false): TextStyle = base
 )
 
 fun maskMoney(text: String, hideAmounts: Boolean): String = if (hideAmounts) "••••" else text
+
+private val embeddedMoneyRegex = Regex(
+    """(?:[+\-−]?\s*[¥$€£]\s*\d[\d,]*(?:\.\d+)?)|(?:[+\-−]?\b(?:CNY|USD|HKD|EUR|GBP|JPY)\s*\d[\d,]*(?:\.\d+)?)|(?:[+\-−]?\b\d[\d,]*\.\d{1,2}\s*元?)|(?:[+\-−]?\b\d[\d,]*\s*元)""",
+    RegexOption.IGNORE_CASE
+)
+
+fun maskEmbeddedMoney(text: String, hideAmounts: Boolean): String =
+    if (!hideAmounts) text else embeddedMoneyRegex.replace(text, "••••")
+
+fun Modifier.maskedMoneySemantics(hideAmounts: Boolean): Modifier =
+    if (hideAmounts) semantics { contentDescription = "金额已隐藏" } else this
 
 val HowMuchTypography = Typography(
     displaySmall = TextStyle(

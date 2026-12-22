@@ -33,6 +33,10 @@ class RoomAccountingStore @Inject constructor(
 ) : AccountingStore {
 
     override suspend fun attachedPlan(id:String)=db.timeline().linked(id)
+    override suspend fun linkedTransactionIds(ids: List<String>): Set<String> =
+        if (ids.isEmpty()) emptySet() else ids.distinct().chunked(400).flatMap { db.timeline().linkedIds(it) }.toSet()
+    override suspend fun protectedTransactionIds(ids: List<String>): Set<String> =
+        if (ids.isEmpty()) emptySet() else ids.distinct().chunked(400).flatMap { db.timeline().protectedIds(it) }.toSet()
     override suspend fun bookedPlans()=db.timeline().manualPlans()
     suspend fun savePlan(plan:com.howmuch.app.data.local.Schedule) {
         coroutineContext[UndoFrame]?.capture("schedule",plan.id) {

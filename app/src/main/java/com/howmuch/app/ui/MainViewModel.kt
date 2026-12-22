@@ -63,7 +63,7 @@ import com.howmuch.app.data.local.TimeChange
 import com.howmuch.app.data.local.Schedule
 import com.howmuch.app.data.local.ScheduleSeries
 import com.howmuch.app.data.local.HowMuchDatabase
-import com.howmuch.app.data.local.revision
+import com.howmuch.app.data.local.statsRevision
 import com.howmuch.app.data.local.trends
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -143,11 +143,14 @@ class MainViewModel @Inject constructor(
     private val notificationHubManager: NotificationHubManager,
     private val summaryAlarmScheduler: SummaryAlarmScheduler,
     private val listenerHealthScheduler: ListenerHealthScheduler,
-    private val listenerDiagnostics: ListenerDiagnostics
+    private val listenerDiagnostics: ListenerDiagnostics,
+    private val sessionPrivacyState: com.howmuch.app.ui.security.SessionPrivacyState
 ) : ViewModel() {
 
     val timeline = database.timeline()
+    private val batchSupplementRunner = BatchSupplementRunner(store, timeline, fusionEngine)
     suspend fun fetch(id:String) = store.getTransactionById(id)
+    suspend fun attachedPlan(txId: String): Schedule? = withContext(Dispatchers.IO) { store.attachedPlan(txId) }
     private val editor=TimeEditor(store,timeline,accountingEngine)
     var undoPreview by androidx.compose.runtime.mutableStateOf<UndoTimes?>(null)
         private set
@@ -211,8 +214,15 @@ class MainViewModel @Inject constructor(
         "计划已更新"
     }
     suspend fun suggestions(plan:Schedule,entire:Boolean=false)=planActions.suggestions(plan,entire)
-    fun resolve(plan:Schedule, match:TransactionEntity?=null, action:String="link", companion:TransactionEntity?=null)=feedback {
-        planActions.resolve(plan,match,action,companion)
+    fun resolve(
+        plan: Schedule,
+        match: TransactionEntity? = null,
+        action: String = "link",
+        companion: TransactionEntity? = null,
+        allowFxDifference: Boolean = false,
+        expectedCandidateIds: List<String>? = null
+    ) = feedback {
+        planActions.resolve(plan, match, action, companion, allowFxDifference, expectedCandidateIds)
         "计划已更新"
     }
 
@@ -228,10 +238,9 @@ class MainViewModel @Inject constructor(
     }
 
     private val cycleOffsetFlow = MutableStateFlow(0)
-    private val hideAmountsFlow = MutableStateFlow(false)
 
     fun toggleHideAmounts() {
-        hideAmountsFlow.value = !hideAmountsFlow.value
+        sessionPrivacyState.toggle()
     }
 
     private val coreCollectionsFlow = combine(
@@ -256,7 +265,7 @@ class MainViewModel @Inject constructor(
     ) { events, rules, logs -> Triple(events,rules,logs) }
 
     private suspend fun snapshot(day:Int,offset:Int): MainUiState {
-        val before = database.openHelper.readableDatabase.revision()
+        val before = database.openHelper.readableDatabase.statsRevision()
         val cycle = BudgetCycleCalculator.cycleForOffset(day, offset)
         val homeCycle = BudgetCycleCalculator.cycleForOffset(day, 0)
         val recentStart = homeCycle.startMs - 100L*86400000
@@ -293,7 +302,7 @@ class MainViewModel @Inject constructor(
         cycleOffsetFlow
     ) { _,day,offset ->
         var result = snapshot(day,offset)
-        while (result.revision != database.openHelper.readableDatabase.revision()) {
+        while (result.revision != database.openHelper.readableDatabase.statsRevision()) {
             kotlinx.coroutines.yield()
             result = snapshot(day,offset)
         }
@@ -308,7 +317,7 @@ class MainViewModel @Inject constructor(
             calibrationLogs=activity.third,duplicateSuspects=suspects,budgets=budgets)
     }.flowOn(Dispatchers.Default)
         .combine(listenerDiagnostics.state) { state, diag -> state.copy(diagnostics = diag) }
-        .combine(hideAmountsFlow) { state, hidden -> state.copy(hideAmounts = hidden) }
+        .combine(sessionPrivacyState.hideAmounts) { state, hidden -> state.copy(hideAmounts = hidden) }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
@@ -453,7 +462,7 @@ class MainViewModel @Inject constructor(
         return result
     }
 
-    suspend fun ledgerRevision()=withContext(Dispatchers.IO) { database.openHelper.readableDatabase.revision() }
+    suspend fun ledgerRevision()=withContext(Dispatchers.IO) { database.openHelper.readableDatabase.statsRevision() }
     val merchantRules = database.merchantCategoryRuleDao().watchRules()
 
     suspend fun merchantRows()=timeline.merchantRows(SeedData.CAT_EXPENSE_UNCATEGORIZED,SeedData.CAT_INCOME_UNCATEGORIZED)
@@ -470,15 +479,32 @@ class MainViewModel @Inject constructor(
         "规则已更新，可撤销"
     }
 
-    fun applyMerchantRows(preview:List<MerchantChange>,learn:Boolean,revision:Long) = feedback {
+    fun applyMerchantRows(
+        preview: List<MerchantChange>,
+        learn: Boolean,
+        revision: Long,
+        expectedRules: List<com.howmuch.app.data.local.entity.MerchantCategoryRuleEntity>? = null
+    ) = feedback {
         store.atomic {
-            check(preview.isNotEmpty() && database.openHelper.readableDatabase.revision()==revision)
+            check(preview.isNotEmpty() && database.openHelper.readableDatabase.statsRevision() == revision)
+            if (expectedRules != null) {
+                val activeCatIds = store.getCategories()
+                    .filter { it.deletedAt == null && !it.isUncategorized }
+                    .map { it.id }
+                    .toSet()
+                val liveRules = store.getMerchantRules().filter { it.categoryId in activeCatIds }
+                val liveRows = timeline.merchantRows(
+                    SeedData.CAT_EXPENSE_UNCATEGORIZED,
+                    SeedData.CAT_INCOME_UNCATEGORIZED
+                )
+                check(backfill(liveRows, liveRules) == preview) { "商户规则或待分类记录已变化，请重新试算" }
+            }
             val categories=preview.map { it.category }.distinct().associateWith { store.getCategoryById(it) }
             val loaded=preview.map { it.row.id }.chunked(400).flatMap { timeline.load(it) }.associateBy { it.id }
             for ((row,category) in preview) {
                 val tx=loaded.getValue(row.id)
                 val expected=if(row.type==TransactionType.INCOME) SeedData.CAT_INCOME_UNCATEGORIZED else SeedData.CAT_EXPENSE_UNCATEGORIZED
-                check(tx.syncVersion==row.syncVersion && tx.status==TransactionStatus.BOOKED && tx.type==row.type &&
+                check(tx.deletedAt==null && tx.syncVersion==row.syncVersion && tx.status==TransactionStatus.BOOKED && tx.type==row.type &&
                     tx.categoryId==expected && tx.merchant==row.merchant && tx.title==row.title &&
                     categories[category]?.let { it.type==row.type && it.deletedAt==null && !it.isUncategorized }==true)
                 store.upsertTransaction(tx.copy(categoryId=category,userConfirmed=true,
@@ -585,39 +611,14 @@ class MainViewModel @Inject constructor(
         preview = preview
     )
 
-    suspend fun batchOptions(groups:List<DuplicateSuspectGroup>) = withContext(Dispatchers.IO) {
-        val accounts=store.getAccounts().associateBy { it.id }
-        val logs=store.getCalibrationLogs()
-        val eligible = groups.mapNotNull { group ->
-            val tier=group.batchMatch(accounts[group.primary.accountId],logs) ?: return@mapNotNull null
-            group to tier
-        }
-        val protected=eligible.flatMap { listOf(it.first.primary.id,it.first.duplicate.id) }
-            .chunked(400).flatMap { timeline.protectedIds(it) }.toSet()
-        eligible.filter { it.first.primary.id !in protected && it.first.duplicate.id !in protected }
+    suspend fun batchOptions(groups: List<DuplicateSuspectGroup>) = withContext(Dispatchers.IO) {
+        batchSupplementRunner.computeOptions(groups)
     }
 
-    suspend fun supplement(selected:List<Pair<DuplicateSuspectGroup,BatchMatch>>):BatchMergeReport = try {
-        store.atomic {
-            val current=DuplicateDetector.detectSuspects(com.howmuch.app.data.local.collectSuspectCandidates(timeline),
-                preferencesRepository.current().dismissedDuplicatePairs)
-            val valid=batchOptions(current.filter { g -> selected.any { it.first.pairKey==g.pairKey } })
-            check(selected.isNotEmpty() && valid.size==selected.size && valid.toSet()==selected.toSet())
-            for ((g,_) in valid) {
-                val a = if (g.primary.status==TransactionStatus.BOOKED) g.primary else g.duplicate
-                val b = if (g.primary.id==a.id) g.duplicate else g.primary
-                val entries = store.entries(a.id)
-                val account = requireNotNull(store.getAccountById(a.accountId))
-                check(entries.size==1 && store.entries(b.id).isEmpty())
-                val merged=requireNotNull(fusionEngine.mergeTransactionsManually(a.id,b.id))
-                check(merged.id==a.id && merged.status==TransactionStatus.BOOKED &&
-                    store.entries(a.id)==entries && store.entries(b.id).isEmpty() &&
-                    account==store.getAccountById(a.accountId))
-            }
+    suspend fun supplement(selected: List<Pair<DuplicateSuspectGroup, BatchMatch>>): BatchMergeReport =
+        withContext(Dispatchers.IO) {
+            batchSupplementRunner.supplement(selected, preferencesRepository.current().dismissedDuplicatePairs)
         }
-        BatchMergeReport(selected.size,0,0,"已补充 "+selected.size+" 组凭据，余额不变，可整批撤销")
-    } catch(e:kotlinx.coroutines.CancellationException) { throw e }
-      catch(_:Exception) { BatchMergeReport(0,0,selected.size,"记录已变化或不符合条件，整批未写入，请重新核对") }
 
     fun assignRefund(tx: TransactionEntity, originalId: String?) {
         viewModelScope.launch {
@@ -629,28 +630,95 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun confirmPendingTransaction(txId: String) {
-        viewModelScope.launch {
-            accountingEngine.changeTransactionStatus(txId, TransactionStatus.BOOKED)
+    suspend fun confirmPendingTransactionChecked(txId: String, expectedVersion: Long? = null): ActionFeedback = try {
+        val result = accountingEngine.changeTransactionStatusChecked(
+            txId = txId,
+            newStatus = TransactionStatus.BOOKED,
+            expectedVersion = expectedVersion,
+            expectedStatus = if (expectedVersion != null) TransactionStatus.PENDING_REVIEW else null
+        )
+        when (result.kind) {
+            StatusChangeKind.UPDATED -> {
+                notificationHubManager.cancelTransactionNotification(txId)
+                ActionFeedback(true, "已确认入账")
+            }
+            StatusChangeKind.UNCHANGED -> ActionFeedback(true, "已处于入账状态")
+            else -> ActionFeedback(false, result.message)
         }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: IllegalArgumentException) {
+        ActionFeedback(false, e.message ?: "无法入账，请核对流水")
+    } catch (_: Exception) {
+        ActionFeedback(false, "入账失败，账本未修改")
     }
 
-    fun ignoreTransaction(txId: String) {
-        viewModelScope.launch {
-            accountingEngine.changeTransactionStatus(txId, TransactionStatus.IGNORED)
+    suspend fun ignoreTransactionChecked(txId: String, expectedVersion: Long? = null): ActionFeedback = try {
+        val result = accountingEngine.changeTransactionStatusChecked(
+            txId = txId,
+            newStatus = TransactionStatus.IGNORED,
+            expectedVersion = expectedVersion
+        )
+        when (result.kind) {
+            StatusChangeKind.UPDATED, StatusChangeKind.UNCHANGED -> {
+                notificationHubManager.cancelTransactionNotification(txId)
+                ActionFeedback(true, "已忽略")
+            }
+            else -> ActionFeedback(false, result.message)
         }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: IllegalArgumentException) {
+        ActionFeedback(false, e.message ?: "无法忽略，请核对流水")
+    } catch (_: Exception) {
+        ActionFeedback(false, "忽略失败，账本未修改")
     }
 
-    fun deleteTransaction(txId: String) {
-        viewModelScope.launch {
-            accountingEngine.softDeleteTransaction(txId)
+    suspend fun deleteTransactionChecked(txId: String, expectedVersion: Long? = null): ActionFeedback = try {
+        val deleted = accountingEngine.softDeleteTransaction(txId, expectedVersion)
+        if (deleted) {
+            notificationHubManager.cancelTransactionNotification(txId)
+            ActionFeedback(true, "已删除")
+        } else {
+            ActionFeedback(false, "流水已不存在，请刷新")
         }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: IllegalArgumentException) {
+        ActionFeedback(false, e.message ?: "无法删除")
+    } catch (_: Exception) {
+        ActionFeedback(false, "删除失败，账本未修改")
     }
 
-    fun splitMergedTransaction(txId: String) {
-        viewModelScope.launch {
-            fusionEngine.splitMergedTransaction(txId)
+    suspend fun splitMergedTransactionChecked(txId: String, expectedVersion: Long? = null): ActionFeedback = try {
+        val created = fusionEngine.splitMergedTransaction(txId, expectedVersion)
+        if (created.isEmpty()) {
+            ActionFeedback(false, "当前流水不符合拆分条件（需非转账且含至少 2 份凭据）")
+        } else {
+            ActionFeedback(true, "已拆出待核对凭据")
         }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: IllegalArgumentException) {
+        ActionFeedback(false, e.message ?: "无法拆分")
+    } catch (_: Exception) {
+        ActionFeedback(false, "拆分失败，账本未修改")
+    }
+
+    fun confirmPendingTransaction(txId: String) = feedback {
+        confirmPendingTransactionChecked(txId).message
+    }
+
+    fun ignoreTransaction(txId: String) = feedback {
+        ignoreTransactionChecked(txId).message
+    }
+
+    fun deleteTransaction(txId: String) = feedback {
+        deleteTransactionChecked(txId).message
+    }
+
+    fun splitMergedTransaction(txId: String) = feedback {
+        splitMergedTransactionChecked(txId).message
     }
 
     fun mergeTransactionsManually(primaryId: String, secondaryId: String) {

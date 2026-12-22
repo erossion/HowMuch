@@ -22,6 +22,7 @@ class HistoryRepair(private val store: AccountingStore) {
         val byAmount = rows.groupBy { it.baseAmountCents }
         val tagged = store.getAllTagCrossRefs().map { it.transactionId }.toSet()
         val referenced = rows.mapNotNull { it.relatedTransactionId }.toSet()
+        val linkedPlans = store.linkedTransactionIds(rows.map { it.id })
         val source = original?.lines.orEmpty().filter { it.replay }.associateBy { it.evidence.rowKey }
         val balance = mutableMapOf<String,Long>()
         val gaps = mutableMapOf<String,Long>()
@@ -46,6 +47,7 @@ class HistoryRepair(private val store: AccountingStore) {
             }
             if (tx.userConfirmed || tx.syncVersion > (if (old.rowKey == null && !mergedUnknown) 1L else 2L) || tx.userNote.isNotBlank() || tx.id in tagged ||
                 tx.separateDecisions != null || tx.status == TransactionStatus.IGNORED || tx.id in referenced ||
+                tx.id in linkedPlans ||
                 tx.relatedTransactionId != null || tx.type == TransactionType.TRANSFER ||
                 tx.originalCurrency != "CNY" || tx.baseAmountCents <= 0 || tx.baseAmountCents != proof.amount) {
                 if (wrong) protected += AmountFormatter.formatDateTimeShort(tx.occurredAt) + " · " +
@@ -113,6 +115,7 @@ class HistoryRepair(private val store: AccountingStore) {
         require(plan.changes.isNotEmpty() && scan(plan.original) == plan) { "账本已变化，请重新扫描" }
         val engine = AccountingEngine(store)
         for ((before,after) in plan.changes) {
+            require(store.attachedPlan(before.id) == null) { "流水已关联计划，请重新扫描" }
             require(store.entries(before.id).toSet() == before.postings().toSet()) { "原分录不符，请单独核对" }
             engine.applyBalanceEffect(before,true)
             store.upsertTransaction(after.copy(updatedAt = System.currentTimeMillis()))

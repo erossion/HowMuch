@@ -15,6 +15,9 @@ import com.howmuch.app.domain.model.TransactionType
 
 interface AccountingStore {
     suspend fun attachedPlan(id:String): com.howmuch.app.data.local.Schedule? = null
+    suspend fun linkedTransactionIds(ids: List<String>): Set<String> = ids.filter { attachedPlan(it) != null }.toSet()
+    suspend fun protectedTransactionIds(ids: List<String>): Set<String> =
+        ids.filter { attachedPlan(it) != null || getRelatedTransactions(it).isNotEmpty() }.toSet()
     suspend fun relink(id:String,target:String?) {}
     suspend fun bookedPlans(): List<TransactionEntity> = emptyList()
     suspend fun entries(id: String): List<LedgerEntry>

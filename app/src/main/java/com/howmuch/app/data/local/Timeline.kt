@@ -191,9 +191,16 @@ val timeMigration = object:Migration(5,6) {
     }
 }
 
+private val statsTables = listOf("transactions", "budgets", "accounts", "categories")
+
 private fun ensureBookStamp(db:SupportSQLiteDatabase) {
         db.execSQL("CREATE TABLE IF NOT EXISTS book_stamp (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL)")
         db.execSQL("INSERT OR IGNORE INTO book_stamp VALUES (1,0)")
+}
+
+private fun ensureStatsStamp(db:SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS stats_stamp (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL)")
+        db.execSQL("INSERT OR IGNORE INTO stats_stamp VALUES (1,0)")
 }
 
 val timelineCallback = object: RoomDatabase.Callback() {
@@ -202,10 +209,14 @@ val timelineCallback = object: RoomDatabase.Callback() {
         installRollups(db)
         db.execSQL("CREATE INDEX IF NOT EXISTS hm_amount_time ON transactions(baseAmountCents,occurredAt)")
         ensureBookStamp(db)
+        ensureStatsStamp(db)
         db.execSQL("CREATE TABLE IF NOT EXISTS year_stamp (year TEXT PRIMARY KEY, rev INTEGER NOT NULL)")
         if(db.number("SELECT COUNT(*) FROM year_stamp")==0L) db.execSQL("INSERT OR IGNORE INTO year_stamp SELECT DISTINCT strftime('%Y',occurredAt/1000,'unixepoch','+8 hours'),0 FROM transactions")
         for (t in portableTables) for (op in listOf("INSERT","UPDATE","DELETE")) {
             db.execSQL("CREATE TRIGGER IF NOT EXISTS stamp_${t}_$op AFTER $op ON $t BEGIN UPDATE book_stamp SET rev=rev+1; END")
+        }
+        for (t in statsTables) for (op in listOf("INSERT","UPDATE","DELETE")) {
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS stats_stamp_${t}_$op AFTER $op ON $t BEGIN UPDATE stats_stamp SET rev=rev+1 WHERE id=1; END")
         }
         // Room REPLACE may omit the old-row delete trigger. Mark both dates before replacement.
         for ((op,expr) in listOf("BEFORE INSERT" to "(SELECT occurredAt FROM transactions WHERE id=NEW.id)",

@@ -62,7 +62,7 @@ class DeduplicationFusionEngine @Inject constructor(
                 return@atomic IngestionOutcome.DuplicateIgnored
             }
             findWithdrawalMatch(parsed, candidates)?.let {
-                return@atomic handleWithdrawalMerge(parsed, it, realtimeDebounceWindowMs, autoTagId)
+                return@atomic handleWithdrawalMerge(parsed, it, classifier, realtimeDebounceWindowMs, autoTagId)
             }
             if (account != null && parsed.transferSubType == TransferSubType.CREDIT_CARD_REPAY) {
                 val other = candidates.filter { tx ->
@@ -81,7 +81,7 @@ class DeduplicationFusionEngine @Inject constructor(
                 abs((it.sourceAt ?: it.occurredAt) - parsed.occurredAt) <= maxOf(realtimeDebounceWindowMs, delayedBackfillWindowMs)
             })
             match.confirmed?.let {
-                return@atomic mergeIntoExistingTransaction(parsed, it, classifier, realtimeDebounceWindowMs)
+                return@atomic mergeIntoExistingTransaction(parsed, it, classifier, realtimeDebounceWindowMs, autoTagId)
             }
             val paid=store.bookedPlans().filter {
                 it.accountId==account?.id && it.type==parsed.direction && it.originalCurrency==parsed.originalCurrency &&
@@ -129,18 +129,23 @@ class DeduplicationFusionEngine @Inject constructor(
     private suspend fun handleWithdrawalMerge(
         incoming: ParsedEvent,
         existingTx: TransactionEntity,
+        classifier: CategoryClassifier,
         realtimeDebounceWindowMs: Long,
         autoTagId: String?
     ): IngestionOutcome {
         val isDelayed = abs(incoming.occurredAt - existingTx.occurredAt) > realtimeDebounceWindowMs
         val now = System.currentTimeMillis()
         val existingSources = existingSourcesOf(existingTx)
+        val linkedPlan = store.attachedPlan(existingTx.id)
 
         // Case A: Existing is already WECHAT_WITHDRAW TRANSFER; incoming is the bank inflow confirmation
         if (existingTx.type == TransactionType.TRANSFER &&
             existingTx.transferSubType == TransferSubType.WECHAT_WITHDRAW
         ) {
             val bankAccount = accountingEngine.resolveAccount(incoming)
+            if (linkedPlan != null && existingTx.targetAccountId != bankAccount.id) {
+                return createNewTransaction(incoming, classifier, autoTagId, possible = listOf(existingTx))
+            }
             val updated = existingTx.copy(
             evidence = existingTx.evidence + incoming.proof(),
             channel = existingTx.channel ?: incoming.proof().channel,
@@ -179,6 +184,9 @@ class DeduplicationFusionEngine @Inject constructor(
         }
 
         // Case B: Existing was bank INCOME; incoming is WECHAT_WITHDRAW -> convert to TRANSFER + linked fee
+        if (linkedPlan != null) {
+            return createNewTransaction(incoming, classifier, autoTagId, possible = listOf(existingTx))
+        }
         val wechatAccount = store.getAccountById(SeedData.ACC_WECHAT)
             ?: accountingEngine.resolveAccount(incoming)
         val bankAccount = store.getAccountById(existingTx.accountId)
@@ -346,7 +354,8 @@ class DeduplicationFusionEngine @Inject constructor(
         incoming: ParsedEvent,
         existingTx: TransactionEntity,
         classifier: CategoryClassifier,
-        realtimeDebounceWindowMs: Long
+        realtimeDebounceWindowMs: Long,
+        autoTagId: String? = null
     ): IngestionOutcome {
         val isDelayed = abs(incoming.occurredAt - existingTx.occurredAt) > realtimeDebounceWindowMs
         val now = System.currentTimeMillis()
@@ -374,6 +383,14 @@ class DeduplicationFusionEngine @Inject constructor(
             else -> existingTx.accountId
         }
         val accountChanged = resolvedAccountId != existingTx.accountId
+        if (store.attachedPlan(existingTx.id) != null &&
+            (accountChanged ||
+                existingTx.type != incoming.direction ||
+                !existingTx.originalCurrency.equals(incoming.originalCurrency, ignoreCase = true) ||
+                existingTx.baseAmountCents != incoming.baseAmountCents)
+        ) {
+            return createNewTransaction(incoming, classifier, autoTagId, possible = listOf(existingTx))
+        }
         val targetAcc = store.getAccountById(resolvedAccountId) ?: incomingAccount
 
         // Reclassify if better merchant name arrived and current category is uncategorized
@@ -700,9 +717,19 @@ class DeduplicationFusionEngine @Inject constructor(
         )
     }
 
-    suspend fun splitMergedTransaction(transactionId: String): List<TransactionEntity> = store.atomic {
+    suspend fun splitMergedTransaction(transactionId: String, expectedVersion: Long? = null): List<TransactionEntity> = store.atomic {
         val tx = store.getTransactionById(transactionId) ?: return@atomic emptyList()
+        if (expectedVersion != null) {
+            require(tx.syncVersion == expectedVersion) { "流水已更新，请刷新核对" }
+        }
         if (tx.evidence.size < 2 || tx.type == TransactionType.TRANSFER) return@atomic emptyList()
+        val plan = store.attachedPlan(tx.id)
+        if (plan != null && plan.seriesId != null) {
+            throw IllegalArgumentException("周期已推进，请先核对后续期次，无法直接拆分关联流水")
+        }
+        if (plan != null && plan.id == tx.id) {
+            throw IllegalArgumentException("该流水由单次计划直接补记，无法直接拆分")
+        }
         // Extra messages are evidence, never new debits until reviewed independently.
         store.relink(tx.id,null)
         val first = tx.evidence.first()
@@ -729,7 +756,10 @@ class DeduplicationFusionEngine @Inject constructor(
             (a.unknownAccount && !b.unknownAccount)
         val primary = if (swap) b else a
         val secondary = if (swap) a else b
-        if(store.attachedPlan(primary.id)!=null && store.attachedPlan(secondary.id)!=null) return@atomic null
+        val primaryPlan = store.attachedPlan(primary.id)
+        val secondaryPlan = store.attachedPlan(secondary.id)
+        if (primaryPlan != null && secondaryPlan != null) return@atomic null
+        val activePlan = primaryPlan ?: secondaryPlan
         if (store.getRelatedTransactions(secondary.id).isNotEmpty()) return@atomic null
         if (statementPair(primary,secondary)) {
             if (store.getRelatedTransactions(primary.id).isNotEmpty() || primary.coverage != null ||
@@ -740,7 +770,11 @@ class DeduplicationFusionEngine @Inject constructor(
                 relatedTransactionId = primary.relatedTransactionId,
                 evidence = primary.evidence + secondary.evidence, sourceCount = 2,
                 syncVersion = primary.syncVersion+1, updatedAt = System.currentTimeMillis())
+            if (activePlan != null && !activePlan.acceptsLinkedTransaction(updated)) return@atomic null
             if (updated.postings().any { p -> store.getAccounts().none { it.id == p.accountId && !it.isArchived } })
+                return@atomic null
+            if (updated.dateOnly && updated.fundsAt == null && updated.coverage == null &&
+                hasSameDayCalibration(store, updated.occurredAt, updated.accountId, updated.targetAccountId))
                 return@atomic null
             store.setTransactionTags(primary.id,(store.getTagIdsForTransaction(primary.id)+store.getTagIdsForTransaction(secondary.id)).distinct())
             accountingEngine.applyBalanceEffect(primary,true)
@@ -759,15 +793,7 @@ class DeduplicationFusionEngine @Inject constructor(
                 it.isMergeableDuplicateReview
         }
         if (primary.status == TransactionStatus.BOOKED && !ready) return@atomic null
-        store.setTransactionTags(primary.id, (store.getTagIdsForTransaction(primary.id) + store.getTagIdsForTransaction(secondary.id)).distinct())
-        val secondaryEvents = store.getRawEventsForTransaction(secondary.id)
         val now = System.currentTimeMillis()
-        for (ev in secondaryEvents) {
-            store.upsertRawEvent(ev.copy(transactionId = primary.id, isMerged = true, updatedAt = now))
-        }
-        store.relink(secondary.id,primary.id)
-        accountingEngine.softDeleteTransaction(secondary.id)
-
         val primaryDateOnly = DuplicateDetector.isLikelyDateOnly(primary)
         val secondaryDateOnly = DuplicateDetector.isLikelyDateOnly(secondary)
         val preferSecondaryMeta = primaryDateOnly && !secondaryDateOnly
@@ -814,7 +840,24 @@ class DeduplicationFusionEngine @Inject constructor(
             updatedAt = now,
             syncVersion = primary.syncVersion + 1
         )
-        if (primary.status != updatedPrimary.status || primary.occurredAt != updatedPrimary.occurredAt) {
+        if (activePlan != null && (!ready || !activePlan.acceptsLinkedTransaction(updatedPrimary))) {
+            return@atomic null
+        }
+        val effectChanged = primary.status != updatedPrimary.status || primary.occurredAt != updatedPrimary.occurredAt
+        if (effectChanged && updatedPrimary.status == TransactionStatus.BOOKED &&
+            updatedPrimary.dateOnly && updatedPrimary.fundsAt == null && updatedPrimary.coverage == null &&
+            hasSameDayCalibration(store, updatedPrimary.occurredAt, updatedPrimary.accountId, updatedPrimary.targetAccountId)
+        ) {
+            return@atomic null
+        }
+        store.setTransactionTags(primary.id, (store.getTagIdsForTransaction(primary.id) + store.getTagIdsForTransaction(secondary.id)).distinct())
+        val secondaryEvents = store.getRawEventsForTransaction(secondary.id)
+        for (ev in secondaryEvents) {
+            store.upsertRawEvent(ev.copy(transactionId = primary.id, isMerged = true, updatedAt = now))
+        }
+        store.relink(secondary.id,primary.id)
+        accountingEngine.softDeleteTransaction(secondary.id)
+        if (effectChanged) {
             accountingEngine.applyBalanceEffect(primary, true)
             accountingEngine.applyBalanceEffect(updatedPrimary)
         }

@@ -25,7 +25,13 @@ fun PlanDialog(vm:MainViewModel,state:MainUiState,plans:List<Schedule>,dismiss:(
                     value=vm.suggestions(plan,entire)
                 }
                 HorizontalDivider()
-                Text(draft.title+" · "+AmountFormatter.formatCentsPlain(draft.originalAmountCents,draft.originalCurrency),style=MaterialTheme.typography.titleMedium)
+                Text(
+                    draft.title + " · " + com.howmuch.app.ui.theme.maskMoney(
+                        AmountFormatter.formatCentsPlain(draft.originalAmountCents, draft.originalCurrency),
+                        state.hideAmounts
+                    ),
+                    style = MaterialTheme.typography.titleMedium
+                )
                 Text((if(draft.bookTime().future()) "待发生 " else "已到期 ")+draft.bookTime().display())
                 Text(draft.type.label+" · "+state.accounts.find { it.id==draft.accountId }?.name.orEmpty())
                 TextButton(onClick={entire=!entire}) { Text(if(entire) "回到前后两天" else "从全部历史中选择已入账流水") }
