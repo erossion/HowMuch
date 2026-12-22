@@ -3,6 +3,7 @@ package com.howmuch.app
 import androidx.room.Room
 import androidx.room.withTransaction
 import com.howmuch.app.ui.window
+import com.howmuch.app.ui.overviewText
 import com.howmuch.app.ui.MainUiState
 import androidx.test.platform.app.InstrumentationRegistry
 import com.howmuch.app.data.local.*
@@ -560,6 +561,40 @@ class RoomLedgerTest {
                 assertEquals(7300L, database.accountDao().getById("legacy")!!.balanceCents)
                 if(version==6) assertEquals(731L,database.openHelper.readableDatabase.revision())
             }
+        }
+    }
+
+    @Test fun signedOverviewAndRefundCycles() = runBlocking {
+        withDatabase { db ->
+            fun ms(day:String)=java.time.LocalDate.parse(day).atStartOfDay(ledgerZone).toInstant().toEpochMilli()
+            val expense=TransactionEntity(id="buy",title="Shop",merchant="Shop",type=TransactionType.EXPENSE,
+                accountId="A",originalAmountCents=2000,baseAmountCents=2000,occurredAt=ms("2024-12-20"))
+            val refund=expense.copy(id="partial",type=TransactionType.REFUND,relatedTransactionId="buy",
+                originalAmountCents=500,baseAmountCents=500,occurredAt=ms("2024-12-29"))
+            val rows=listOf(expense,refund,
+                expense.copy(id="before",originalAmountCents=5000,baseAmountCents=5000,occurredAt=ms("2024-11-30")),
+                expense.copy(id="new",originalAmountCents=800,baseAmountCents=800,occurredAt=ms("2025-01-02")),
+                refund.copy(id="extra",originalAmountCents=2500,baseAmountCents=2500,occurredAt=ms("2025-01-21")))
+            db.transactionDao().upsertAll(rows)
+            db.trends(15,0,rows)
+            val state=MainUiState(transactions=rows,cycleOffset=-1,revision=db.openHelper.readableDatabase.revision(),
+                settings=com.howmuch.app.data.preferences.AppSettings(budgetCycleStartDay=15),refunds=refundAllocations(rows))
+            val today=ms("2025-02-10")
+            val net=db.overviewText(state,false,false,today)
+            assertTrue(net,net.contains("支出差 −¥42.00") && net.contains("支出差 +¥8.00") && net.contains("结余 −¥8.00"))
+            val cash=db.overviewText(state,true,false,today)
+            assertTrue(cash,cash.contains("本期收入 ¥5.00 · 支出 ¥28.00"))
+            assertEquals("金额已隐藏",db.overviewText(state,true,true,today))
+            val dao=db.timeline()
+            val all=LedgerQuery(LedgerPeriod.ALL)
+            val before=dao.window(all,state,today.ledgerDate(),15)
+            assertEquals(ledgerTotals(rows,state.refunds),before.totals)
+            db.transactionDao().upsert(expense.copy(occurredAt=ms("2025-01-31")))
+            val changed=dao.window(all,state,today.ledgerDate(),15)
+            assertEquals("buy",changed.ids.first())
+            assertEquals(5,changed.ids.distinct().size)
+            val matched=dao.window(all.copy(text="Shop"),state,today.ledgerDate(),15)
+            assertEquals(changed.ids,matched.ids)
         }
     }
 

@@ -8,10 +8,9 @@ import com.howmuch.app.domain.model.TransactionType
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 
-internal fun HowMuchDatabase.overviewText(state:MainUiState,cash:Boolean,hide:Boolean):String {
+internal fun HowMuchDatabase.overviewText(state:MainUiState,cash:Boolean,hide:Boolean,now:Long=System.currentTimeMillis()):String {
     if(hide) return "金额已隐藏"
     val sql=openHelper.readableDatabase
-    val now=System.currentTimeMillis()
     val today=now.ledgerDate()
     fun cycle(delta:Int)=BudgetCycleCalculator.cycleForOffset(state.settings.budgetCycleStartDay,state.cycleOffset+delta,now)
     val current=cycle(0)
@@ -19,7 +18,7 @@ internal fun HowMuchDatabase.overviewText(state:MainUiState,cash:Boolean,hide:Bo
     if(start>today) return "本周期尚未开始"
     val end=minOf(current.endMs.ledgerDate(),today)
     val elapsed=ChronoUnit.DAYS.between(start,end)
-    fun money(n:Long)=AmountFormatter.formatCentsPlain(n)
+    fun money(n:Long)=(if(n<0) "−" else "")+AmountFormatter.formatCentsPlain(n)
     val expenses=state.transactions.filter { it.type==TransactionType.EXPENSE && it.deletedAt==null &&
         it.status==com.howmuch.app.domain.model.TransactionStatus.BOOKED }
     fun totals(from:LocalDate,to:LocalDate):Pair<Long,Long> {
@@ -41,17 +40,18 @@ internal fun HowMuchDatabase.overviewText(state:MainUiState,cash:Boolean,hide:Bo
     }
     val (income,expense)=totals(start,end)
     val (yi,ye)=totals(end.withDayOfYear(1),end)
+    fun difference(n:Long)=if(n>0) "+"+money(n) else money(n)
     fun compare(delta:Int):String {
         val range=cycle(delta)
         val a=range.startMs.ledgerDate()
         val b=if(today<current.endMs.ledgerDate()) minOf(a.plusDays(elapsed),range.endMs.ledgerDate()) else range.endMs.ledgerDate()
         val (i,e)=totals(a,b)
-        return "$a 至 $b\n收入差 "+money(income-i)+" · 支出差 "+money(expense-e)
+        return "$a 至 $b\n收入差 "+difference(income-i)+" · 支出差 "+difference(expense-e)
     }
     val top=expenses.filter { it.displayDate(cash).occurredAt.ledgerDate() in start..end && !it.merchant.isNullOrBlank() }
         .groupBy { it.merchant!!.trim() }.mapValues { (_,txs) ->
             txs.sumOf { it.baseAmountCents - if(cash) 0L else state.refunds[it.id]?:0L }
-        }.entries.sortedByDescending { it.value }.take(5)
+        }.entries.filter { it.value>0 }.sortedByDescending { it.value }.take(5)
     val result=buildString {
         appendLine("$start 至 $end")
         appendLine("本期收入 "+money(income)+" · 支出 "+money(expense))
