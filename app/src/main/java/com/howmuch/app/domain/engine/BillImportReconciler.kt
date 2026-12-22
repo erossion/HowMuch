@@ -57,9 +57,30 @@ class BillImportReconciler @Inject constructor(
         preview(preview.lines.map { it.row }, preview.digest)
     }
 
+    // A small amount group is faster to check directly than to convert every date.
+    // Final eligibility always uses the same exact predicates, even at the threshold.
+    private class Candidates(private val planned:Boolean=false) {
+        private val groups=hashMapOf<Long,MutableList<TransactionEntity>>()
+        private val days=hashMapOf<Long,Map<java.time.LocalDate,List<TransactionEntity>>>()
+        fun add(tx:TransactionEntity) {
+            groups.getOrPut(tx.baseAmountCents) { mutableListOf() }.add(tx)
+        }
+        fun around(amount:Long,stamp:Long):List<TransactionEntity> {
+            val group=groups[amount] ?: return emptyList()
+            if(group.size<=16) return group
+            val index=days.getOrPut(amount) {
+                group.groupBy { (if(planned) it.occurredAt else it.sourceAt ?: it.occurredAt).ledgerDate() }
+            }
+            val day=stamp.ledgerDate()
+            val radius=if(planned) 2L else 1L
+            return (-radius..radius).flatMap { index[day.plusDays(it)].orEmpty() }
+        }
+    }
+
     suspend fun preview(rows: List<ImportedBillRow>, digest: String = digestOf(rows.toString().toByteArray())): ReconciliationPreview {
         // Keep the original predicates below: day buckets only bound the search.
-        val paidPlans=store.bookedPlans().groupBy { it.baseAmountCents to it.occurredAt.ledgerDate() }
+        val paidPlans=Candidates(planned=true)
+        store.bookedPlans().forEach(paidPlans::add)
         val existing = store.importCandidates(rows)
         val accounts = store.getAccounts().filterNot { it.isArchived || it.deletedAt != null }
         val logs = store.getCalibrationLogs()
@@ -69,13 +90,12 @@ class BillImportReconciler @Inject constructor(
         val orderNumbers=rows.mapNotNullTo(hashSetOf()) { it.externalOrderNo?.trim() }
         val rowIds=hashMapOf<String,TransactionEntity>()
         val identities=hashMapOf<String,TransactionEntity>()
-        val byAmount=hashMapOf<Pair<Long,java.time.LocalDate>,MutableList<TransactionEntity>>()
+        val byAmount=Candidates()
         val byOrder=hashMapOf<String,MutableList<TransactionEntity>>()
         val prefix="$digest/"
         for(tx in existing) {
             if(tx.baseAmountCents in amounts && tx.deletedAt==null && tx.status!=TransactionStatus.IGNORED) {
-                val day=(tx.sourceAt ?: tx.occurredAt).ledgerDate()
-                byAmount.getOrPut(tx.baseAmountCents to day) { mutableListOf() }.add(tx)
+                byAmount.add(tx)
             }
             fun indexOrder(number:String?) {
                 if(number==null || number !in orderNumbers) return
@@ -145,7 +165,7 @@ class BillImportReconciler @Inject constructor(
             }
             val placeholder = if (platform == "WECHAT" && row.type == TransactionType.INCOME && order != null &&
                 row.hasTimeOfDay && account?.type == AccountType.WECHAT) {
-                (-1L..1L).flatMap { byAmount[0L to row.occurredAt.ledgerDate().plusDays(it)].orEmpty() }.filter { tx -> tx.type == row.type &&
+                byAmount.around(0L,row.occurredAt).filter { tx -> tx.type == row.type &&
                     tx.status == TransactionStatus.PENDING_REVIEW && tx.accountId == account.id &&
                         tx.merchant == row.merchant && row.merchant.isNotBlank() &&
                         abs((tx.sourceAt ?: tx.occurredAt) - row.occurredAt) <= 15 * 60_000L &&
@@ -154,8 +174,7 @@ class BillImportReconciler @Inject constructor(
             } else emptyList()
             val isWithdrawal = row.wechatTransfer() && row.business == "零钱提现"
             val outgoing = row.type == TransactionType.EXPENSE || row.wechatTransfer() && !isWithdrawal
-            val day=row.occurredAt.ledgerDate()
-            val nearby = (-1L..1L).flatMap { byAmount[row.amountCents to day.plusDays(it)].orEmpty() }.filter { tx ->
+            val nearby = byAmount.around(row.amountCents,row.occurredAt).filter { tx ->
                 val cashSide = account != null && tx.targetAccountId == account.id
                 val cardMatches = account == null || tx.accountId == account.id || cashSide ||
                     (tx.unknownAccount && tx.evidence.any { it.last4 == row.cardLast4 })
@@ -166,7 +185,7 @@ class BillImportReconciler @Inject constructor(
                     (if (tx.dateOnly || !row.hasTimeOfDay) DuplicateDetector.isSameChinaDay(tx.sourceAt ?: tx.occurredAt, row.occurredAt)
                     else abs((tx.sourceAt ?: tx.occurredAt) - row.occurredAt) <= 5 * 60_000L)
             }
-            val planned=(-2L..2L).flatMap { paidPlans[row.amountCents to day.plusDays(it)].orEmpty() }.filter {
+            val planned=paidPlans.around(row.amountCents,row.occurredAt).filter {
                 it.type==row.type && it.accountId==account?.id && it.originalCurrency=="CNY" &&
                     java.time.temporal.ChronoUnit.DAYS.between(it.occurredAt.ledgerDate(),row.occurredAt.ledgerDate()) in -2L..2L
             }
