@@ -12,7 +12,7 @@ from release_version import read_version
 
 STABLE = "com.howmuch.app"
 BETA = "com.howmuch.app.beta"
-RELEASES = {"2.2.1": "1fe89e45e481806bbb3f65be71bc7245a1170f0f76e9c508b49397c3f4ef6251"}
+RELEASES = {"2.3.0": "e2267d51e60d60b77f560c4090254465214587171050ff71d3b08eea0d50ae53"}
 REPORTS = Path("device-results")
 BETA_FILE = Path("packages/app-beta.apk")
 STABLE_CANDIDATE = read_version()
