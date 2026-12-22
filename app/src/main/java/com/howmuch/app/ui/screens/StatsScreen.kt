@@ -186,7 +186,7 @@ fun StatsScreen(
         item {
             var expanded by remember { mutableStateOf(false) }
             TextButton(onClick={expanded=!expanded}) { Text(if(expanded) "收起收支速览" else "收支同比、环比与常用商户") }
-            if(expanded) androidx.compose.runtime.key(state.revision,state.cycleOffset,cash,state.settings.budgetCycleStartDay) {
+            if(expanded) androidx.compose.runtime.key(state.revision,state.cycleOffset,cash,state.settings.budgetCycleStartDay,hide) {
                 val result = androidx.compose.runtime.produceState<String?>(null,hide) {
                     value=vm.overview(state,cash,hide)
                 }
