@@ -72,6 +72,7 @@ import kotlin.math.roundToLong
 
 @Composable
 fun StatsScreen(
+    vm:com.howmuch.app.ui.MainViewModel,
     state: MainUiState,
     onChangeCycleOffset: (Int) -> Unit,
     onViewCategory: (String, TransactionType, Boolean) -> Unit,
@@ -182,6 +183,16 @@ fun StatsScreen(
             }
         }
 
+        item {
+            var expanded by remember { mutableStateOf(false) }
+            TextButton(onClick={expanded=!expanded}) { Text(if(expanded) "收起收支速览" else "收支同比、环比与常用商户") }
+            if(expanded) androidx.compose.runtime.key(state.revision,state.cycleOffset,cash,state.settings.budgetCycleStartDay) {
+                val result = androidx.compose.runtime.produceState<String?>(null,hide) {
+                    value=vm.overview(state,cash,hide)
+                }
+                Text(result.value?:"汇总中…",style=MaterialTheme.typography.bodyMedium)
+            }
+        }
         item {
             Surface(
                 shape = RoundedCornerShape(20.dp),

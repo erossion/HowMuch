@@ -355,6 +355,10 @@ class MainViewModel @Inject constructor(
         val tagRefs: Map<String,List<String>>
     )
 
+    suspend fun overview(state:MainUiState,cash:Boolean,hide:Boolean) = withContext(Dispatchers.IO) {
+        database.overviewText(state,cash,hide)
+    }
+
     fun setCycleOffset(offset: Int) {
         cycleOffsetFlow.value = offset
     }
@@ -479,6 +483,47 @@ class MainViewModel @Inject constructor(
             notificationHubManager.cancelTransactionNotification(result.updated.id)
         }
         return result
+    }
+
+    suspend fun ledgerRevision()=withContext(Dispatchers.IO) { database.openHelper.readableDatabase.revision() }
+    val merchantRules = database.merchantCategoryRuleDao().watchRules()
+
+    suspend fun merchantRows()=timeline.merchantRows(SeedData.CAT_EXPENSE_UNCATEGORIZED,SeedData.CAT_INCOME_UNCATEGORIZED)
+
+    fun changeMerchantRule(rule:com.howmuch.app.data.local.entity.MerchantCategoryRuleEntity,category:String?,disable:Boolean) = feedback {
+        store.atomic {
+            check(store.historicalMerchantRule(rule.merchantKeyword,rule.transactionType)==rule)
+            if(category!=null) check(store.getCategoryById(category)?.let {
+                it.type==rule.transactionType && it.deletedAt==null && !it.isUncategorized }==true)
+            val now=System.currentTimeMillis()
+            store.upsertMerchantRule(rule.copy(categoryId=category?:rule.categoryId,updatedAt=now,
+                syncVersion=rule.syncVersion+1,deletedAt=if(disable) now else null))
+        }
+        "规则已更新，可撤销"
+    }
+
+    fun applyMerchantRows(preview:List<MerchantChange>,learn:Boolean,revision:Long) = feedback {
+        store.atomic {
+            check(preview.isNotEmpty() && database.openHelper.readableDatabase.revision()==revision)
+            val categories=preview.map { it.category }.distinct().associateWith { store.getCategoryById(it) }
+            val loaded=preview.map { it.row.id }.chunked(400).flatMap { timeline.load(it) }.associateBy { it.id }
+            for ((row,category) in preview) {
+                val tx=loaded.getValue(row.id)
+                val expected=if(row.type==TransactionType.INCOME) SeedData.CAT_INCOME_UNCATEGORIZED else SeedData.CAT_EXPENSE_UNCATEGORIZED
+                check(tx.syncVersion==row.syncVersion && tx.status==TransactionStatus.BOOKED && tx.type==row.type &&
+                    tx.categoryId==expected && tx.merchant==row.merchant && tx.title==row.title &&
+                    categories[category]?.let { it.type==row.type && it.deletedAt==null && !it.isUncategorized }==true)
+                store.upsertTransaction(tx.copy(categoryId=category,userConfirmed=true,
+                    updatedAt=System.currentTimeMillis(),syncVersion=tx.syncVersion+1))
+            }
+            if(learn) {
+                val first=preview.first()
+                val name=requireNotNull(first.row.merchant).trim()
+                check(canLearn(name) && preview.all { it.row.type==first.row.type && it.row.merchant?.trim()==name && it.category==first.category })
+                localClassifier.learnMerchantMapping(name,first.row.type,first.category)
+            }
+        }
+        "已归类 "+preview.size+" 笔，可整批撤销"
     }
 
     fun batchCategorize(txIds: List<String>, categoryId: String, learnMerchants: Boolean = false) {

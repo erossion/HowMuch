@@ -17,9 +17,40 @@ suspend fun TimelineDao.ordered(ids:List<String>) = ids.chunked(400).flatMap { c
     chunk.mapNotNull { byId[it] }
 }
 
+internal fun LedgerQuery.simpleNewest() = !cashDates && groups.isEmpty() && text.isBlank() &&
+    min.isBlank() && max.isBlank() && period!=LedgerPeriod.CUSTOM && sort==LedgerSort.NEW
+
+private suspend fun TimelineDao.summary(range:CycleRange,refunds:Map<String,Long>):LedgerWindow {
+    val rows=visibleSummary(range.startMs,range.endMs)
+    val ids=ArrayList<String>(rows.size)
+    val missing=ArrayList<String>()
+    var sum=0L
+    var pending=0
+    var reduction=0L
+    val amounts=LongArray(TransactionType.entries.size)
+    for(row in rows) {
+        ids+=row.id
+        if(row.status==TransactionStatus.PENDING_REVIEW) pending++
+        if(row.status!=TransactionStatus.BOOKED) continue
+        amounts[row.type.ordinal]+=row.baseAmountCents
+        if(row.type==TransactionType.EXPENSE) {
+            reduction+=refunds[row.id]?:0L
+            if(row.categoryId==SeedData.CAT_EXPENSE_UNCATEGORIZED) {
+                missing+=row.id
+                sum+=row.baseAmountCents
+            }
+        }
+    }
+    fun total(t:TransactionType)=amounts[t.ordinal]
+    val expense=total(TransactionType.EXPENSE)
+    return LedgerWindow(ids,missing,sum,LedgerTotals(total(TransactionType.INCOME),expense,
+        total(TransactionType.REFUND),total(TransactionType.TRANSFER),expense-reduction,pending),0,range)
+}
+
 suspend fun TimelineDao.window(query:LedgerQuery,state:MainUiState,today:LocalDate,day:Int):LedgerWindow = withContext(Dispatchers.Default) {
     val all = query.text.isNotBlank() && query.searchAll
     val range = (if(all) LedgerQuery(LedgerPeriod.ALL) else query).range(today,day)
+    if(query.simpleNewest()) return@withContext summary(range,state.refunds)
     val suspects=state.duplicateSuspects.flatMap { listOf(it.primary.id,it.duplicate.id) }.toSet()
     val hits=ArrayList<Hit>()
     val uncategorized=ArrayList<String>()

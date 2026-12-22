@@ -244,6 +244,11 @@ interface ParseRuleDao {
 
 @Dao
 interface MerchantCategoryRuleDao {
+    @Query("SELECT * FROM merchant_category_rules ORDER BY hitCount DESC")
+    fun watchRules():kotlinx.coroutines.flow.Flow<List<MerchantCategoryRuleEntity>>
+    @Query("SELECT * FROM merchant_category_rules WHERE merchantKeyword=:key AND transactionType=:type LIMIT 1")
+    suspend fun includingDeleted(key:String,type:TransactionType):MerchantCategoryRuleEntity?
+
     @Query("SELECT * FROM merchant_category_rules WHERE deletedAt IS NULL ORDER BY hitCount DESC")
     suspend fun getAllActive(): List<MerchantCategoryRuleEntity>
 

@@ -684,9 +684,11 @@ fun PendingCenterSheet(
     val accountMap = remember(state.accounts) { state.accounts.associateBy { it.id } }
 
     val uncatIds = remember { listOf(SeedData.CAT_EXPENSE_UNCATEGORIZED, SeedData.CAT_INCOME_UNCATEGORIZED) }
+    var grouped by remember { mutableStateOf(false) }
     var pageLimit by remember(activeTab,state.revision) { mutableIntStateOf(100) }
     var pageRows by remember(activeTab,state.revision) { mutableStateOf<List<TransactionEntity>?>(null) }
-    androidx.compose.runtime.LaunchedEffect(activeTab,state.revision,pageLimit) {
+    androidx.compose.runtime.LaunchedEffect(activeTab,state.revision,pageLimit,grouped) {
+        if(grouped && activeTab==PendingCenterTab.UNCATEGORIZED || pageRows?.size==pageLimit) return@LaunchedEffect
         val before = pageRows.orEmpty()
         val last = before.lastOrNull()
         val next = when (activeTab) {
@@ -925,8 +927,11 @@ fun PendingCenterSheet(
                     }
 
                     PendingCenterTab.UNCATEGORIZED -> {
+                        item { TextButton(onClick={ grouped=!grouped }) { Text(if(grouped) "按时间查看" else "按商户批量归类") } }
                         val loaded = pageRows
-                        if (loaded == null) {
+                        if(grouped) {
+                            item { com.howmuch.app.ui.MerchantTools(state,vm,false) }
+                        } else if (loaded == null) {
                             item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
                         } else if (loaded.isEmpty()) {
                             item { EmptyQueueCard("已入账流水均已完成分类") }

@@ -62,6 +62,7 @@ enum class SettingsSubPage(val title: String) {
     HUB("设置"),
     NOTIFICATIONS("通知聚合与降噪设置"),
     PERMISSIONS("OriginOS 7 权限与保活体检"),
+    MERCHANT_RULES("商户分类规则"),
     RULE_SANDBOX("通知收件箱与规则测试"),
     BILL_IMPORT("多平台账单导入与对账"),
     CATEGORIES_TAGS("收支分类与自定义标签"),
@@ -116,6 +117,7 @@ fun SettingsFlowHost(
             )
             SettingsSubPage.NOTIFICATIONS -> NotificationSettingsPage(state, viewModel, appLockManager)
             SettingsSubPage.PERMISSIONS -> PermissionHealthPage(state, viewModel, appLockManager)
+            SettingsSubPage.MERCHANT_RULES -> com.howmuch.app.ui.MerchantTools(state,viewModel,true)
             SettingsSubPage.RULE_SANDBOX -> RuleSandboxPage(state, viewModel)
             SettingsSubPage.BILL_IMPORT -> BillImportPage(viewModel, appLockManager)
             SettingsSubPage.CATEGORIES_TAGS -> CategoryTagPage(state, viewModel)
@@ -159,6 +161,12 @@ private fun SettingsHubList(
             },
             icon = Icons.Rounded.HealthAndSafety,
             onClick = { onNavigate(SettingsSubPage.PERMISSIONS) }
+        ),
+        SettingsHubRow(
+            title = SettingsSubPage.MERCHANT_RULES.title,
+            subtitle = "编辑分类、停用规则与回溯待分类流水",
+            icon = Icons.Rounded.Rule,
+            onClick = { onNavigate(SettingsSubPage.MERCHANT_RULES) }
         ),
         SettingsHubRow(
             title = SettingsSubPage.RULE_SANDBOX.title,

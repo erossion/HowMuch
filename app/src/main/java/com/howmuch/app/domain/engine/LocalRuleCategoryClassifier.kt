@@ -120,13 +120,13 @@ class LocalRuleCategoryClassifier @Inject constructor(
         val clean = merchantOrKeyword.trim()
         if (clean.length < 2) return
         val normalizedType = if (type == TransactionType.REFUND) TransactionType.EXPENSE else type
-        val existing = store.findMerchantRule(clean, normalizedType)
+        val existing = store.historicalMerchantRule(clean, normalizedType)
         val now = System.currentTimeMillis()
         if (existing != null) {
             store.upsertMerchantRule(
                 existing.copy(
                     categoryId = categoryId,
-                    hitCount = existing.hitCount + 1,
+                    hitCount = existing.hitCount + 1, deletedAt=null,
                     updatedAt = now,
                     syncVersion = existing.syncVersion + 1
                 )

@@ -98,6 +98,7 @@ import com.howmuch.app.ui.theme.iconForCategoryKey
 import com.howmuch.app.ui.theme.maskMoney
 import com.howmuch.app.ui.theme.parseCategoryColor
 import com.howmuch.app.ui.theme.tabularNumberStyle
+import com.howmuch.app.ui.simpleNewest
 import com.howmuch.app.ui.window
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -196,9 +197,15 @@ fun LedgerScreen(
     var loaded by remember(state.revision,dependencies) { mutableIntStateOf(0) }
     LaunchedEffect(state.revision,dependencies,limit) {
         if (loaded == 0 && effective.text.isNotBlank()) delay(160)
+        val firstRead = loaded==0 && rows.isEmpty() && !calendar && effective.simpleNewest()
+        if(firstRead) {
+            val range=effective.range(today,budgetDay)
+            rows=vm.timeline.firstVisible(range.startMs,range.endMs)
+        }
         val window = if(loaded==0) vm.timeline.window(effective,state,today,budgetDay) else requireNotNull(computed)
         val end = if(calendar) window.ids.size else minOf(window.ids.size,limit)
-        val extra = vm.timeline.ordered(window.ids.subList(loaded,end))
+        val extra = if(firstRead && rows.isNotEmpty() && rows.map { it.id }==window.ids.take(end))
+            rows else vm.timeline.ordered(window.ids.subList(loaded,end))
         rows = if(loaded==0) extra else rows + extra
         computed = window
         loaded = end
@@ -590,8 +597,8 @@ fun LedgerScreen(
                 }
             }
 
-            // Compact expandable KPI summary card preserving CI text assertions.
-            item {
+            if (loaded==0 && computed==null) item { Text("正在汇总完整范围…") }
+            else item {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer,
@@ -636,7 +643,7 @@ fun LedgerScreen(
                                         label = { Text("疑似重复 ${suspects.size} 组") }
                                     )
                                 }
-                                if (filtered.isNotEmpty()) {
+                                if (filtered.isNotEmpty() && loaded>0) {
                                     AssistChip(
                                         onClick = { exportIds = allIds; confirmExport = true },
                                         label = { Text("导出结果") }

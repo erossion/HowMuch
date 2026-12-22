@@ -1,0 +1,8 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="add" android:shortcutShortLabel="@string/quick_add">
+        <intent android:action="howmuch.add" android:targetPackage="@string/shortcut_target" android:targetClass="com.howmuch.app.ui.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="review" android:shortcutShortLabel="@string/quick_review">
+        <intent android:action="howmuch.review" android:targetPackage="@string/shortcut_target" android:targetClass="com.howmuch.app.ui.MainActivity" />
+    </shortcut>
+</shortcuts>

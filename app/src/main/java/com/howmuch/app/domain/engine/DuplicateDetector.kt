@@ -3,8 +3,6 @@ package com.howmuch.app.domain.engine
 import com.howmuch.app.data.local.entity.TransactionEntity
 import com.howmuch.app.domain.model.TransactionStatus
 import com.howmuch.app.domain.model.TransactionType
-import java.util.Calendar
-import java.util.TimeZone
 import kotlin.math.abs
 
 data class DuplicateSuspectGroup(
@@ -19,7 +17,6 @@ data class DuplicateSuspectGroup(
 
 object DuplicateDetector {
 
-    private val chinaTz: TimeZone = TimeZone.getTimeZone("Asia/Shanghai")
 
     fun pairKeyFor(id1: String, id2: String): String =
         listOf(id1, id2).sorted().joinToString("|")
@@ -38,12 +35,7 @@ object DuplicateDetector {
             syncVersion = a.syncVersion + 1,updatedAt = System.currentTimeMillis())
     }
 
-    fun isSameChinaDay(ts1: Long, ts2: Long): Boolean {
-        val c1 = Calendar.getInstance(chinaTz).apply { timeInMillis = ts1 }
-        val c2 = Calendar.getInstance(chinaTz).apply { timeInMillis = ts2 }
-        return c1.get(Calendar.YEAR) == c2.get(Calendar.YEAR) &&
-            c1.get(Calendar.DAY_OF_YEAR) == c2.get(Calendar.DAY_OF_YEAR)
-    }
+    fun isSameChinaDay(ts1:Long,ts2:Long) = ts1.ledgerDate() == ts2.ledgerDate()
 
     fun isLikelyDateOnly(tx: TransactionEntity): Boolean {
         return tx.dateOnly || (tx.evidence.isEmpty() && tx.autoNote.contains("纯日期"))
@@ -71,6 +63,10 @@ object DuplicateDetector {
         for ((_, bucket) in grouped) {
             val txs = bucket.sortedBy { it.occurredAt }
             if (txs.size < 2) continue
+            val sources = hashMapOf<String,Set<String>>()
+            fun sourceSet(tx: TransactionEntity) = sources.getOrPut(tx.id) {
+                tx.mergedSources.split(",").map { it.trim() }.filter { it.isNotBlank() }.toSet()
+            }
             for (i in 0 until txs.size - 1) {
                 val a = txs[i]
                 for (j in i + 1 until txs.size) {
@@ -103,8 +99,8 @@ object DuplicateDetector {
                     val sameDay = isSameChinaDay(a.occurredAt, b.occurredAt)
                     val diffMs = abs(a.occurredAt - b.occurredAt)
 
-                    val sourcesA = a.mergedSources.split(",").map { it.trim() }.filter { it.isNotBlank() }.toSet()
-                    val sourcesB = b.mergedSources.split(",").map { it.trim() }.filter { it.isNotBlank() }.toSet()
+                    val sourcesA = sourceSet(a)
+                    val sourcesB = sourceSet(b)
                     val crossSource = sourcesA.isNotEmpty() && sourcesB.isNotEmpty() && sourcesA.intersect(sourcesB).isEmpty()
 
                     val match: Pair<Boolean, String>? = when {
@@ -147,7 +143,7 @@ object DuplicateDetector {
         val pass2Keys = mutableSetOf<String>()
         val windowMs = 36 * 60 * 60_000L
         for ((_, bucket) in grouped) {
-            if (bucket.size < 2) continue
+            if (bucket.size < 2 || bucket.none { it.sourceAt!=null || it.fundsAt!=null }) continue
             val anchors = bucket.flatMap { tx ->
                 val timestamps = if (tx.sourceAt != null || tx.fundsAt != null) {
                     buildSet {

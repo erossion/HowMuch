@@ -19,8 +19,28 @@ data class ProofIndex(val owner:String,val stamp:Long)
 
 data class WindowRow(@Embedded val tx:TransactionEntity,val effectiveAt:Long,val cursorRowId:Long)
 
+data class MerchantRow(val id:String, val type:com.howmuch.app.domain.model.TransactionType,
+    val merchant:String?,val title:String,val baseAmountCents:Long,val syncVersion:Long)
+
+data class LedgerSummaryRow(val id:String,val type:com.howmuch.app.domain.model.TransactionType,
+    val status:com.howmuch.app.domain.model.TransactionStatus,val baseAmountCents:Long,val categoryId:String?)
+
 @Dao
 interface TimelineDao {
+    @Query("""SELECT * FROM transactions WHERE deletedAt IS NULL AND status!='IGNORED'
+        AND occurredAt BETWEEN :start AND :end AND baseAmountCents>=0 ORDER BY occurredAt DESC,id LIMIT 100""")
+    suspend fun firstVisible(start:Long,end:Long):List<TransactionEntity>
+
+    @Query("""SELECT id,status,type,baseAmountCents,categoryId FROM transactions
+        WHERE deletedAt IS NULL AND status!='IGNORED' AND baseAmountCents>=0 AND occurredAt BETWEEN :start AND :end
+        ORDER BY occurredAt DESC,id""")
+    suspend fun visibleSummary(start:Long,end:Long):List<LedgerSummaryRow>
+
+    @Query("""SELECT id,type,merchant,title,baseAmountCents,syncVersion FROM transactions
+        WHERE +deletedAt IS NULL AND +status='BOOKED' AND ((categoryId=:expense AND type='EXPENSE')
+        OR (categoryId=:income AND type='INCOME')) ORDER BY id""")
+    suspend fun merchantRows(expense:String,income:String):List<MerchantRow>
+
     @Query("SELECT COUNT(*) FROM transactions WHERE deletedAt IS NULL AND status='PENDING_REVIEW'") suspend fun pendingCount():Int
     @Query("SELECT COUNT(*) FROM transactions WHERE deletedAt IS NULL AND status='PENDING_REVIEW'") fun pending():Flow<Int>
     @Query("SELECT COUNT(*) FROM transactions WHERE +deletedAt IS NULL AND +status='BOOKED' AND categoryId IN (:categories)") suspend fun unclassified(categories:List<String>):Int

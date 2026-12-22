@@ -119,6 +119,7 @@ class MainActivity : FragmentActivity() {
     @Inject lateinit var appLockManager: AppLockManager
     @Inject lateinit var listenerDiagnostics: ListenerDiagnostics
 
+    private val shortcut = mutableStateOf<String?>(null)
     private var deepLinkTxId = mutableStateOf<String?>(null)
     private var deepLinkSettingsPage = mutableStateOf<SettingsSubPage?>(null)
 
@@ -181,6 +182,7 @@ class MainActivity : FragmentActivity() {
                         viewModel = viewModel,
                         appLockManager = appLockManager,
                         activity = this@MainActivity,
+                        shortcut=shortcut,
                         deepLinkTxId = deepLinkTxId.value,
                         onClearDeepLink = { deepLinkTxId.value = null },
                         deepLinkSettingsPage = deepLinkSettingsPage.value,
@@ -219,6 +221,10 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        if(intent?.action in setOf("howmuch.add","howmuch.review","howmuch.plans")) {
+            shortcut.value=intent?.action
+            intent?.action=null
+        }
         val txId = intent?.getStringExtra(NotificationHubManager.EXTRA_TX_ID)
         if (!txId.isNullOrBlank()) {
             deepLinkTxId.value = txId
@@ -251,6 +257,7 @@ class MainActivity : FragmentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HowMuchMainShell(
+    shortcut:androidx.compose.runtime.MutableState<String?>,
     state: MainUiState,
     viewModel: MainViewModel,
     appLockManager: AppLockManager,
@@ -309,6 +316,15 @@ private fun HowMuchMainShell(
                 onClearDeepLink()
             }
         }
+    }
+
+    LaunchedEffect(shortcut.value) {
+        when(shortcut.value) {
+            "howmuch.add" -> { showSettings=false; showAddSheet=true }
+            "howmuch.review" -> { showSettings=false; pendingCenterTab=PendingCenterTab.REVIEW }
+            "howmuch.plans" -> { showSettings=false; pendingCenterTab=PendingCenterTab.PLANS }
+        }
+        shortcut.value=null
     }
 
     LaunchedEffect(deepLinkSettingsPage) {
@@ -525,6 +541,7 @@ private fun HowMuchMainShell(
                 }
 
                 MainTab.STATS -> StatsScreen(
+                    vm=viewModel,
                     state = state,
                     onViewCategory = { category, type, cash ->
                         state.cycleStats?.cycle?.let { cycle ->

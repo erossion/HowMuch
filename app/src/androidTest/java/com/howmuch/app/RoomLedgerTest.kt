@@ -580,4 +580,38 @@ class RoomLedgerTest {
             assertEquals(rows.sortedWith(compareByDescending<TransactionEntity>{it.occurredAt}.thenByDescending{it.id}).map{it.id},pending.map{it.id})
         }
     }
+
+    @Test fun threeSupplementsUndoAsOneCommand() = runBlocking {
+        withDatabase { db ->
+            val s=store(db)
+            val accounting=AccountingEngine(s)
+            val engine=DeduplicationFusionEngine(s,accounting)
+            val account=SeedData.ACC_CMB_DEBIT
+            val originals=(1..3).flatMap { i ->
+                val tx=TransactionEntity(id="a$i",title="Coffee",type=TransactionType.EXPENSE,
+                    accountId=account,occurredAt=1700000000000L+i,originalAmountCents=1500L+i,
+                    baseAmountCents=1500L+i,mergedSources="CMB_APP")
+                listOf(tx,tx.copy(id="b$i",mergedSources="ALIPAY_NOTIFY",status=TransactionStatus.PENDING_REVIEW,
+                    reviewReason=ReviewReasonCodec.encode(ReviewReasonKind.SUSPECT_DUPLICATE_OR_CONFLICT)))
+            }
+            s.atomic {
+                originals.forEach { s.upsertTransaction(it); accounting.applyBalanceEffect(it) }
+            }
+            val balance=s.getAccountById(account)!!.balanceCents
+            suspend fun batch(fail:Boolean) = s.atomic {
+                for (i in 1..3) {
+                    requireNotNull(engine.mergeTransactionsManually("a$i","b$i"))
+                    if(fail && i==2) error("synthetic conflict")
+                }
+            }
+            assertTrue(runCatching { batch(true) }.isFailure)
+            originals.forEach { assertEquals(it,s.getTransactionById(it.id)) }
+            batch(false)
+            assertEquals(balance,s.getAccountById(account)!!.balanceCents)
+            assertEquals(3,s.getAllTransactions().size)
+            s.undo(requireNotNull(s.undoToken().first()))
+            originals.forEach { assertEquals(it,s.getTransactionById(it.id)) }
+            assertEquals(balance,s.getAccountById(account)!!.balanceCents)
+        }
+    }
 }

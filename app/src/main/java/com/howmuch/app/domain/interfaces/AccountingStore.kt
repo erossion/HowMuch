@@ -59,6 +59,7 @@ interface AccountingStore {
 
     suspend fun getMerchantRules(): List<MerchantCategoryRuleEntity>
     suspend fun findMerchantRule(keyword: String, type: TransactionType): MerchantCategoryRuleEntity?
+    suspend fun historicalMerchantRule(keyword:String,type:TransactionType) = findMerchantRule(keyword,type)
     suspend fun upsertMerchantRule(rule: MerchantCategoryRuleEntity)
 
     suspend fun getBudgets(): List<BudgetEntity>

@@ -275,9 +275,12 @@ class RoomAccountingStore @Inject constructor(
         type: TransactionType
     ): MerchantCategoryRuleEntity? = db.merchantCategoryRuleDao().find(keyword, type)
 
+    override suspend fun historicalMerchantRule(keyword:String,type:com.howmuch.app.domain.model.TransactionType) =
+        db.merchantCategoryRuleDao().includingDeleted(keyword,type)
+
     override suspend fun upsertMerchantRule(rule: MerchantCategoryRuleEntity) {
         coroutineContext[UndoFrame]?.capture("rule",rule.id) {
-            PreviousValues(rule.id, rule = findMerchantRule(rule.merchantKeyword,rule.transactionType))
+            PreviousValues(rule.id, rule = db.merchantCategoryRuleDao().includingDeleted(rule.merchantKeyword,rule.transactionType))
         }
         db.merchantCategoryRuleDao().upsert(rule)
     }

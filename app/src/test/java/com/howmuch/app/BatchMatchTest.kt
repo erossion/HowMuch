@@ -36,4 +36,16 @@ class BatchMatchTest {
         assertNull(match(a,b.copy(merchant="Coffee2")))
         assertNull(match(a,b.copy(merchant=null)))
     }
+
+    @Test fun strictMerchantBackfill() {
+        val expense=TransactionType.EXPENSE
+        val income=TransactionType.INCOME
+        val row=com.howmuch.app.data.local.MerchantRow("1",expense,"Coffee","M",100,1)
+        val rows=listOf(row,row.copy(id="2",type=income),row.copy(id="3",merchant=null,title="Coffee"))
+        val rule=MerchantCategoryRuleEntity(merchantKeyword="Coffee",transactionType=expense,categoryId="food")
+        val rules=listOf(rule,rule.copy(transactionType=income,categoryId="pay"))
+        assertEquals(listOf("food","pay"),com.howmuch.app.ui.backfill(rows,rules).map {it.category})
+        assertTrue(com.howmuch.app.ui.backfill(rows,listOf(rule.copy(deletedAt=1))).isEmpty())
+        assertTrue(com.howmuch.app.ui.backfill(rows,listOf(rule,rule.copy(merchantKeyword="Cof",categoryId="other"))).isEmpty())
+    }
 }
