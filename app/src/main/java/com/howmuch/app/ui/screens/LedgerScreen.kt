@@ -1,4 +1,5 @@
 package com.howmuch.app.ui.screens
+import androidx.compose.runtime.mutableIntStateOf
 
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -188,18 +189,19 @@ fun LedgerScreen(
     val selected = if (calendar) selectedDate?.let(LocalDate::parse) else null
     LaunchedEffect(selected) { onDay(selected) }
 
-    var computed by remember(state.revision, effective, today, budgetDay, calendar, state.txTagMap) {
-        mutableStateOf<com.howmuch.app.ui.LedgerWindow?>(null)
-    }
-    var rows by remember(computed) { mutableStateOf(emptyList<TransactionEntity>()) }
+    val dependencies = listOf(effective,today,budgetDay,calendar,state.txTagMap,state.accounts,state.categories,state.tags,state.duplicateSuspects)
+    var computed by remember(effective, calendar) { mutableStateOf<com.howmuch.app.ui.LedgerWindow?>(null) }
+    var rows by remember(effective, calendar) { mutableStateOf(emptyList<TransactionEntity>()) }
     var limit by remember(effective, calendar) { mutableStateOf(100) }
-    LaunchedEffect(state.revision, effective, today, budgetDay, calendar, state.txTagMap) {
-        if (effective.text.isNotBlank()) delay(160)
-        computed = vm.timeline.window(effective, state, today, budgetDay)
-    }
-    LaunchedEffect(computed, limit) {
-        val window = computed ?: return@LaunchedEffect
-        rows = vm.timeline.ordered(if (calendar) window.ids else window.ids.take(limit))
+    var loaded by remember(state.revision,dependencies) { mutableIntStateOf(0) }
+    LaunchedEffect(state.revision,dependencies,limit) {
+        if (loaded == 0 && effective.text.isNotBlank()) delay(160)
+        val window = if(loaded==0) vm.timeline.window(effective,state,today,budgetDay) else requireNotNull(computed)
+        val end = if(calendar) window.ids.size else minOf(window.ids.size,limit)
+        val extra = vm.timeline.ordered(window.ids.subList(loaded,end))
+        rows = if(loaded==0) extra else rows + extra
+        computed = window
+        loaded = end
     }
 
     val displayRows = remember(rows, effective.cashDates) { rows.map { it.displayDate(effective.cashDates) } }
@@ -207,8 +209,8 @@ fun LedgerScreen(
     val filtered = remember(displayRows, selected) {
         if (selected == null) displayRows else displayRows.filter { it.occurredAt.ledgerDate() == selected }
     }
-    val allIds = remember(computed, selected, filtered) {
-        if (selected == null) computed?.ids.orEmpty() else filtered.map { it.id }
+    val allIds = remember(computed, selected, filtered, loaded) {
+        if(loaded==0) emptyList() else if (selected == null) computed?.ids.orEmpty() else filtered.map { it.id }
     }
     LaunchedEffect(allIds) { onVisibleIds(allIds) }
     val allocation = state.refunds

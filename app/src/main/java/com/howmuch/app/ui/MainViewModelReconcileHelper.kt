@@ -61,67 +61,6 @@ internal object MainViewModelReconcileHelper {
             )
         }
     }
-
-    suspend fun mergeSafeHighConfidence(
-        store: RoomAccountingStore,
-        fusionEngine: DeduplicationFusionEngine,
-        groups: List<DuplicateSuspectGroup>,
-        accounts: List<AccountEntity>,
-        calibrationLogs: List<BalanceCalibrationLogEntity>
-    ): BatchMergeReport {
-        var mergedCount = 0
-        var skippedCount = 0
-        var failedCount = 0
-        val consumedIds = mutableSetOf<String>()
-
-        for (group in groups) {
-            if (!group.highConfidence) continue
-            if (group.alternatives.size > 1 ||
-                group.primary.id in consumedIds ||
-                group.duplicate.id in consumedIds
-            ) {
-                skippedCount++
-                continue
-            }
-            val pRel = store.getRelatedTransactions(group.primary.id).isNotEmpty()
-            val dRel = store.getRelatedTransactions(group.duplicate.id).isNotEmpty()
-            val preview = computeMergePreview(
-                primary = group.primary,
-                duplicate = group.duplicate,
-                chosen = true,
-                accounts = accounts,
-                calibrationLogs = calibrationLogs,
-                primaryHasRelated = pRel,
-                duplicateHasRelated = dRel
-            )
-            // Never silently reverse already-booked duplicates or transfer pairs in bulk.
-            if (preview.caseKind !in setOf(
-                    MergeCaseKind.A_NEEDS_ACCOUNT,
-                    MergeCaseKind.B_BOOK_ONCE,
-                    MergeCaseKind.C_SUPPLEMENT_ONLY
-                )
-            ) {
-                skippedCount++
-                continue
-            }
-            val res = runCatching {
-                fusionEngine.mergeTransactionsManually(group.primary.id, group.duplicate.id)
-            }
-            val merged = res.getOrNull()
-            if (res.isFailure) {
-                failedCount++
-            } else if (merged == null) {
-                skippedCount++
-            } else {
-                mergedCount++
-                consumedIds += group.primary.id
-                consumedIds += group.duplicate.id
-            }
-        }
-        val summary = "已完成 $mergedCount 组 · 跳过 $skippedCount 组 · 失败 $failedCount 组"
-        return BatchMergeReport(mergedCount, skippedCount, failedCount, summary)
-    }
-
     suspend fun previewForPair(
         store: RoomAccountingStore,
         primary: TransactionEntity,

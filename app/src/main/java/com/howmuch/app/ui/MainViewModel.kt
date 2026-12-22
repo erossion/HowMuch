@@ -68,7 +68,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOn
+import com.howmuch.app.domain.engine.*
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -228,7 +232,7 @@ class MainViewModel @Inject constructor(
                         require(store.getTransactionById(companion.id)==companion && timeline.linked(companion.id)==null)
                         val merged=fusionEngine.mergeTransactionsManually(row.id,companion.id)
                         require(merged!=null && merged.status==TransactionStatus.BOOKED && draft.samePayment(merged)) { "请先核对两份来源和资金账户" }
-                        timeline.save(plan.copy(linked=merged.id,closed=true))
+                        store.savePlan(plan.copy(linked=merged.id,closed=true))
                         return@atomic
                     }
                     if(row.status!=TransactionStatus.BOOKED) {
@@ -238,7 +242,7 @@ class MainViewModel @Inject constructor(
                     plan.copy(linked=row.id,closed=true)
                 }
             }
-            timeline.save(update)
+            store.savePlan(update)
         }
         "计划已更新"
     }
@@ -267,70 +271,73 @@ class MainViewModel @Inject constructor(
         store.observeAccounts(),
         store.observeCategories(),
         store.observeTags(),
-        store.observeTagCrossRefs()
+        store.observeTagCrossRefs().map { rows -> rows.groupBy({it.transactionId},{it.tagId}) }
     ) { settings, accounts, categories, tags, tagRefs ->
         CoreTuple(settings, accounts, categories, tags, tagRefs)
     }
 
-    private val ledgerCollectionsFlow = combine(
-        timeline.pending(),
-        store.observeRawEvents(),
-        store.observeBudgets(),
-        store.observeParseRules(),
-        store.observeCalibrationLogs()
-    ) { transactions, rawEvents, budgets, rules, logs ->
-        LedgerTuple(transactions, rawEvents, budgets, rules, logs)
-    }
-
     private val reviewIndex = com.howmuch.app.domain.engine.DuplicateReviewIndex()
-    val uiState: StateFlow<MainUiState> = combine(
-        coreCollectionsFlow,
-        ledgerCollectionsFlow,
-        cycleOffsetFlow
-    ) { core, ledger, offset ->
-        val cycle = BudgetCycleCalculator.cycleForOffset(core.settings.budgetCycleStartDay, offset)
-        val homeCycle = BudgetCycleCalculator.cycleForOffset(core.settings.budgetCycleStartDay, 0)
+    private val duplicateFlow = combine(
+        database.invalidationTracker.createFlow("transactions","proof_index").conflate()
+            .map { com.howmuch.app.data.local.collectSuspectCandidates(timeline) },
+        preferencesRepository.settings.map { it.dismissedDuplicatePairs }.distinctUntilChanged()
+    ) { candidates, dismissed -> reviewIndex.update(candidates, dismissed) }.flowOn(Dispatchers.IO)
+
+    private val activityFlow = combine(
+        store.observeRawEvents(), store.observeParseRules(), store.observeCalibrationLogs()
+    ) { events, rules, logs -> Triple(events,rules,logs) }
+
+    private suspend fun snapshot(day:Int,offset:Int): MainUiState {
+        val before = database.openHelper.readableDatabase.revision()
+        val cycle = BudgetCycleCalculator.cycleForOffset(day, offset)
+        val homeCycle = BudgetCycleCalculator.cycleForOffset(day, 0)
         val recentStart = homeCycle.startMs - 100L*86400000
         val trendStart = cycle.startMs
         val refundRows=timeline.refundRows()
-        val transactions = (timeline.latest()+timeline.range(trendStart,cycle.endMs)+timeline.range(recentStart,Long.MAX_VALUE)+refundRows)
+        val extra = if (trendStart < recentStart) timeline.range(trendStart,minOf(cycle.endMs,recentStart-1)) else emptyList()
+        val transactions = (timeline.latest()+extra+timeline.range(recentStart,Long.MAX_VALUE)+refundRows)
             .distinctBy { it.id }.sortedByDescending { it.occurredAt }
         val stats = accountingEngine.computeCycleStats(cycle,transactions)
         val cashStats = accountingEngine.computeCycleStats(cycle,transactions.map { t -> t.fundsAt?.let { t.copy(occurredAt=it) } ?: t })
         val progresses = accountingEngine.computeBudgetProgress(cycle, stats)
         val homeStats = if (offset == 0) stats else accountingEngine.computeCycleStats(homeCycle, transactions)
         val homeProgresses = if (offset == 0) progresses else accountingEngine.computeBudgetProgress(homeCycle, homeStats)
-        val txTagMap = ledger.tagRefsOrEmpty(core.tagRefs)
         val uncatCount = timeline.unclassified(listOf(SeedData.CAT_EXPENSE_UNCATEGORIZED,SeedData.CAT_INCOME_UNCATEGORIZED))
-        val reviewCount = ledger.pending
-        val suspects = withContext(Dispatchers.Default) {
-            reviewIndex.update(com.howmuch.app.data.local.collectSuspectCandidates(timeline), core.settings.dismissedDuplicatePairs)
-        }
-
-        MainUiState(
-            settings = core.settings,
-            accounts = core.accounts,
-            categories = core.categories,
-            tags = core.tags,
-            txTagMap = txTagMap,
+        return MainUiState(
             transactions = transactions,
             cashStats = cashStats,
-            trends=database.trends(core.settings.budgetCycleStartDay,offset,refundRows),
-            revision = database.openHelper.readableDatabase.revision(),
+            trends=database.trends(day,offset,refundRows),
+            revision = before,
             refunds = com.howmuch.app.domain.engine.refundAllocations(transactions),
-            rawEvents = ledger.rawEvents,
-            budgets = ledger.budgets,
-            parseRules = ledger.rules,
-            calibrationLogs = ledger.logs,
             cycleOffset = offset,
             cycleStats = stats,
             homeCycleStats = homeStats,
             homeBudgetProgresses = homeProgresses,
             budgetProgresses = progresses,
             pendingUncategorizedCount = uncatCount,
-            pendingReviewCount = reviewCount,
-            duplicateSuspects = suspects
+            pendingReviewCount = timeline.pendingCount()
         )
+    }
+
+    private val totalsFlow = combine(
+        database.invalidationTracker.createFlow("transactions","budgets","accounts","categories").conflate(),
+        preferencesRepository.settings.map { it.budgetCycleStartDay }.distinctUntilChanged(),
+        cycleOffsetFlow
+    ) { _,day,offset ->
+        var result = snapshot(day,offset)
+        while (result.revision != database.openHelper.readableDatabase.revision()) {
+            kotlinx.coroutines.yield()
+            result = snapshot(day,offset)
+        }
+        result
+    }.flowOn(Dispatchers.IO)
+
+    val uiState: StateFlow<MainUiState> = combine(
+        totalsFlow, coreCollectionsFlow, activityFlow, duplicateFlow, store.observeBudgets()
+    ) { state, core, activity, suspects, budgets ->
+        state.copy(settings=core.settings,accounts=core.accounts,categories=core.categories,
+            tags=core.tags,txTagMap=core.tagRefs,rawEvents=activity.first,parseRules=activity.second,
+            calibrationLogs=activity.third,duplicateSuspects=suspects,budgets=budgets)
     }.flowOn(Dispatchers.Default)
         .combine(listenerDiagnostics.state) { state, diag -> state.copy(diagnostics = diag) }
         .combine(hideAmountsFlow) { state, hidden -> state.copy(hideAmounts = hidden) }
@@ -345,19 +352,8 @@ class MainViewModel @Inject constructor(
         val accounts: List<AccountEntity>,
         val categories: List<CategoryEntity>,
         val tags: List<TagEntity>,
-        val tagRefs: List<com.howmuch.app.data.local.entity.TransactionTagCrossRef>
+        val tagRefs: Map<String,List<String>>
     )
-
-    private data class LedgerTuple(
-        val pending:Int,
-        val rawEvents: List<RawEventEntity>,
-        val budgets: List<BudgetEntity>,
-        val rules: List<ParseRuleEntity>,
-        val logs: List<BalanceCalibrationLogEntity>
-    ) {
-        fun tagRefsOrEmpty(refs: List<com.howmuch.app.data.local.entity.TransactionTagCrossRef>): Map<String, List<String>> =
-            refs.groupBy({ it.transactionId }, { it.tagId })
-    }
 
     fun setCycleOffset(offset: Int) {
         cycleOffsetFlow.value = offset
@@ -429,7 +425,7 @@ class MainViewModel @Inject constructor(
                 updatedAt = now
             )
             if(tx.bookTime().future()) {
-                timeline.save(Schedule(tx.id,tx.occurredAt,Json.encodeToString(tx),Json.encodeToString(tagIds)))
+                store.savePlan(Schedule(tx.id,tx.occurredAt,Json.encodeToString(tx),Json.encodeToString(tagIds)))
                 return@atomic
             }
             require(!dayOnly || store.getCalibrationLogs().none { it.accountId in listOf(accountId,targetAccountId) &&
@@ -576,14 +572,39 @@ class MainViewModel @Inject constructor(
         preview = preview
     )
 
-    suspend fun mergeSafeHighConfidenceDuplicates(groups: List<DuplicateSuspectGroup>): BatchMergeReport =
-        MainViewModelReconcileHelper.mergeSafeHighConfidence(
-            store = store,
-            fusionEngine = fusionEngine,
-            groups = groups,
-            accounts = uiState.value.accounts,
-            calibrationLogs = uiState.value.calibrationLogs
-        )
+    suspend fun batchOptions(groups:List<DuplicateSuspectGroup>) = withContext(Dispatchers.IO) {
+        val accounts=store.getAccounts().associateBy { it.id }
+        val logs=store.getCalibrationLogs()
+        val eligible = groups.mapNotNull { group ->
+            val tier=group.batchMatch(accounts[group.primary.accountId],logs) ?: return@mapNotNull null
+            group to tier
+        }
+        val protected=eligible.flatMap { listOf(it.first.primary.id,it.first.duplicate.id) }
+            .chunked(400).flatMap { timeline.protectedIds(it) }.toSet()
+        eligible.filter { it.first.primary.id !in protected && it.first.duplicate.id !in protected }
+    }
+
+    suspend fun supplement(selected:List<Pair<DuplicateSuspectGroup,BatchMatch>>):BatchMergeReport = try {
+        store.atomic {
+            val current=DuplicateDetector.detectSuspects(com.howmuch.app.data.local.collectSuspectCandidates(timeline),
+                preferencesRepository.current().dismissedDuplicatePairs)
+            val valid=batchOptions(current.filter { g -> selected.any { it.first.pairKey==g.pairKey } })
+            check(selected.isNotEmpty() && valid.size==selected.size && valid.toSet()==selected.toSet())
+            for ((g,_) in valid) {
+                val a = if (g.primary.status==TransactionStatus.BOOKED) g.primary else g.duplicate
+                val b = if (g.primary.id==a.id) g.duplicate else g.primary
+                val entries = store.entries(a.id)
+                val account = requireNotNull(store.getAccountById(a.accountId))
+                check(entries.size==1 && store.entries(b.id).isEmpty())
+                val merged=requireNotNull(fusionEngine.mergeTransactionsManually(a.id,b.id))
+                check(merged.id==a.id && merged.status==TransactionStatus.BOOKED &&
+                    store.entries(a.id)==entries && store.entries(b.id).isEmpty() &&
+                    account==store.getAccountById(a.accountId))
+            }
+        }
+        BatchMergeReport(selected.size,0,0,"已补充 "+selected.size+" 组凭据，余额不变，可整批撤销")
+    } catch(e:kotlinx.coroutines.CancellationException) { throw e }
+      catch(_:Exception) { BatchMergeReport(0,0,selected.size,"记录已变化或不符合条件，整批未写入，请重新核对") }
 
     fun assignRefund(tx: TransactionEntity, originalId: String?) {
         viewModelScope.launch {
@@ -628,13 +649,6 @@ class MainViewModel @Inject constructor(
 
     fun mergeDuplicateGroup(group: DuplicateSuspectGroup) =
         mergeTransactionsManually(group.primary.id, group.duplicate.id)
-
-    fun mergeAllHighConfidenceDuplicates() {
-        viewModelScope.launch {
-            val report = mergeSafeHighConfidenceDuplicates(uiState.value.duplicateSuspects)
-            android.widget.Toast.makeText(appContext, report.summary, android.widget.Toast.LENGTH_LONG).show()
-        }
-    }
 
     fun dismissDuplicateGroup(pairKey: String) {
         viewModelScope.launch {

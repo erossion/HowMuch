@@ -67,6 +67,7 @@ import com.howmuch.app.data.local.SeedData
 import com.howmuch.app.data.local.entity.AccountEntity
 import com.howmuch.app.data.local.entity.BalanceCalibrationLogEntity
 import com.howmuch.app.data.local.entity.TransactionEntity
+import com.howmuch.app.domain.engine.BatchMatch
 import com.howmuch.app.domain.engine.BatchMergeReport
 import com.howmuch.app.domain.engine.DuplicateDetector
 import com.howmuch.app.domain.engine.DuplicateSuspectGroup
@@ -682,30 +683,30 @@ fun PendingCenterSheet(
     var activeTab by remember(initialTab) { mutableStateOf(initialTab) }
     val accountMap = remember(state.accounts) { state.accounts.associateBy { it.id } }
 
-    var reviewLimit by remember { mutableIntStateOf(100) }
-    var uncatLimit by remember { mutableIntStateOf(100) }
     val uncatIds = remember { listOf(SeedData.CAT_EXPENSE_UNCATEGORIZED, SeedData.CAT_INCOME_UNCATEGORIZED) }
-    val pendingRows by produceState<List<TransactionEntity>?>(
-        initialValue = null,
-        state.revision,
-        state.pendingReviewCount,
-        reviewLimit
-    ) {
-        value = vm.timeline.pendingReviewList(reviewLimit)
-    }
-    val uncatRows by produceState<List<TransactionEntity>?>(
-        initialValue = null,
-        state.revision,
-        state.pendingUncategorizedCount,
-        uncatLimit
-    ) {
-        value = vm.timeline.unclassifiedList(uncatIds, uncatLimit)
+    var pageLimit by remember(activeTab,state.revision) { mutableIntStateOf(100) }
+    var pageRows by remember(activeTab,state.revision) { mutableStateOf<List<TransactionEntity>?>(null) }
+    androidx.compose.runtime.LaunchedEffect(activeTab,state.revision,pageLimit) {
+        val before = pageRows.orEmpty()
+        val last = before.lastOrNull()
+        val next = when (activeTab) {
+            PendingCenterTab.REVIEW -> if (last==null) vm.timeline.pendingReviewList(100)
+                else vm.timeline.nextPending(last.occurredAt,last.id)
+            PendingCenterTab.UNCATEGORIZED -> if(last==null) vm.timeline.unclassifiedList(uncatIds,100)
+                else vm.timeline.nextUnclassified(uncatIds,last.occurredAt,last.id)
+            else -> return@LaunchedEffect
+        }
+        pageRows = before + next
     }
     val unresolvedLogs = remember(state.calibrationLogs) { state.calibrationLogs.filter { !it.resolved } }
 
     var pickAccountForTx by remember { mutableStateOf<TransactionEntity?>(null) }
     var batchReport by remember { mutableStateOf<BatchMergeReport?>(null) }
-    var showSafeBatchConfirm by remember { mutableStateOf(false) }
+    var preview by remember { mutableStateOf<List<Pair<DuplicateSuspectGroup,BatchMatch>>>(emptyList()) }
+    var processing by remember { mutableStateOf(false) }
+    val options by produceState<List<Pair<DuplicateSuspectGroup,BatchMatch>>>(emptyList(),activeTab,state.revision,state.duplicateSuspects) {
+        value = if(activeTab==PendingCenterTab.DUPLICATES) vm.batchOptions(state.duplicateSuspects) else emptyList()
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
@@ -773,7 +774,7 @@ fun PendingCenterSheet(
             ) {
                 when (activeTab) {
                     PendingCenterTab.REVIEW -> {
-                        val loaded = pendingRows
+                        val loaded = pageRows
                         if (loaded == null) {
                             item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
                         } else if (loaded.isEmpty()) {
@@ -833,7 +834,7 @@ fun PendingCenterSheet(
                             if (loaded.size < state.pendingReviewCount) {
                                 item {
                                     OutlinedButton(
-                                        onClick = { reviewLimit += 100 },
+                                        onClick = { pageLimit = loaded.size + 100 },
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text("加载更多（已显示 ${loaded.size} / 共 ${state.pendingReviewCount} 笔）")
@@ -844,29 +845,10 @@ fun PendingCenterSheet(
                     }
 
                     PendingCenterTab.DUPLICATES -> {
-                        val safeHighCount = run {
-                            val seenIds = mutableSetOf<String>()
-                            var count = 0
-                            for (it in state.duplicateSuspects) {
-                                if (!it.highConfidence || it.alternatives.size > 1) continue
-                                if (it.primary.id in seenIds || it.duplicate.id in seenIds) continue
-                                if (mergeBlock(it.primary, it.duplicate) != null) continue
-                                if (statementPair(it.primary, it.duplicate) || statementPair(it.duplicate, it.primary)) continue
-                                if (it.primary.status == TransactionStatus.BOOKED && it.duplicate.status == TransactionStatus.BOOKED) continue
-                                seenIds += it.primary.id
-                                seenIds += it.duplicate.id
-                                count++
-                            }
-                            count
-                        }
-                        if (safeHighCount > 0) {
-                            item {
-                                Button(
-                                    onClick = { showSafeBatchConfirm = true },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text("预览并合并安全高置信组 ($safeHighCount 组)")
-                                }
+                        if (options.isNotEmpty()) item {
+                            Button(onClick = { preview=options }, enabled=!processing,
+                                modifier=Modifier.fillMaxWidth()) {
+                                Text("预览可补充凭据的组合 ("+options.size+" 组)")
                             }
                         }
                         batchReport?.let { rep ->
@@ -943,7 +925,7 @@ fun PendingCenterSheet(
                     }
 
                     PendingCenterTab.UNCATEGORIZED -> {
-                        val loaded = uncatRows
+                        val loaded = pageRows
                         if (loaded == null) {
                             item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
                         } else if (loaded.isEmpty()) {
@@ -1024,7 +1006,7 @@ fun PendingCenterSheet(
                             if (loaded.size < state.pendingUncategorizedCount) {
                                 item {
                                     OutlinedButton(
-                                        onClick = { uncatLimit += 100 },
+                                        onClick = { pageLimit = loaded.size + 100 },
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text("加载更多（已显示 ${loaded.size} / 共 ${state.pendingUncategorizedCount} 笔）")
@@ -1117,25 +1099,41 @@ fun PendingCenterSheet(
         )
     }
 
-    if (showSafeBatchConfirm) {
-        AlertDialog(
-            onDismissRequest = { showSafeBatchConfirm = false },
-            title = { Text("合并安全高置信度组？") },
-            text = {
-                Text("仅处理无冲突、无多候选且不会冲回双边已入账流水的组合。冲突组、共用记录与需核对冲回的记录会自动跳过，供你逐组确认。")
-            },
-            confirmButton = {
-                Button(onClick = {
-                    showSafeBatchConfirm = false
-                    scope.launch {
-                        batchReport = vm.mergeSafeHighConfidenceDuplicates(state.duplicateSuspects)
+    if (preview.isNotEmpty()) {
+        var selected by remember(preview) { mutableStateOf(preview.filter { it.second==BatchMatch.ORDER }.map { it.first.pairKey }.toSet()) }
+        AlertDialog(onDismissRequest={ preview=emptyList() },
+            title={ Text("已选 "+selected.size+" 组 · 余额不变") },
+            text={ LazyColumn(Modifier.heightIn(max=420.dp)) {
+                items(preview) { (g,tier) ->
+                    val checked=g.pairKey in selected
+                    Column(Modifier.fillMaxWidth().clickable {
+                        selected=if(checked) selected-g.pairKey else selected+g.pairKey
+                    }.padding(vertical=8.dp)) {
+                        Text((if(checked) "☑ " else "☐ ")+(if(tier==BatchMatch.ORDER) "同平台交易号" else "同卡跨渠道 · 请核对"))
+                        listOf(g.primary,g.duplicate).forEach { tx ->
+                            val time=java.time.Instant.ofEpochMilli(tx.occurredAt).atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                                .format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm:ss"))
+                            Text((if(tx.status==TransactionStatus.BOOKED) "保留 " else "补充 ")+time+" · "+tx.mergedSources+
+                                " · "+(tx.merchant?:tx.title)+" · "+AmountFormatter.formatSigned(tx.baseAmountCents,tx.type)+
+                                " · "+accountMap[tx.accountId]?.let { formatAccountLabel(it) },style=MaterialTheme.typography.bodySmall)
+                        }
                     }
-                }) { Text("开始处理") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showSafeBatchConfirm = false }) { Text("取消") }
-            }
-        )
+                    HorizontalDivider()
+                }
+            } },
+            confirmButton={ Button(enabled=selected.isNotEmpty() && !processing,onClick={
+                val chosen=preview.filter { it.first.pairKey in selected }
+                preview=emptyList()
+                processing=true
+                scope.launch {
+                    try {
+                        val result=vm.supplement(chosen)
+                        batchReport=result
+                        Toast.makeText(context,result.summary,Toast.LENGTH_LONG).show()
+                    } finally { processing=false }
+                }
+            }) { Text("确认补充") } },
+            dismissButton={ TextButton(onClick={ preview=emptyList() }) { Text("取消") } })
     }
 }
 

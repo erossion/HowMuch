@@ -18,13 +18,13 @@ object AndroidPdfExtractor {
     private var initialized = false
 
     fun extractText(context: Context?, bytes: ByteArray, password: String?): PdfExtractResult {
-        if (!initialized && context != null) {
-            runCatching {
-                PDFBoxResourceLoader.init(context.applicationContext)
-                initialized = true
-            }
-        }
         return try {
+            if (!initialized && context != null) synchronized(this) {
+                if (!initialized) {
+                    PDFBoxResourceLoader.init(context.applicationContext)
+                    initialized = true
+                }
+            }
             val pwd = password ?: ""
             PDDocument.load(ByteArrayInputStream(bytes), pwd).use { doc ->
                 val stripper = PDFTextStripper().apply {

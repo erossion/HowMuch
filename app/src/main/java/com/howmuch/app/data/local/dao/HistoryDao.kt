@@ -23,6 +23,9 @@ interface HistoryDao {
     @Query("SELECT * FROM raw_events WHERE id = :id") suspend fun raw(id: String): RawEventEntity?
     @Query("UPDATE raw_events SET transactionId = :owner WHERE id = :id") suspend fun assign(id: String, owner: String?)
 
+    @Query("UPDATE raw_events SET transactionId=:owner,isMerged=:merged,updatedAt=:stamp WHERE id=:id")
+    suspend fun restoreEvent(id:String,owner:String?,merged:Boolean,stamp:Long)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun enqueue(row: QueuedNotice)
     @Query("SELECT * FROM notification_queue WHERE transactionId = :id") suspend fun pending(id: String): QueuedNotice?
     @Query("SELECT * FROM notification_queue") suspend fun pending(): List<QueuedNotice>

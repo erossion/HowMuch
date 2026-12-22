@@ -44,6 +44,8 @@ interface AccountingStore {
     suspend fun getTransactionById(id: String): TransactionEntity?
     suspend fun byProof(start: Long,end: Long) = getTransactionsInRange(start,end)
     suspend fun getTransactionsInRange(startMs: Long, endMs: Long): List<TransactionEntity>
+    suspend fun expenseWindow(refund:TransactionEntity,start:Long) = getTransactionsInRange(start,refund.occurredAt)
+    suspend fun relatedRows(ids:List<String>) = ids.flatMap { getRelatedTransactions(it) }
     suspend fun getRelatedTransactions(relatedId: String): List<TransactionEntity>
     suspend fun upsertTransaction(transaction: TransactionEntity)
 

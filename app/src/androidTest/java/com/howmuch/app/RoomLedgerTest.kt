@@ -1,6 +1,7 @@
 package com.howmuch.app
 
 import androidx.room.Room
+import androidx.room.withTransaction
 import com.howmuch.app.ui.window
 import com.howmuch.app.ui.MainUiState
 import androidx.test.platform.app.InstrumentationRegistry
@@ -522,6 +523,61 @@ class RoomLedgerTest {
             context.deleteDatabase(v6RestoreName)
             context.deleteDatabase(v6LiveName)
             dir.deleteRecursively()
+        }
+    }
+
+    @Test fun eachSchemaOpens() = runBlocking {
+        for (version in 1..5) {
+            context.deleteDatabase(name)
+            val input = InstrumentationRegistry.getInstrumentation().context.assets
+                .open("com.howmuch.app.data.local.HowMuchDatabase/$version.json").bufferedReader().use { it.readText() }
+            val schema = org.json.JSONObject(input).getJSONObject("database").getJSONArray("entities")
+            context.openOrCreateDatabase(name,0,null).use { db ->
+                for (i in 0 until schema.length()) {
+                    val entity = schema.getJSONObject(i)
+                    val table = entity.getString("tableName")
+                    fun sql(text: String) = db.execSQL(text.replace("\${TABLE_NAME}",table))
+                    sql(entity.getString("createSql"))
+                    val indexes = entity.optJSONArray("indices") ?: continue
+                    for (j in 0 until indexes.length()) sql(indexes.getJSONObject(j).getString("createSql"))
+                }
+                db.execSQL("""INSERT INTO accounts(id,name,type,institution,balanceCents,creditLimitCents,creditUsedCents,currency,isArchived,syncId,createdAt,updatedAt,syncVersion)
+                    VALUES ('legacy','Historical','DEBIT_CARD','Test',7300,0,0,'CNY',0,'legacy',1,1,1)""")
+                db.version = version
+            }
+            withDatabase { database ->
+                assertEquals(7300L, database.accountDao().getById("legacy")!!.balanceCents)
+            }
+        }
+    }
+
+    @Test fun cashAndPendingTies() = runBlocking {
+        withDatabase { db ->
+            val dao=db.timeline()
+            val rows=(1..1001).map { i ->
+                TransactionEntity(id="row$i",title="tie",type=TransactionType.EXPENSE,
+                    status=TransactionStatus.PENDING_REVIEW,accountId="A",mergedSources="MANUAL",
+                    occurredAt=if(i%2==0) 900L else 1000L,fundsAt=if(i%2==0) 1000L else null,
+                    originalAmountCents=100,baseAmountCents=100)
+            }
+            db.withTransaction { rows.forEach { db.transactionDao().upsert(it) } }
+            val actual=mutableListOf<String>()
+            var after=0L
+            while(true) {
+                val page=dao.cashPage(1000,1000,after)
+                if(page.isEmpty()) break
+                actual+=page.map { it.tx.id }
+                after=page.last().cursorRowId
+                check(actual.size<=1001)
+            }
+            assertEquals(rows.map { it.id },actual)
+            val pending=dao.pendingReviewList(100).toMutableList()
+            while (pending.size < rows.size) {
+                val more=dao.nextPending(pending.last().occurredAt,pending.last().id)
+                check(more.isNotEmpty())
+                pending+=more
+            }
+            assertEquals(rows.sortedWith(compareByDescending<TransactionEntity>{it.occurredAt}.thenByDescending{it.id}).map{it.id},pending.map{it.id})
         }
     }
 }

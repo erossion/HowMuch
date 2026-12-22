@@ -31,10 +31,17 @@ class RoomAccountingStore @Inject constructor(
 
     override suspend fun attachedPlan(id:String)=db.timeline().linked(id)
     override suspend fun bookedPlans()=db.timeline().manualPlans()
+    suspend fun savePlan(plan:com.howmuch.app.data.local.Schedule) {
+        coroutineContext[UndoFrame]?.capture("schedule",plan.id) {
+            PreviousValues(plan.id,plan=db.timeline().plan(plan.id))
+        }
+        db.timeline().save(plan)
+    }
+
     override suspend fun relink(id:String,target:String?) {
         val plan=attachedPlan(id)?:return
         require(target==null || attachedPlan(target)==null)
-        db.timeline().save(plan.copy(linked=target,closed=target!=null,reminded=true))
+        savePlan(plan.copy(linked=target,closed=target!=null,reminded=true))
     }
     override suspend fun entries(id: String) = db.transactionDao().entries(id)
     override suspend fun entriesAfter(account: String, after: Long) = db.transactionDao().entriesAfter(account, after)
@@ -59,6 +66,7 @@ class RoomAccountingStore @Inject constructor(
         val current = when (key.substringBefore('/')) {
             "tx" -> listOf(getTransactionById(id), getTagIdsForTransaction(id).sorted(),
                 entries(id).sortedBy { it.accountId }, getRelatedTransactions(id).map { it.id }.sorted())
+            "schedule" -> db.timeline().plan(id)
             "account" -> listOf(getAccountById(id),getCalibrationLogs().filter { it.accountId == id }.map { it.id }.sorted())
             "log" -> listOf(getCalibrationLogs().singleOrNull { it.id == id })
             else -> error("未知修复记录")
@@ -93,7 +101,7 @@ class RoomAccountingStore @Inject constructor(
 
     private suspend fun captureTransaction(id: String) {
         coroutineContext[UndoFrame]?.capture("tx",id) {
-            PreviousValues(id, transaction = getTransactionById(id), tags = getTagIdsForTransaction(id))
+            PreviousValues(id, planAware=true, transaction = getTransactionById(id), tags = getTagIdsForTransaction(id))
         }
     }
 
@@ -207,6 +215,11 @@ class RoomAccountingStore @Inject constructor(
         return db.transactionDao().getInRange(startMs, endMs)
     }
 
+    override suspend fun expenseWindow(refund:TransactionEntity,start:Long) =
+        db.timeline().expenseWindow(refund.accountId,refund.originalCurrency,start,refund.occurredAt,refund.baseAmountCents)
+
+    override suspend fun relatedRows(ids:List<String>) = ids.chunked(400).flatMap { db.timeline().relatedRows(it) }
+
     override suspend fun getRelatedTransactions(relatedId: String): List<TransactionEntity> =
         db.transactionDao().getByRelatedId(relatedId)
 
@@ -231,7 +244,7 @@ class RoomAccountingStore @Inject constructor(
     override suspend fun upsertRawEvent(event: RawEventEntity) {
         coroutineContext[UndoFrame]?.capture("raw",event.id) {
             val raw = db.historyDao().raw(event.id)
-            PreviousValues(event.id,rawOwner=raw?.transactionId,rawExisted=raw != null)
+            PreviousValues(event.id,rawOwner=raw?.transactionId,rawExisted=raw != null,rawMerged=raw?.isMerged,rawUpdated=raw?.updatedAt)
         }
         db.rawEventDao().upsert(event)
     }

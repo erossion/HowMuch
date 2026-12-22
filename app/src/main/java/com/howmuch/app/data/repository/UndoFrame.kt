@@ -41,7 +41,9 @@ internal suspend fun HowMuchDatabase.revertLatest(token: String): List<String> {
                 history.cancel(id)
                 timeline().clearProof(id)
                 val previous = old.transaction
-                timeline().linked(id)?.let { timeline().save(it.copy(linked=null,closed=false,reminded=true)) }
+                if (!old.planAware && previous == null) {
+                    timeline().linked(id)?.let { timeline().save(it.copy(linked=null,closed=false,reminded=true)) }
+                }
                 previous?.let { tx -> timeline().index(tx.evidence.map { com.howmuch.app.data.local.ProofIndex(id,it.time) }.distinct()) }
                 if (previous == null) history.removeTransaction(id)
                 else {
@@ -53,7 +55,12 @@ internal suspend fun HowMuchDatabase.revertLatest(token: String): List<String> {
             "account" -> old.account?.let { accountDao().upsert(it) } ?: history.removeAccount(id)
             "log" -> old.calibration?.let { balanceCalibrationDao().upsert(it) } ?: history.removeLog(id)
             "rule" -> old.rule?.let { merchantCategoryRuleDao().upsert(it) } ?: history.removeRule(id)
-            "raw" -> if (old.rawExisted) history.assign(id,old.rawOwner) else rawEventDao().deleteById(id)
+            "schedule" -> old.plan?.let { timeline().save(it) } ?: timeline().removePlan(id)
+            "raw" -> when {
+                !old.rawExisted -> rawEventDao().deleteById(id)
+                old.rawMerged!=null && old.rawUpdated!=null -> history.restoreEvent(id,old.rawOwner,old.rawMerged,old.rawUpdated)
+                else -> history.assign(id,old.rawOwner)
+            }
         }
     }
     if (history.repairToken() == token) history.clearRepair()

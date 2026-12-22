@@ -9,7 +9,6 @@ import com.howmuch.app.service.HowMuchNotificationListenerService
 import com.howmuch.app.service.ListenerHealthScheduler
 import com.howmuch.app.service.NotificationHubManager
 import com.howmuch.app.service.SummaryAlarmScheduler
-import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,7 +61,6 @@ class HowMuchApplication : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
-        runCatching { PDFBoxResourceLoader.init(applicationContext) }
         notificationHubManager.ensureChannels()
         if (NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)) {
             HowMuchNotificationListenerService.requestRebindSafe(this)

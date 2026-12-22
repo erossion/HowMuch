@@ -24,8 +24,9 @@ internal fun installRollups(db:SupportSQLiteDatabase) {
     }
 }
 
-internal suspend fun HowMuchDatabase.trends(day:Int,offset:Int,refunds:List<TransactionEntity>):List<Pair<Triple<String,Long,Long>,Triple<String,Long,Long>>> = withTransaction {
-    val sql = openHelper.writableDatabase
+internal suspend fun HowMuchDatabase.trends(day:Int,offset:Int,refunds:List<TransactionEntity>):List<Pair<Triple<String,Long,Long>,Triple<String,Long,Long>>> {
+    val sql = openHelper.readableDatabase
+    if (sql.number("SELECT EXISTS(SELECT 1 FROM dirty_day)") != 0L) withTransaction {
     if(sql.number("SELECT EXISTS(SELECT 1 FROM dirty_day)")!=0L) {
         sql.execSQL("DELETE FROM day_total WHERE day IN (SELECT day FROM dirty_day)")
         for((cash,expr) in listOf("occurredAt","coalesce(fundsAt,occurredAt)").withIndex()) {
@@ -38,14 +39,28 @@ internal suspend fun HowMuchDatabase.trends(day:Int,offset:Int,refunds:List<Tran
         sql.execSQL("INSERT INTO month_total SELECT substr(day,1,7),cash,kind,sum(cents) FROM day_total WHERE substr(day,1,7) IN ($dirtyMonths) GROUP BY substr(day,1,7),cash,kind")
         sql.execSQL("DELETE FROM dirty_day")
     }
+    }
     val allocation=refundAllocations(refunds)
-    (-5..0).map { step ->
-        val cycle=BudgetCycleCalculator.cycleForOffset(day,offset+step)
-        val start=cycle.startMs.ledgerDate()
-        val end=cycle.endMs.ledgerDate()
-        val source=if(start.dayOfMonth==1 && end==start.plusMonths(1).minusDays(1))
-            "month_total WHERE month='${java.time.YearMonth.from(start)}'" else "day_total WHERE day BETWEEN '$start' AND '$end'"
-        fun total(cash:Int,kind:String)=sql.number("SELECT coalesce(sum(cents),0) FROM $source AND cash=$cash AND kind='$kind'")
+    val cycles=(-5..0).map { BudgetCycleCalculator.cycleForOffset(day,offset+it) }
+    val monthly=cycles.all {
+        val start=it.startMs.ledgerDate()
+        start.dayOfMonth==1 && it.endMs.ledgerDate()==start.plusMonths(1).minusDays(1)
+    }
+    val key=if(monthly) "month" else "day"
+    fun bucket(ms:Long) = ms.ledgerDate().toString().take(if(monthly) 7 else 10)
+    val totals=cycles.map { mutableMapOf<Pair<Int,String>,Long>() }
+    val ranges=cycles.map { bucket(it.startMs)..bucket(it.endMs) }
+    sql.query("SELECT $key,cash,kind,cents FROM ${key}_total WHERE $key BETWEEN ? AND ?",
+        arrayOf(ranges.first().start,ranges.last().endInclusive)).use { c ->
+        while(c.moveToNext()) {
+            val index=ranges.indexOfFirst { c.getString(0) in it }
+            if(index<0) continue
+            val pair=c.getInt(1) to c.getString(2)
+            totals[index][pair]=(totals[index][pair]?:0L)+c.getLong(3)
+        }
+    }
+    return cycles.mapIndexed { index,cycle ->
+        fun total(cash:Int,kind:String)=totals[index][cash to kind]?:0L
         val reduction=refunds.filter { it.type==TransactionType.EXPENSE && it.occurredAt in cycle.startMs..cycle.endMs }.sumOf { allocation[it.id]?:0 }
         Triple(cycle.label.takeLast(5),total(0,"EXPENSE")-reduction,total(0,"INCOME")) to
             Triple(cycle.label.takeLast(5),total(1,"EXPENSE"),total(1,"INCOME")+total(1,"REFUND"))

@@ -19,7 +19,11 @@ data class PreviousValues(
     val calibration: BalanceCalibrationLogEntity? = null,
     val rule: MerchantCategoryRuleEntity? = null,
     val rawOwner: String? = null,
-    val rawExisted: Boolean = false
+    val rawExisted: Boolean = false,
+    val rawMerged: Boolean? = null,
+    val rawUpdated: Long? = null,
+    val plan: com.howmuch.app.data.local.Schedule? = null,
+    val planAware: Boolean = false
 )
 
 @Entity(tableName = "repair_parts")

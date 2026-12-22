@@ -13,7 +13,8 @@ data class DuplicateSuspectGroup(
     val duplicate: TransactionEntity,
     val reason: String,
     val highConfidence: Boolean,
-    val alternatives: List<TransactionEntity> = emptyList()
+    val alternatives: List<TransactionEntity> = emptyList(),
+    val isolated:Boolean = false
 )
 
 object DuplicateDetector {
@@ -201,6 +202,14 @@ object DuplicateDetector {
             }
         }
 
+        // Count ambiguity before the greedy display pass, including bank alternatives.
+        val degree = mutableMapOf<String,Int>()
+        fun edge(a:String,b:String) {
+            degree[a]=(degree[a]?:0)+1
+            degree[b]=(degree[b]?:0)+1
+        }
+        allCandidates.forEach { edge(it.group.primary.id,it.group.duplicate.id) }
+        statementChoices.forEach { (pay,banks) -> banks.forEach { edge(pay.id,it.id) } }
         val sorted = allCandidates.sortedWith(
             compareByDescending<CandidatePair> { it.group.highConfidence }
                 .thenBy { it.diffMs }
@@ -221,7 +230,7 @@ object DuplicateDetector {
             if (pId !in usedTxIds && dId !in usedTxIds) {
                 usedTxIds += pId
                 usedTxIds += dId
-                result += item.group
+                result += item.group.copy(isolated=degree[pId]==1 && degree[dId]==1)
             }
         }
         return result

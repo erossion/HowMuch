@@ -100,6 +100,13 @@ fun ledgerTotals(rows: List<TransactionEntity>, allocation: Map<String, Long>): 
         rows.count { it.status == TransactionStatus.PENDING_REVIEW })
 }
 
+class SearchLookups(accounts:List<AccountEntity>,categories:List<CategoryEntity>,tags:List<TagEntity>) {
+    val accounts = accounts.associateBy { it.id }
+    val categories = categories.associateBy { it.id }
+    val tags = tags.associateBy { it.id }
+    val sources = DataSource.entries.associate { it.name to it.displayName }
+}
+
 class LedgerIndex(
     private val rows: List<TransactionEntity>,
     accounts: List<AccountEntity>,
@@ -107,13 +114,14 @@ class LedgerIndex(
     tags: List<TagEntity>,
     private val refs: Map<String,List<String>>,
     private val suspects: Set<String>,
-    private val linkedRefunds:Map<String,Long>?=null
+    private val linkedRefunds:Map<String,Long>?=null,
+    lookups:SearchLookups=SearchLookups(accounts,categories,tags)
 ) {
-    private val accountMap = accounts.associateBy { it.id }
-    private val categoryMap = categories.associateBy { it.id }
-    private val tagMap = tags.associateBy { it.id }
+    private val accountMap = lookups.accounts
+    private val categoryMap = lookups.categories
+    private val tagMap = lookups.tags
     val allocation by lazy { linkedRefunds ?: refundAllocations(rows) }
-    private val sourceNames = DataSource.entries.associate { it.name to it.displayName }
+    private val sourceNames = lookups.sources
     private val textById = java.util.concurrent.ConcurrentHashMap<String,String>()
 
     // Only materialise text for a free-text query. The index belongs to one immutable UI snapshot.

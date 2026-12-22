@@ -209,21 +209,19 @@ class AccountingEngine @Inject constructor(
         if (refundTx.type != TransactionType.REFUND) return null
         if (refundTx.relatedTransactionId != null || refundTx.userConfirmed || refundTx.dateOnly) return null
         val thirtyDaysMs = 30L * 24 * 60 * 60 * 1000L
-        val candidates = store.getTransactionsInRange(
-            refundTx.occurredAt - thirtyDaysMs,
-            refundTx.occurredAt
-        ).filter {
+        val candidates = store.expenseWindow(refundTx,refundTx.occurredAt-thirtyDaysMs).filter {
             it.type == TransactionType.EXPENSE &&
                 it.status == TransactionStatus.BOOKED &&
                 it.ledgerId == refundTx.ledgerId && it.accountId == refundTx.accountId && it.originalCurrency == refundTx.originalCurrency &&
                 !refundTx.merchant.isNullOrBlank() && it.merchant?.trim() == refundTx.merchant.trim()
         }
         val isWeChatBillRefund = refundTx.evidence.any { it.rowKey != null && it.platform == "WECHAT" }
+        val related = store.relatedRows(candidates.map { it.id }).groupBy { it.relatedTransactionId }
         val eligibleCandidates = candidates.mapNotNull { exp ->
             if (isWeChatBillRefund && exp.evidence.none { it.sourceStatus.orEmpty().contains("退") }) {
                 return@mapNotNull null
             }
-            val already = store.getRelatedTransactions(exp.id).filter {
+            val already = related[exp.id].orEmpty().filter {
                 it.id != refundTx.id && it.type == TransactionType.REFUND && it.status == TransactionStatus.BOOKED
             }.sumOf { it.baseAmountCents }
             if (already >= exp.baseAmountCents || refundTx.baseAmountCents > exp.baseAmountCents) {

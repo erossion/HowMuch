@@ -58,14 +58,15 @@ class BillImportReconciler @Inject constructor(
     }
 
     suspend fun preview(rows: List<ImportedBillRow>, digest: String = digestOf(rows.toString().toByteArray())): ReconciliationPreview {
-        val paidPlans=store.bookedPlans().groupBy { it.baseAmountCents }
+        // Keep the original predicates below: day buckets only bound the search.
+        val paidPlans=store.bookedPlans().groupBy { it.baseAmountCents to it.occurredAt.ledgerDate() }
         val existing = store.importCandidates(rows)
         val accounts = store.getAccounts().filterNot { it.isArchived || it.deletedAt != null }
         val logs = store.getCalibrationLogs()
         val wallet = accounts.singleOrNull { it.type == AccountType.WECHAT }
         val rowIds = existing.flatMap { tx -> tx.evidence.mapNotNull { it.rowKey?.let { key -> key to tx } } }.toMap()
         val identities = existing.flatMap { tx -> tx.evidence.mapNotNull { it.eventKey?.let { k -> k to tx } } }.groupBy({it.first},{it.second})
-        val byAmount = existing.filter { it.deletedAt == null && it.status != TransactionStatus.IGNORED }.groupBy { it.baseAmountCents }
+        val byAmount = existing.filter { it.deletedAt == null && it.status != TransactionStatus.IGNORED }.groupBy { it.baseAmountCents to (it.sourceAt ?: it.occurredAt).ledgerDate() }
         val byOrder = existing.flatMap { tx ->
             (tx.evidence.mapNotNull { it.order } + listOfNotNull(tx.externalOrderNo)).distinct().map { it to tx }
         }.groupBy({ it.first }, { it.second })
@@ -125,7 +126,7 @@ class BillImportReconciler @Inject constructor(
             }
             val placeholder = if (platform == "WECHAT" && row.type == TransactionType.INCOME && order != null &&
                 row.hasTimeOfDay && account?.type == AccountType.WECHAT) {
-                byAmount[0L].orEmpty().filter { tx -> tx.type == row.type &&
+                (-1L..1L).flatMap { byAmount[0L to row.occurredAt.ledgerDate().plusDays(it)].orEmpty() }.filter { tx -> tx.type == row.type &&
                     tx.status == TransactionStatus.PENDING_REVIEW && tx.accountId == account.id &&
                         tx.merchant == row.merchant && row.merchant.isNotBlank() &&
                         abs((tx.sourceAt ?: tx.occurredAt) - row.occurredAt) <= 15 * 60_000L &&
@@ -134,7 +135,8 @@ class BillImportReconciler @Inject constructor(
             } else emptyList()
             val isWithdrawal = row.wechatTransfer() && row.business == "零钱提现"
             val outgoing = row.type == TransactionType.EXPENSE || row.wechatTransfer() && !isWithdrawal
-            val nearby = byAmount[row.amountCents].orEmpty().filter { tx ->
+            val day=row.occurredAt.ledgerDate()
+            val nearby = (-1L..1L).flatMap { byAmount[row.amountCents to day.plusDays(it)].orEmpty() }.filter { tx ->
                 val cashSide = account != null && tx.targetAccountId == account.id
                 val cardMatches = account == null || tx.accountId == account.id || cashSide ||
                     (tx.unknownAccount && tx.evidence.any { it.last4 == row.cardLast4 })
@@ -145,7 +147,7 @@ class BillImportReconciler @Inject constructor(
                     (if (tx.dateOnly || !row.hasTimeOfDay) DuplicateDetector.isSameChinaDay(tx.sourceAt ?: tx.occurredAt, row.occurredAt)
                     else abs((tx.sourceAt ?: tx.occurredAt) - row.occurredAt) <= 5 * 60_000L)
             }
-            val planned=paidPlans[row.amountCents].orEmpty().filter {
+            val planned=(-2L..2L).flatMap { paidPlans[row.amountCents to day.plusDays(it)].orEmpty() }.filter {
                 it.type==row.type && it.accountId==account?.id && it.originalCurrency=="CNY" &&
                     java.time.temporal.ChronoUnit.DAYS.between(it.occurredAt.ledgerDate(),row.occurredAt.ledgerDate()) in -2L..2L
             }

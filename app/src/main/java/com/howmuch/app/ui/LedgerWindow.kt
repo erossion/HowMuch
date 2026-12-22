@@ -29,12 +29,14 @@ suspend fun TimelineDao.window(query:LedgerQuery,state:MainUiState,today:LocalDa
     var after=0L
     val radius = if(!all && query.period==LedgerPeriod.CUSTOM) 86400000L else 0L
     var start=range.startMs-radius
+    val lookups = SearchLookups(state.accounts,state.categories,state.tags)
     while(true) {
         ensureActive()
-        val rows=if(query.cashDates) cashPage(start,range.endMs+radius,after).map { it.displayDate(true) }
-            else page(start,range.endMs+radius,after)
+        val page = if(query.cashDates) cashPage(start,range.endMs+radius,after)
+            else windowPage(start,range.endMs+radius,after)
+        val rows = page.map { if(query.cashDates) it.tx.displayDate(true) else it.tx }
         if(rows.isEmpty()) break
-        val result=LedgerIndex(rows,state.accounts,state.categories,state.tags,state.txTagMap,suspects,state.refunds)
+        val result=LedgerIndex(rows,state.accounts,state.categories,state.tags,state.txTagMap,suspects,state.refunds,lookups)
             .search(query,today,day)
         excluded+=result.excluded
         val part=ledgerTotals(result.rows,state.refunds)
@@ -49,8 +51,8 @@ suspend fun TimelineDao.window(query:LedgerQuery,state:MainUiState,today:LocalDa
             }
         }
         if(rows.size<400) break
-        start=rows.last().occurredAt
-        after=position(rows.last().id) ?: break
+        start=page.last().effectiveAt
+        after=page.last().cursorRowId
     }
     val sort=when(query.sort) {
         LedgerSort.NEW -> compareByDescending<Hit>{it.stamp}

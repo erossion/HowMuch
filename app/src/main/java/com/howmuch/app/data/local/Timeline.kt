@@ -6,6 +6,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import com.howmuch.app.data.local.entity.TransactionEntity
 import kotlinx.coroutines.flow.Flow
 
+@kotlinx.serialization.Serializable
 @Entity(tableName="schedules", indices=[Index("linked",unique=true)])
 data class Schedule(@PrimaryKey val id:String, val due:Long, val draft:String, val tags:String,
     val linked:String?=null, val closed:Boolean=false, val rejected:String="", val reminded:Boolean=false)
@@ -16,12 +17,20 @@ data class TimeChange(@PrimaryKey val id:String, val batch:String, val stamp:Lon
 @Entity(tableName="proof_index",primaryKeys=["owner","stamp"],indices=[Index("stamp")])
 data class ProofIndex(val owner:String,val stamp:Long)
 
+data class WindowRow(@Embedded val tx:TransactionEntity,val effectiveAt:Long,val cursorRowId:Long)
+
 @Dao
 interface TimelineDao {
+    @Query("SELECT COUNT(*) FROM transactions WHERE deletedAt IS NULL AND status='PENDING_REVIEW'") suspend fun pendingCount():Int
     @Query("SELECT COUNT(*) FROM transactions WHERE deletedAt IS NULL AND status='PENDING_REVIEW'") fun pending():Flow<Int>
-    @Query("SELECT COUNT(*) FROM transactions WHERE deletedAt IS NULL AND status='BOOKED' AND categoryId IN (:categories)") suspend fun unclassified(categories:List<String>):Int
+    @Query("SELECT COUNT(*) FROM transactions WHERE +deletedAt IS NULL AND +status='BOOKED' AND categoryId IN (:categories)") suspend fun unclassified(categories:List<String>):Int
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND status='PENDING_REVIEW' ORDER BY occurredAt DESC, id DESC LIMIT :limit") suspend fun pendingReviewList(limit:Int):List<TransactionEntity>
-    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND status='BOOKED' AND categoryId IN (:categories) ORDER BY occurredAt DESC, id DESC LIMIT :limit") suspend fun unclassifiedList(categories:List<String>, limit:Int):List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE +deletedAt IS NULL AND +status='BOOKED' AND categoryId IN (:categories) ORDER BY occurredAt DESC, id DESC LIMIT :limit") suspend fun unclassifiedList(categories:List<String>, limit:Int):List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND status='PENDING_REVIEW' AND (occurredAt<:stamp OR (occurredAt=:stamp AND id<:last)) ORDER BY occurredAt DESC,id DESC LIMIT 100")
+    suspend fun nextPending(stamp:Long,last:String):List<TransactionEntity>
+
+    @Query("SELECT * FROM transactions WHERE +deletedAt IS NULL AND +status='BOOKED' AND categoryId IN (:categories) AND (occurredAt<:stamp OR (occurredAt=:stamp AND id<:last)) ORDER BY occurredAt DESC,id DESC LIMIT 100")
+    suspend fun nextUnclassified(categories:List<String>,stamp:Long,last:String):List<TransactionEntity>
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL ORDER BY occurredAt DESC,id LIMIT 8") suspend fun latest():List<TransactionEntity>
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND (type='REFUND' OR id IN (SELECT relatedTransactionId FROM transactions WHERE type='REFUND' AND relatedTransactionId IS NOT NULL))")
     suspend fun refundRows():List<TransactionEntity>
@@ -36,19 +45,39 @@ interface TimelineDao {
     @Query("SELECT * FROM transactions WHERE id IN (:ids) AND deletedAt IS NULL") suspend fun load(ids:List<String>):List<TransactionEntity>
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND occurredAt BETWEEN :start AND :end AND (occurredAt>:start OR rowid>:after) ORDER BY occurredAt,rowid LIMIT 400")
     suspend fun page(start:Long,end:Long,after:Long):List<TransactionEntity>
-    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND coalesce(fundsAt,occurredAt) BETWEEN :start AND :end AND (coalesce(fundsAt,occurredAt)>:start OR rowid>:after) ORDER BY coalesce(fundsAt,occurredAt),rowid LIMIT 400")
-    suspend fun cashPage(start:Long,end:Long,after:Long):List<TransactionEntity>
+    // Both arms are disjoint. Return the actual ordering key even across a 400-row tie.
+    @Query("""SELECT t.*,occurredAt AS effectiveAt,t.rowid AS cursorRowId FROM transactions t
+        WHERE deletedAt IS NULL AND +fundsAt IS NULL AND occurredAt BETWEEN :start AND :end
+          AND (occurredAt>:start OR t.rowid>:after)
+        UNION ALL SELECT t.*,fundsAt AS effectiveAt,t.rowid AS cursorRowId FROM transactions t
+        WHERE deletedAt IS NULL AND fundsAt IS NOT NULL AND fundsAt BETWEEN :start AND :end
+          AND (fundsAt>:start OR t.rowid>:after)
+        ORDER BY effectiveAt,cursorRowId LIMIT 400""")
+    suspend fun cashPage(start:Long,end:Long,after:Long):List<WindowRow>
+
+    @Query("""SELECT t.*,occurredAt AS effectiveAt,t.rowid AS cursorRowId FROM transactions t
+        WHERE deletedAt IS NULL AND occurredAt BETWEEN :start AND :end
+          AND (occurredAt>:start OR t.rowid>:after) ORDER BY occurredAt,t.rowid LIMIT 400""")
+    suspend fun windowPage(start:Long,end:Long,after:Long):List<WindowRow>
     @Query("SELECT rowid FROM transactions WHERE id=:id") suspend fun position(id:String):Long?
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND originalCurrency=:currency AND originalAmountCents=:amount AND accountId=:account AND status='BOOKED' ORDER BY occurredAt DESC")
     suspend fun findPayment(currency:String,amount:Long,account:String):List<TransactionEntity>
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND type='EXPENSE' AND status='BOOKED' AND occurredAt<=:time AND originalCurrency=:currency AND baseAmountCents>=:amount ORDER BY occurredAt DESC")
     suspend fun refundCandidates(time:Long,currency:String,amount:Long):List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND type='EXPENSE' AND status='BOOKED' AND accountId=:account AND originalCurrency=:currency AND occurredAt BETWEEN :start AND :end AND baseAmountCents>=:amount")
+    suspend fun expenseWindow(account:String,currency:String,start:Long,end:Long,amount:Long):List<TransactionEntity>
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND relatedTransactionId IN (:ids)")
+    suspend fun relatedRows(ids:List<String>):List<TransactionEntity>
     @Query("SELECT * FROM schedules") suspend fun allPlans():List<Schedule>
     @Query("SELECT * FROM schedules WHERE closed=0 ORDER BY due") fun watch(): Flow<List<Schedule>>
     @Query("SELECT * FROM schedules WHERE id=:id") suspend fun plan(id:String): Schedule?
     @Query("SELECT * FROM transactions WHERE id IN (SELECT linked FROM schedules WHERE linked IS NOT NULL) AND deletedAt IS NULL AND mergedSources='MANUAL'") suspend fun manualPlans():List<TransactionEntity>
     @Query("SELECT * FROM schedules WHERE linked=:id") suspend fun linked(id:String): Schedule?
     @Query("SELECT * FROM schedules WHERE closed=0 AND reminded=0 AND due<=:now") suspend fun due(now:Long):List<Schedule>
+    @Query("DELETE FROM schedules WHERE id=:id") suspend fun removePlan(id:String)
+    @Query("""SELECT linked FROM schedules WHERE linked IN (:ids)
+        UNION SELECT relatedTransactionId FROM transactions WHERE deletedAt IS NULL AND relatedTransactionId IN (:ids)""")
+    suspend fun protectedIds(ids:List<String>):List<String>
     @Upsert suspend fun save(plan:Schedule)
     @Insert suspend fun record(changes: List<TimeChange>)
     @Query("SELECT * FROM time_changes WHERE batch=(SELECT batch FROM time_changes ORDER BY stamp DESC LIMIT 1)") suspend fun last():List<TimeChange>
@@ -66,19 +95,33 @@ internal suspend fun collectSuspectCandidates(dao: TimelineDao): List<Transactio
     val windowMs = 36 * 60 * 60_000L
     val result = LinkedHashMap<String, TransactionEntity>()
     dao.suspects().forEach { result[it.id] = it }
+    val times = mutableMapOf<Long, MutableSet<Long>>()
     for (seed in dao.retimedSuspectSeeds()) {
         result[seed.id] = seed
-        val times = buildSet {
-            seed.sourceAt?.let(::add)
-            seed.fundsAt?.let(::add)
-            seed.evidence.forEach { add(it.time) }
+        val group = times.getOrPut(seed.baseAmountCents) { sortedSetOf() }
+        seed.sourceAt?.let(group::add)
+        seed.fundsAt?.let(group::add)
+        seed.evidence.forEach { group.add(it.time) }
+    }
+    // Batch overlapping windows only. The detector still checks individual evidence times.
+    for ((amount, stamps) in times) {
+        val sorted = stamps.iterator()
+        if (!sorted.hasNext()) continue
+        val first = sorted.next()
+        var start = first - windowMs
+        var end = first + windowMs
+        suspend fun collect() {
+            dao.sameAmountInWindow(amount,start,end).forEach { result[it.id] = it }
+            dao.sameAmountByProof(amount,start,end).forEach { result[it.id] = it }
         }
-        for (ts in times) {
-            dao.sameAmountInWindow(seed.baseAmountCents, ts - windowMs, ts + windowMs)
-                .forEach { result[it.id] = it }
-            dao.sameAmountByProof(seed.baseAmountCents, ts - windowMs, ts + windowMs)
-                .forEach { result[it.id] = it }
+        for (stamp in sorted) {
+            if (stamp - windowMs > end) {
+                collect()
+                start = stamp - windowMs
+            }
+            end = stamp + windowMs
         }
+        collect()
     }
     return result.values.sortedBy { it.id }
 }
