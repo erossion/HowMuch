@@ -52,4 +52,17 @@ class RecurringTest {
         assertEquals(1500L,plan.template().originalAmountCents)
         assertTrue(runCatching { s.adjustAmount(0) }.isFailure)
     }
+
+    @Test fun merchantBackfillExcludesConflictsGenericNamesAndOtherDirections() {
+        val row=MerchantRow("1",TransactionType.EXPENSE,"模拟咖啡店","测试",100,1)
+        val rule=com.howmuch.app.data.local.entity.MerchantCategoryRuleEntity(
+            merchantKeyword="咖啡",transactionType=TransactionType.EXPENSE,categoryId="food")
+        val rows=listOf(row,row.copy(id="2",type=TransactionType.INCOME),row.copy(id="3",type=TransactionType.REFUND),
+            row.copy(id="4",merchant="微信支付"),row.copy(id="5",merchant=null,title="模拟咖啡店"))
+        fun matches(vararg rules:com.howmuch.app.data.local.entity.MerchantCategoryRuleEntity)=
+            com.howmuch.app.ui.backfill(rows,rules.toList()).map { it.row.id }
+        assertEquals(listOf("1"),matches(rule,rule.copy(merchantKeyword="微信支付")))
+        assertTrue(matches(rule,rule.copy(categoryId="other")).isEmpty())
+        assertTrue(matches(rule.copy(deletedAt=1L)).isEmpty())
+    }
 }

@@ -18,6 +18,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import com.howmuch.app.HowMuchApplication
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -47,6 +50,7 @@ class TransactionIngestionCoordinator @Inject constructor(
     private val preferencesRepository: AppPreferencesRepository,
     private val notificationHubManager: NotificationHubManager
 ) {
+    private val startup=(context.applicationContext as HowMuchApplication).startup
     private val inbox = context.getSharedPreferences("pending-receipts",0)
     private val receiptLock=Mutex()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -59,10 +63,15 @@ class TransactionIngestionCoordinator @Inject constructor(
         isMonitoredPackage: Boolean = false
     ): CoordinatorProcessResult {
         if (sensitive.containsMatchIn(input.rawTitle + " " + input.rawContent)) return CoordinatorProcessResult(false)
-        val rules = store.getEnabledParseRules()
+        // A cold SMS receiver has a short lifetime. During a long migration, persist
+        // only structured built-in matches using the same encrypted journal as normal.
+        val ready=startup.value==HowMuchApplication.Startup.READY ||
+            withTimeoutOrNull(3000L) { startup.first { it==HowMuchApplication.Startup.READY } }!=null
+        val rules = if(ready) store.getEnabledParseRules() else emptyList()
         val diag = parserEngine.parseWithDiagnostics(input, rules)
         val parsed = diag.parsed
 
+        if (!ready && parsed==null) return CoordinatorProcessResult(false)
         if (parsed == null) {
             val noAmountCue = parserEngine.detectWeChatNoAmountEvent(input)
             if (noAmountCue != null) {
@@ -138,7 +147,8 @@ class TransactionIngestionCoordinator @Inject constructor(
                 val sealed=PendingSecret.seal(Json.encodeToString(parsed.copy(rawTitle="",rawContent="")))
                 inbox.edit().putString(token,sealed).commit()
             }.getOrDefault(false)
-            accept(parsed,token,queued)
+            if(startup.value==HowMuchApplication.Startup.READY) accept(parsed,token,queued)
+            else CoordinatorProcessResult(false)
         }
     }
 

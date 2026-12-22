@@ -110,6 +110,8 @@ interface TimelineDao {
     @Query("""SELECT linked FROM schedules WHERE linked IN (:ids)
         UNION SELECT relatedTransactionId FROM transactions WHERE deletedAt IS NULL AND relatedTransactionId IN (:ids)""")
     suspend fun protectedIds(ids:List<String>):List<String>
+    @Query("SELECT linked FROM schedules WHERE linked IN (:ids)")
+    suspend fun linkedIds(ids:List<String>):List<String>
     @Upsert suspend fun save(plan:Schedule)
     @Insert suspend fun record(changes: List<TimeChange>)
     @Query("SELECT * FROM time_changes WHERE batch=(SELECT batch FROM time_changes ORDER BY stamp DESC LIMIT 1)") suspend fun last():List<TimeChange>

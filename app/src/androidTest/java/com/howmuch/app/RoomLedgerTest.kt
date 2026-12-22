@@ -712,4 +712,57 @@ class RoomLedgerTest {
             }
         } finally { dir.deleteRecursively();context.deleteDatabase(name) }
     }
+
+    @Test fun planActionsUseOneSettlementPath() = runBlocking {
+        withDatabase { db ->
+            val s=store(db)
+            val dao=db.timeline()
+            val accounting=AccountingEngine(s)
+            val actions=PlanActions(s,dao,accounting,DeduplicationFusionEngine(s,accounting))
+            val tx=TransactionEntity(type=TransactionType.EXPENSE,title="Coffee",accountId=SeedData.ACC_CMB_DEBIT,
+                baseAmountCents=1500,originalAmountCents=1500,occurredAt=1700000000000L)
+            val plan=Schedule(tx.id,tx.occurredAt,kotlinx.serialization.json.Json.encodeToString(TransactionEntity.serializer(),tx),"[]")
+            s.atomic { s.savePlan(plan) }
+            actions.changePlan(plan,null,"MONTH")
+            val first=dao.watch().first().single()
+            val series=requireNotNull(dao.series(requireNotNull(first.seriesId)))
+            val original=tx.copy(id="paid",mergedSources="CMB_APP")
+            val other=tx.copy(id="supplement",mergedSources="ALIPAY_NOTIFY",status=TransactionStatus.PENDING_REVIEW,
+                reviewReason=ReviewReasonCodec.encode(ReviewReasonKind.SUSPECT_DUPLICATE_OR_CONFLICT))
+            s.atomic {
+                s.upsertTransaction(original)
+                accounting.applyBalanceEffect(original)
+                s.upsertTransaction(other)
+            }
+            assertTrue(runCatching { actions.resolve(first,action="book") }.isFailure)
+            actions.resolve(first,original,companion=other)
+            assertEquals(1,dao.watch().first().single().periodIndex)
+            assertEquals(first.id,dao.linked(original.id)!!.id)
+            assertEquals(-1500L,s.getAccountById(tx.accountId)!!.balanceCents)
+            s.undo(requireNotNull(s.undoToken().first()))
+            assertEquals(first,dao.watch().first().single())
+            assertEquals(other,s.getTransactionById(other.id))
+            actions.resolve(first,original)
+            val second=dao.watch().first().single()
+            assertEquals(-1500L,s.getAccountById(tx.accountId)!!.balanceCents)
+            actions.changePlan(second,series,"amount",cents=1600)
+            val edited=requireNotNull(dao.series(series.id))
+            val outcomes=List(2) { async(Dispatchers.IO) { runCatching { actions.resolve(second,action="book") }.isSuccess } }.awaitAll()
+            assertEquals(1,outcomes.count { it })
+            assertEquals(-3000L,s.getAccountById(tx.accountId)!!.balanceCents)
+            val third=dao.watch().first().single()
+            assertEquals(1600L,third.template().baseAmountCents)
+            val row=third.template().copy(id="pending",status=TransactionStatus.PENDING_REVIEW)
+            s.atomic { s.upsertTransaction(row) }
+            actions.resolve(third,row)
+            assertEquals(-4600L,s.getAccountById(tx.accountId)!!.balanceCents)
+            val fourth=dao.watch().first().single()
+            val preview=edited.dueDates(fourth)
+            actions.changePlan(fourth,edited,"catch",preview=preview)
+            assertEquals(preview.last(),dao.watch().first().single().due)
+            assertEquals(-4600L,s.getAccountById(tx.accountId)!!.balanceCents)
+            s.undo(requireNotNull(s.undoToken().first()))
+            assertEquals(fourth,dao.watch().first().single())
+        }
+    }
 }

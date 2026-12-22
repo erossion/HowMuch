@@ -55,7 +55,7 @@ class RestoreGuard @Inject constructor(
                     DatabaseSeeder(stage).ensureSeeded()
                 }
                 PortableLedger.validate(trial)
-                stage.accountDao().getAllRaw()
+                val accountIds=stage.accountDao().getAllRaw().map { it.id }.toSet()
                 stage.categoryDao().getAllRaw()
                 stage.parseRuleDao().getAllRaw()
                 stage.merchantCategoryRuleDao().getAllRaw()
@@ -71,13 +71,13 @@ class RestoreGuard @Inject constructor(
                     cursor=requireNotNull(stage.timeline().position(page.last().id))
                 }
                 val json=kotlinx.serialization.json.Json
-                suspend fun checkTemplate(tx:com.howmuch.app.data.local.entity.TransactionEntity,due:Long) {
+                fun checkTemplate(tx:com.howmuch.app.data.local.entity.TransactionEntity,due:Long) {
                     require(tx.occurredAt==due && tx.baseAmountCents>0 && tx.originalAmountCents>0 &&
                         tx.exchangeRate.isFinite() && tx.exchangeRate>0 && tx.deletedAt==null &&
                         tx.fundsAt==null && tx.sourceAt==null && tx.evidence.isEmpty() && tx.externalOrderNo==null)
-                    require(stage.accountDao().getById(tx.accountId)!=null)
+                    require(tx.accountId in accountIds)
                     if(tx.type==com.howmuch.app.domain.model.TransactionType.TRANSFER) {
-                        require(tx.targetAccountId!=tx.accountId && stage.accountDao().getById(requireNotNull(tx.targetAccountId))!=null)
+                        require(tx.targetAccountId!=tx.accountId && tx.targetAccountId in accountIds)
                     } else require(tx.targetAccountId==null)
                 }
                 trial.query("SELECT anchor,draft,tags FROM schedule_series").use { cursor ->
