@@ -76,9 +76,20 @@ internal object PortableLedger {
         put("time_changes", listOf("afterJson", "batch", "beforeJson", "id", "stamp"))
     }
 
+    const val CURRENT_PORTABLE_VERSION=7
+    internal val SCHEMA_V7 = linkedMapOf<String,List<String>>().apply {
+        for ((table,columns) in SCHEMA_V6) {
+            if(table=="schedules") {
+                put("schedule_series",listOf("anchor","draft","frequency","id","paused","revision","stopped","tags"))
+                put(table,(columns+listOf("seriesId","periodIndex","closeReason")).sorted())
+            } else put(table,columns)
+        }
+    }
+
     internal fun schemaFor(version: Int): Map<String, List<String>> = when (version) {
         5 -> SCHEMA_V5
         6 -> SCHEMA_V6
+        7 -> SCHEMA_V7
         else -> error("备份版本不支持")
     }
 
@@ -87,8 +98,8 @@ internal object PortableLedger {
     private fun columns(table: String, version: Int): List<String> =
         schemaFor(version)[table] ?: error("备份表不支持: $table")
 
-    fun export(db:SupportSQLiteDatabase, target:File, password:String, version:Int=6):Stamp {
-        val rev = if(version==6) db.revision() else 0L
+    fun export(db:SupportSQLiteDatabase, target:File, password:String, version:Int=CURRENT_PORTABLE_VERSION):Stamp {
+        val rev = if(version>=6) db.revision() else 0L
         val stamp = Stamp(System.currentTimeMillis(),rev,db.number("SELECT count(*) FROM transactions WHERE deletedAt IS NULL"))
         val tmp = File.createTempFile("export-", ".partial",target.parentFile)
         val hash = MessageDigest.getInstance("SHA-256")
@@ -122,7 +133,7 @@ internal object PortableLedger {
                                         Cursor.FIELD_TYPE_FLOAT -> out.writeDouble(c.getDouble(i))
                                         Cursor.FIELD_TYPE_STRING -> {
                                             val b = c.getString(i).toByteArray()
-                                            require(b.size<=FIELD_LIMIT)
+                                            require(b.size<=FIELD_LIMIT) { "单个文本字段超过 1 MiB" }
                                             out.writeInt(b.size)
                                             out.write(b)
                                         }
@@ -137,7 +148,7 @@ internal object PortableLedger {
                 }
                 file.fd.sync()
             }
-            if(version==6) check(rev==db.revision()) { "备份期间新增流水，请重试" }
+            if(version>=6) check(rev==db.revision()) { "备份期间新增流水，请重试" }
             val verified = MessageDigest.getInstance("SHA-256")
             tmp.inputStream().use { source ->
                 check(read(db,DigestInputStream(source,verified),password,Long.MAX_VALUE,false)==stamp)
@@ -167,7 +178,7 @@ internal object PortableLedger {
                             Cursor.FIELD_TYPE_FLOAT -> input.readDouble().also { require(it.isFinite()); st?.bindDouble(i,it) }
                             Cursor.FIELD_TYPE_STRING -> {
                                 val size = input.readInt()
-                                require(size in 0..FIELD_LIMIT)
+                                require(size in 0..FIELD_LIMIT) { "文本字段长度无效或超过 1 MiB" }
                                 val b = ByteArray(size)
                                 input.readFully(b)
                                 st?.bindString(i,b.decodeToString(throwOnInvalidSequence=true))
@@ -185,6 +196,20 @@ internal object PortableLedger {
     fun validate(db:SupportSQLiteDatabase) {
         check(db.number("SELECT count(*) FROM accounts")>0 && db.number("SELECT count(*) FROM categories")>0)
         for(sql in listOf(
+            "schedules WHERE id='' OR (seriesId IS NULL)!=(periodIndex IS NULL) OR periodIndex<0 OR seriesId NOT IN (SELECT id FROM schedule_series) OR (linked IS NOT NULL AND (closed=0 OR linked NOT IN (SELECT id FROM transactions WHERE deletedAt IS NULL AND status='BOOKED')))",
+            "schedule_series WHERE id='' OR frequency NOT IN ('WEEK','MONTH') OR revision<1 OR paused NOT IN (0,1) OR stopped NOT IN (0,1) OR (SELECT count(*) FROM schedules WHERE seriesId=schedule_series.id AND closed=0)<>(1-stopped)",
+            """schedule_series s WHERE NOT EXISTS(SELECT 1 FROM schedules WHERE seriesId=s.id)
+                OR (SELECT count(*) FROM schedules WHERE seriesId=s.id) <>
+                   (SELECT max(periodIndex)+1 FROM schedules WHERE seriesId=s.id)
+                OR (SELECT count(*) FROM schedules WHERE seriesId=s.id AND closeReason='STOPPED')<>stopped""",
+            """schedules WHERE closed NOT IN (0,1) OR reminded NOT IN (0,1)
+                OR (seriesId IS NULL AND closeReason IS NOT NULL)
+                OR (seriesId IS NOT NULL AND (periodIndex>=100000 OR
+                  (closed=0 AND closeReason IS NOT NULL) OR
+                  (closed=1 AND (closeReason IS NULL OR closeReason NOT IN ('SKIPPED','LINKED','STOPPED'))) OR
+                  (linked IS NOT NULL AND closeReason<>'LINKED') OR (linked IS NULL AND closeReason='LINKED') OR
+                  ((closed=0 OR closeReason='STOPPED') AND EXISTS(SELECT 1 FROM schedules later
+                    WHERE later.seriesId=schedules.seriesId AND later.periodIndex>schedules.periodIndex))))""",
             "transactions WHERE accountId NOT IN (SELECT id FROM accounts) OR targetAccountId NOT IN (SELECT id FROM accounts) OR baseAmountCents<0 OR originalAmountCents<0",
             "balance_calibration_logs WHERE accountId NOT IN (SELECT id FROM accounts)",
             "transaction_tags WHERE transactionId NOT IN (SELECT id FROM transactions) OR tagId NOT IN (SELECT id FROM tags)",
@@ -200,7 +225,7 @@ internal object PortableLedger {
         for(table in listOf("undo_parts","repair_parts","notification_queue","raw_events","proof_index")+portableTables.reversed())
             db.execSQL("DELETE FROM $table")
         for(table in portableTables) {
-            val cols = columns(table,6)
+            val cols = columns(table,CURRENT_PORTABLE_VERSION)
             db.compileStatement("INSERT INTO $table (${cols.joinToString()}) VALUES (${cols.joinToString { "?" }})").use { statement ->
                 source.query("SELECT ${cols.joinToString()} FROM $table").use { c ->
                     while(c.moveToNext()) {

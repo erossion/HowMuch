@@ -53,6 +53,8 @@ class HowMuchApplication : Application(), Configuration.Provider {
                 return@launch
             }
             state.value = Startup.READY
+            runCatching { com.howmuch.app.service.schedulePlans(this@HowMuchApplication) }
+            runCatching { backups.resume() }
             runCatching { ingestion.recoverNotifications() }
             runCatching { summaryAlarmScheduler.scheduleNext() }
             runCatching { listenerHealthScheduler.syncSchedule() }
@@ -65,8 +67,6 @@ class HowMuchApplication : Application(), Configuration.Provider {
         if (NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)) {
             HowMuchNotificationListenerService.requestRebindSafe(this)
         }
-        com.howmuch.app.service.schedulePlans(this)
-        appScope.launch { runCatching { backups.resume() } }
         openLedger()
     }
 }

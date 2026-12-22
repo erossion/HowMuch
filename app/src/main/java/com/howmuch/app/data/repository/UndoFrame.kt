@@ -55,6 +55,7 @@ internal suspend fun HowMuchDatabase.revertLatest(token: String): List<String> {
             "account" -> old.account?.let { accountDao().upsert(it) } ?: history.removeAccount(id)
             "log" -> old.calibration?.let { balanceCalibrationDao().upsert(it) } ?: history.removeLog(id)
             "rule" -> old.rule?.let { merchantCategoryRuleDao().upsert(it) } ?: history.removeRule(id)
+            "series" -> old.series?.let { timeline().saveSeries(it) } ?: timeline().removeSeries(id)
             "schedule" -> old.plan?.let { timeline().save(it) } ?: timeline().removePlan(id)
             "raw" -> when {
                 !old.rawExisted -> rawEventDao().deleteById(id)

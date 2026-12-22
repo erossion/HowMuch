@@ -18,6 +18,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -129,6 +130,9 @@ class HowMuchNotificationListenerService : NotificationListenerService() {
 
         scope.launch {
             try {
+                (application as com.howmuch.app.HowMuchApplication).startup.first {
+                    it==com.howmuch.app.HowMuchApplication.Startup.READY
+                }
                 val settings = preferencesRepository.current()
                 val defaultSmsPkg = runCatching {
                     Telephony.Sms.getDefaultSmsPackage(this@HowMuchNotificationListenerService)

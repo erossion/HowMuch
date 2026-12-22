@@ -7,9 +7,15 @@ import com.howmuch.app.data.local.entity.TransactionEntity
 import kotlinx.coroutines.flow.Flow
 
 @kotlinx.serialization.Serializable
-@Entity(tableName="schedules", indices=[Index("linked",unique=true)])
+@Entity(tableName="schedules", indices=[Index("linked",unique=true),Index(value=["seriesId","periodIndex"],unique=true)])
 data class Schedule(@PrimaryKey val id:String, val due:Long, val draft:String, val tags:String,
-    val linked:String?=null, val closed:Boolean=false, val rejected:String="", val reminded:Boolean=false)
+    val linked:String?=null, val closed:Boolean=false, val rejected:String="", val reminded:Boolean=false,
+    val seriesId:String?=null,val periodIndex:Int?=null,val closeReason:String?=null)
+
+@kotlinx.serialization.Serializable
+@Entity(tableName="schedule_series")
+data class ScheduleSeries(@PrimaryKey val id:String,val anchor:Long,val frequency:String,
+    val draft:String,val tags:String,val paused:Boolean=false,val stopped:Boolean=false,val revision:Long=1)
 
 @Entity(tableName="time_changes")
 data class TimeChange(@PrimaryKey val id:String, val batch:String, val stamp:Long, val beforeJson:String, val afterJson:String)
@@ -80,7 +86,7 @@ interface TimelineDao {
           AND (occurredAt>:start OR t.rowid>:after) ORDER BY occurredAt,t.rowid LIMIT 400""")
     suspend fun windowPage(start:Long,end:Long,after:Long):List<WindowRow>
     @Query("SELECT rowid FROM transactions WHERE id=:id") suspend fun position(id:String):Long?
-    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND originalCurrency=:currency AND originalAmountCents=:amount AND accountId=:account AND status='BOOKED' ORDER BY occurredAt DESC")
+    @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND originalCurrency=:currency AND originalAmountCents=:amount AND accountId=:account AND status='BOOKED' AND id NOT IN (SELECT linked FROM schedules WHERE linked IS NOT NULL) ORDER BY occurredAt DESC")
     suspend fun findPayment(currency:String,amount:Long,account:String):List<TransactionEntity>
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND type='EXPENSE' AND status='BOOKED' AND occurredAt<=:time AND originalCurrency=:currency AND baseAmountCents>=:amount ORDER BY occurredAt DESC")
     suspend fun refundCandidates(time:Long,currency:String,amount:Long):List<TransactionEntity>
@@ -88,12 +94,18 @@ interface TimelineDao {
     suspend fun expenseWindow(account:String,currency:String,start:Long,end:Long,amount:Long):List<TransactionEntity>
     @Query("SELECT * FROM transactions WHERE deletedAt IS NULL AND relatedTransactionId IN (:ids)")
     suspend fun relatedRows(ids:List<String>):List<TransactionEntity>
+    @Query("SELECT * FROM schedule_series WHERE id=:id") suspend fun series(id:String):ScheduleSeries?
+    @Query("SELECT * FROM schedule_series") fun watchSeries():Flow<List<ScheduleSeries>>
+    @Query("DELETE FROM schedule_series WHERE id=:id") suspend fun removeSeries(id:String)
+    @Upsert suspend fun saveSeries(series:ScheduleSeries)
+    @Query("SELECT * FROM schedules WHERE id>:after ORDER BY id LIMIT 200")
+    suspend fun planPage(after:String):List<Schedule>
     @Query("SELECT * FROM schedules") suspend fun allPlans():List<Schedule>
     @Query("SELECT * FROM schedules WHERE closed=0 ORDER BY due") fun watch(): Flow<List<Schedule>>
     @Query("SELECT * FROM schedules WHERE id=:id") suspend fun plan(id:String): Schedule?
     @Query("SELECT * FROM transactions WHERE id IN (SELECT linked FROM schedules WHERE linked IS NOT NULL) AND deletedAt IS NULL AND mergedSources='MANUAL'") suspend fun manualPlans():List<TransactionEntity>
     @Query("SELECT * FROM schedules WHERE linked=:id") suspend fun linked(id:String): Schedule?
-    @Query("SELECT * FROM schedules WHERE closed=0 AND reminded=0 AND due<=:now") suspend fun due(now:Long):List<Schedule>
+    @Query("SELECT * FROM schedules WHERE closed=0 AND reminded=0 AND due<=:now AND (seriesId IS NULL OR seriesId IN (SELECT id FROM schedule_series WHERE paused=0 AND stopped=0))") suspend fun due(now:Long):List<Schedule>
     @Query("DELETE FROM schedules WHERE id=:id") suspend fun removePlan(id:String)
     @Query("""SELECT linked FROM schedules WHERE linked IN (:ids)
         UNION SELECT relatedTransactionId FROM transactions WHERE deletedAt IS NULL AND relatedTransactionId IN (:ids)""")
@@ -109,7 +121,7 @@ interface TimelineDao {
 }
 
 internal val portableTables = listOf("accounts","categories","tags","transactions","transaction_tags",
-    "budgets","parse_rules","merchant_category_rules","balance_calibration_logs","ledger_entries","schedules","time_changes")
+    "budgets","parse_rules","merchant_category_rules","balance_calibration_logs","ledger_entries","schedule_series","schedules","time_changes")
 
 internal suspend fun collectSuspectCandidates(dao: TimelineDao): List<TransactionEntity> {
     val windowMs = 36 * 60 * 60_000L
@@ -177,13 +189,17 @@ val timeMigration = object:Migration(5,6) {
     }
 }
 
+private fun ensureBookStamp(db:SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS book_stamp (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL)")
+        db.execSQL("INSERT OR IGNORE INTO book_stamp VALUES (1,0)")
+}
+
 val timelineCallback = object: RoomDatabase.Callback() {
     override fun onOpen(db:SupportSQLiteDatabase) {
         db.execSQL("CREATE TABLE IF NOT EXISTS received_event (id TEXT PRIMARY KEY, processed INTEGER NOT NULL)")
         installRollups(db)
         db.execSQL("CREATE INDEX IF NOT EXISTS hm_amount_time ON transactions(baseAmountCents,occurredAt)")
-        db.execSQL("CREATE TABLE IF NOT EXISTS book_stamp (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL)")
-        db.execSQL("INSERT OR IGNORE INTO book_stamp VALUES (1,0)")
+        ensureBookStamp(db)
         db.execSQL("CREATE TABLE IF NOT EXISTS year_stamp (year TEXT PRIMARY KEY, rev INTEGER NOT NULL)")
         if(db.number("SELECT COUNT(*) FROM year_stamp")==0L) db.execSQL("INSERT OR IGNORE INTO year_stamp SELECT DISTINCT strftime('%Y',occurredAt/1000,'unixepoch','+8 hours'),0 FROM transactions")
         for (t in portableTables) for (op in listOf("INSERT","UPDATE","DELETE")) {
@@ -201,22 +217,41 @@ val timelineCallback = object: RoomDatabase.Callback() {
     }
 }
 
-// The upgrade transaction serializes all Room openers, including notification workers.
+// Export the source schema before making changes. A chained upgrade has no intermediate onOpen.
+private fun protect(context:android.content.Context,db:SupportSQLiteDatabase,version:Int) {
+    if (PortableLedger.schemaFor(version).keys.none { db.number("SELECT EXISTS(SELECT 1 FROM $it)")!=0L }) return
+    val file = java.io.File(context.noBackupFilesDir,"upgrade-$version.hmenc")
+    val settings = context.getSharedPreferences("upgrade-guard",0)
+    val secret = com.howmuch.app.data.preferences.MigrationSecret
+    val key = settings.getString("protected",null)?.let { secret.open(it) }
+        ?: java.util.UUID.randomUUID().toString().also {
+            val sealed = secret.seal(it)
+            check(secret.open(sealed)==it && settings.edit().putString("protected",sealed).commit())
+        }
+    val next = java.io.File(file.parentFile,"migration-${java.util.UUID.randomUUID()}.partial")
+    try {
+        PortableLedger.export(db,next,key,version)
+        check(next.renameTo(file)) { "无法保存升级保护副本" }
+    } finally { next.delete() }
+}
+
 internal fun protectedMigration(context:android.content.Context) = object:Migration(5,6) {
     override fun migrate(db:SupportSQLiteDatabase) {
-        if(db.number("SELECT count(*) FROM transactions")>0) {
-            val file = java.io.File(context.noBackupFilesDir,"upgrade-5.hmenc")
-            val settings = context.getSharedPreferences("upgrade-guard",0)
-            val secret = com.howmuch.app.data.preferences.MigrationSecret
-            val key = settings.getString("protected",null)?.let { secret.open(it) }
-                ?: java.util.UUID.randomUUID().toString().also {
-                    val sealed = secret.seal(it)
-                    check(secret.open(sealed)==it && settings.edit().putString("protected",sealed).commit())
-                }
-            val next = java.io.File(file.parentFile,"migration-${java.util.UUID.randomUUID()}.partial")
-            PortableLedger.export(db,next,key,5)
-            check(next.renameTo(file))
-        }
+        protect(context,db,5)
         timeMigration.migrate(db)
+    }
+}
+
+internal fun seriesMigration(context:android.content.Context) = object:Migration(6,7) {
+    override fun migrate(db:SupportSQLiteDatabase) {
+        ensureBookStamp(db)
+        protect(context,db,6)
+        db.execSQL("""CREATE TABLE schedule_series (id TEXT NOT NULL PRIMARY KEY,anchor INTEGER NOT NULL,
+            frequency TEXT NOT NULL,draft TEXT NOT NULL,tags TEXT NOT NULL,paused INTEGER NOT NULL,
+            stopped INTEGER NOT NULL,revision INTEGER NOT NULL)""")
+        db.execSQL("ALTER TABLE schedules ADD COLUMN seriesId TEXT")
+        db.execSQL("ALTER TABLE schedules ADD COLUMN periodIndex INTEGER")
+        db.execSQL("ALTER TABLE schedules ADD COLUMN closeReason TEXT")
+        db.execSQL("CREATE UNIQUE INDEX index_schedules_seriesId_periodIndex ON schedules(seriesId,periodIndex)")
     }
 }

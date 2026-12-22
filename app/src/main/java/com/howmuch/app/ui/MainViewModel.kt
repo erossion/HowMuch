@@ -61,6 +61,7 @@ import kotlinx.serialization.encodeToString
 import com.howmuch.app.domain.engine.*
 import com.howmuch.app.data.local.TimeChange
 import com.howmuch.app.data.local.Schedule
+import com.howmuch.app.data.local.ScheduleSeries
 import com.howmuch.app.data.local.HowMuchDatabase
 import com.howmuch.app.data.local.revision
 import com.howmuch.app.data.local.trends
@@ -199,11 +200,58 @@ class MainViewModel @Inject constructor(
     }
 
     val plans=timeline.watch().stateIn(viewModelScope,SharingStarted.WhileSubscribed(5000),emptyList())
+    val series=timeline.watchSeries().stateIn(viewModelScope,SharingStarted.WhileSubscribed(5000),emptyList())
+    fun changePlan(plan:Schedule,expected:ScheduleSeries?,action:String,time:BookTime?=null,
+                   cents:Long?=null,preview:List<Long> = emptyList())=feedback {
+        store.atomic {
+            require(!plan.closed && timeline.plan(plan.id)==plan &&
+                plan.seriesId==expected?.id && (expected==null || timeline.series(expected.id)==expected)) { "计划已更新，请重新预览" }
+            if(action=="date") {
+                require(expected==null || requireNotNull(time).ms < expected.dateAt(requireNotNull(plan.periodIndex)+1)) {
+                    "本期时间需早于下一期"
+                }
+                store.savePlan(plan.adjust(requireNotNull(time)))
+            } else if(expected==null) {
+                require(action=="WEEK" || action=="MONTH")
+                val item=ScheduleSeries(UUID.randomUUID().toString(),plan.due,action,plan.draft,plan.tags)
+                store.saveSeries(item)
+                store.savePlan(plan.copy(seriesId=item.id,periodIndex=0))
+            } else when(action) {
+                "pause" -> {
+                    store.saveSeries(expected.copy(paused=!expected.paused,revision=expected.revision+1))
+                    if(expected.paused) store.savePlan(plan.copy(reminded=false))
+                }
+                "stop" -> store.finishPlan(plan,plan.copy(closed=true,closeReason="STOPPED"))
+                "skip","catch" -> {
+                    var current=plan
+                    val count=if(action=="skip") 1 else {
+                        require(preview.size>=2 && expected.dueDates(plan)==preview) { "请重新核对漏期清单" }
+                        preview.size-1
+                    }
+                    repeat(count) {
+                        current=requireNotNull(store.finishPlan(current,current.copy(closed=true,closeReason="SKIPPED")))
+                    }
+                }
+                "amount","both" -> {
+                    val value=requireNotNull(cents)
+                    store.saveSeries(expected.adjustAmount(value))
+                    if(action=="both") {
+                        val draft=plan.template().copy(baseAmountCents=value,originalAmountCents=value)
+                        store.savePlan(plan.copy(draft=Json.encodeToString(draft),rejected="",reminded=false))
+                    }
+                }
+                else -> error("未知操作")
+            }
+            Unit
+        }
+        "计划已更新"
+    }
+
     suspend fun suggestions(plan:Schedule,entire:Boolean=false):List<TransactionEntity> {
         if(entire) {
             val draft=plan.template()
             return timeline.findPayment(draft.originalCurrency,draft.originalAmountCents,draft.accountId)
-                .filter { draft.samePayment(it) && timeline.linked(it.id)==null }
+                .filter { draft.samePayment(it) && it.id !in plan.rejected.split(",") }
         }
         val span=3*86400000L
         return plan.candidates(store.byProof(plan.due-span,plan.due+span)).filter { timeline.linked(it.id)==null && !it.unknownAccount }
@@ -212,6 +260,12 @@ class MainViewModel @Inject constructor(
         store.atomic {
             require(timeline.plan(plan.id)==plan && !plan.closed) { "计划已更新" }
             val draft=plan.template()
+            if(action=="link" || action=="book") {
+                require(!draft.bookTime().future()) { "请先把计划调整到实际发生时间" }
+                val accounts=listOfNotNull(draft.accountId,draft.targetAccountId)
+                require(accounts.distinct().size==if(draft.type==TransactionType.TRANSFER) 2 else 1)
+                require(accounts.all { store.getAccountById(it)?.let { a -> !a.isArchived && a.deletedAt==null }==true }) { "账户已停用，请先恢复" }
+            }
             val update=when(action) {
                 "cancel" -> plan.copy(closed=true)
                 "enable" -> plan.copy(reminded=false)
@@ -219,10 +273,16 @@ class MainViewModel @Inject constructor(
                 "book" -> {
                     require(!draft.bookTime().future() && suggestions(plan).isEmpty()) { "请先核对日期和候选流水" }
                     require(store.getTransactionById(draft.id)==null)
-                    val tx=draft.copy(userConfirmed=true,createdAt=System.currentTimeMillis(),updatedAt=System.currentTimeMillis())
+                    require(!draft.dateOnly || store.getCalibrationLogs().none {
+                        it.accountId in listOf(draft.accountId,draft.targetAccountId) && it.occurredAt.ledgerDate()==draft.occurredAt.ledgerDate()
+                    }) { "同日有余额校准，请设置实际时分" }
+                    val tx=draft.copy(status=TransactionStatus.BOOKED,reviewReason=null,candidateId=null,userConfirmed=true,createdAt=System.currentTimeMillis(),updatedAt=System.currentTimeMillis())
                     store.upsertTransaction(tx)
                     accountingEngine.applyBalanceEffect(tx)
-                    store.setTransactionTags(tx.id,Json.decodeFromString<List<String>>(plan.tags))
+                    if(tx.type==TransactionType.REFUND) accountingEngine.findAndLinkRefundTarget(tx)
+                    val tags=Json.decodeFromString<List<String>>(plan.tags)+listOfNotNull(preferencesRepository.current().activeAutoTagId)
+                    val active=store.getTags().filter { it.deletedAt==null }.map { it.id }.toSet()
+                    store.setTransactionTags(tx.id,tags.distinct().filter { it in active })
                     plan.copy(linked=tx.id,closed=true)
                 }
                 else -> {
@@ -232,7 +292,7 @@ class MainViewModel @Inject constructor(
                         require(store.getTransactionById(companion.id)==companion && timeline.linked(companion.id)==null)
                         val merged=fusionEngine.mergeTransactionsManually(row.id,companion.id)
                         require(merged!=null && merged.status==TransactionStatus.BOOKED && draft.samePayment(merged)) { "请先核对两份来源和资金账户" }
-                        store.savePlan(plan.copy(linked=merged.id,closed=true))
+                        store.finishPlan(plan,plan.copy(linked=merged.id,closed=true))
                         return@atomic
                     }
                     if(row.status!=TransactionStatus.BOOKED) {
@@ -242,7 +302,8 @@ class MainViewModel @Inject constructor(
                     plan.copy(linked=row.id,closed=true)
                 }
             }
-            store.savePlan(update)
+            store.finishPlan(plan,update)
+            Unit
         }
         "计划已更新"
     }

@@ -21,7 +21,7 @@ class RoomLedgerTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val name = "room-check-" + UUID.randomUUID() + ".db"
     private fun open() = Room.databaseBuilder(context, HowMuchDatabase::class.java, name)
-        .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration, timeMigration).addCallback(timelineCallback).build()
+        .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration, timeMigration,seriesMigration(context)).addCallback(timelineCallback).build()
     private suspend fun withDatabase(block: suspend (HowMuchDatabase) -> Unit) {
         val database = open()
         try { block(database) } finally { database.close() }
@@ -217,7 +217,7 @@ class RoomLedgerTest {
                 override fun getSharedPreferences(key: String, mode: Int) = app.getSharedPreferences("$name-$key", mode)
             }
             fun guarded() = Room.databaseBuilder(context, HowMuchDatabase::class.java, name)
-                .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration, protectedMigration(isolated))
+                .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration, protectedMigration(isolated),seriesMigration(isolated))
                 .addCallback(timelineCallback).build()
             dir.writeText("synthetic blocker")
             val blocked = guarded()
@@ -234,6 +234,13 @@ class RoomLedgerTest {
                 val s = store(db)
                 DatabaseSeeder(db).ensureSeeded()
                 assertTrue(java.io.File(dir,"upgrade-5.hmenc").length()>21L)
+                val upgrade=java.io.File(dir,"upgrade-6.hmenc")
+                assertTrue(upgrade.length()>21L)
+                val guard=com.howmuch.app.data.repository.RestoreGuard(isolated,
+                    LocalEncryptedBackupProvider(s,kotlinx.serialization.json.Json { encodeDefaults=true }),db)
+                assertTrue(upgrade.inputStream().use {
+                    guard.restore(it,"backup-key",java.io.File(dir,"copy.hmenc"),true) { true }.success
+                })
                 assertEquals(97500L,s.getAccountById("D")!!.balanceCents)
                 val legacy = requireNotNull(s.getTransactionById("T"))
                 assertEquals(LEGACY_TRANSFER_REVIEW, legacy.reviewReason)
@@ -394,7 +401,7 @@ class RoomLedgerTest {
 
             // 2. Restore v5 backup into a fresh v6 database
             val restoredFromV5 = Room.databaseBuilder(context, HowMuchDatabase::class.java, v6RestoreName)
-                .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration, timeMigration)
+                .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration, timeMigration,seriesMigration(context))
                 .addCallback(timelineCallback).build()
             try {
                 val s = store(restoredFromV5)
@@ -417,7 +424,7 @@ class RoomLedgerTest {
 
             // 3. v6 cross-month recall, bad backups, and schedule reminder reset on restore
             val v6Db = Room.databaseBuilder(context, HowMuchDatabase::class.java, v6LiveName)
-                .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration, timeMigration)
+                .addMigrations(ledgerMigration, historyMigration, reviewMigration, fundingMigration, timeMigration,seriesMigration(context))
                 .addCallback(timelineCallback).build()
             try {
                 val s = store(v6Db)
@@ -527,7 +534,7 @@ class RoomLedgerTest {
     }
 
     @Test fun eachSchemaOpens() = runBlocking {
-        for (version in 1..5) {
+        for (version in 1..6) {
             context.deleteDatabase(name)
             val input = InstrumentationRegistry.getInstrumentation().context.assets
                 .open("com.howmuch.app.data.local.HowMuchDatabase/$version.json").bufferedReader().use { it.readText() }
@@ -543,10 +550,15 @@ class RoomLedgerTest {
                 }
                 db.execSQL("""INSERT INTO accounts(id,name,type,institution,balanceCents,creditLimitCents,creditUsedCents,currency,isArchived,syncId,createdAt,updatedAt,syncVersion)
                     VALUES ('legacy','Historical','DEBIT_CARD','Test',7300,0,0,'CNY',0,'legacy',1,1,1)""")
+                if(version==6) {
+                    db.execSQL("CREATE TABLE book_stamp(id INTEGER PRIMARY KEY,rev INTEGER NOT NULL)")
+                    db.execSQL("INSERT INTO book_stamp VALUES(1,731)")
+                }
                 db.version = version
             }
             withDatabase { database ->
                 assertEquals(7300L, database.accountDao().getById("legacy")!!.balanceCents)
+                if(version==6) assertEquals(731L,database.openHelper.readableDatabase.revision())
             }
         }
     }
@@ -613,5 +625,91 @@ class RoomLedgerTest {
             originals.forEach { assertEquals(it,s.getTransactionById(it.id)) }
             assertEquals(balance,s.getAccountById(account)!!.balanceCents)
         }
+    }
+
+    @Test fun seriesAdvanceRetryUndoAndRestore() = runBlocking {
+        val dir=java.io.File(context.noBackupFilesDir,name).apply { mkdirs() }
+        try {
+            withDatabase { db ->
+                val s=store(db)
+                val dao=db.timeline()
+                val tx=TransactionEntity(type=TransactionType.EXPENSE,title="月付",accountId=SeedData.ACC_CMB_DEBIT,
+                    baseAmountCents=1500,originalAmountCents=1500,occurredAt=1700000000000L)
+                val series=ScheduleSeries("test",tx.occurredAt,"MONTH",
+                    kotlinx.serialization.json.Json.encodeToString(TransactionEntity.serializer(),tx),"[]")
+                val first=series.instance(0)
+                s.atomic { s.saveSeries(series); s.savePlan(first) }
+                suspend fun book()=s.atomic {
+                    val row=first.template()
+                    s.upsertTransaction(row)
+                    AccountingEngine(s).applyBalanceEffect(row)
+                    s.finishPlan(first,first.copy(closed=true,linked=row.id))
+                }
+                val second=requireNotNull(book())
+                assertTrue(runCatching { book() }.isFailure)
+                assertEquals(-1500L,s.getAccountById(tx.accountId)!!.balanceCents)
+                assertEquals(second,dao.watch().first().single())
+                s.undo(requireNotNull(s.undoToken().first()))
+                assertEquals(0L,s.getAccountById(tx.accountId)!!.balanceCents)
+                assertTrue(s.getAllTransactions().isEmpty())
+                assertEquals(first,dao.allPlans().single())
+                val next=requireNotNull(book())
+                val token=requireNotNull(s.undoToken().first())
+                s.atomic { s.saveSeries(series.copy(paused=true,revision=2)) }
+                assertTrue(dao.due(Long.MAX_VALUE).isEmpty())
+                assertTrue(runCatching { s.undo(token) }.isFailure)
+                assertTrue(runCatching { AccountingEngine(s).softDeleteTransaction(first.id) }.isFailure)
+                val third=s.atomic { requireNotNull(s.finishPlan(next,next.copy(closed=true,closeReason="SKIPPED"))) }
+                assertEquals(2,third.periodIndex)
+                val file=java.io.File(dir,"series.hmenc")
+                PortableLedger.export(db.openHelper.readableDatabase,file,"series-key")
+                s.atomic { s.finishPlan(third,third.copy(closed=true,closeReason="STOPPED")) }
+                assertTrue(dao.watch().first().isEmpty())
+                val provider=LocalEncryptedBackupProvider(s,kotlinx.serialization.json.Json { encodeDefaults=true })
+                val guard=com.howmuch.app.data.repository.RestoreGuard(context,provider,db)
+                assertTrue(file.inputStream().use { guard.restore(it,"series-key",java.io.File(dir,"prev.hmenc")) { true }.success })
+                assertEquals(third.copy(reminded=true),dao.watch().first().single())
+                assertEquals("LINKED",dao.plan(first.id)!!.closeReason)
+                assertEquals("SKIPPED",dao.plan(next.id)!!.closeReason)
+                assertEquals(-1500L,s.entries(first.id).single().deltaCents)
+                assertTrue(dao.series("test")!!.paused)
+            }
+        } finally { dir.deleteRecursively();context.deleteDatabase(name) }
+    }
+
+    @Test fun largeEncryptedFileRoundTrip() = runBlocking {
+        val dir=java.io.File(context.noBackupFilesDir,name).apply { mkdirs() }
+        try {
+            withDatabase { db ->
+                val s=store(db)
+                DatabaseSeeder(db).ensureSeeded()
+                val sample=TransactionEntity(type=TransactionType.EXPENSE,title="large",status=TransactionStatus.PENDING_REVIEW,
+                    accountId=SeedData.ACC_CMB_DEBIT,originalAmountCents=100,baseAmountCents=100,occurredAt=1700000000000L)
+                val generator=java.util.Random(731)
+                fun note()=android.util.Base64.encodeToString(ByteArray(73728).also(generator::nextBytes),android.util.Base64.NO_WRAP)
+                var last=""
+                db.withTransaction {
+                    repeat(480) { i ->
+                        last=note()
+                        db.transactionDao().upsert(sample.copy(id="big-"+i,userNote=last))
+                    }
+                }
+                val file=java.io.File(dir,"large.hmenc")
+                val live=db.openHelper.writableDatabase
+                PortableLedger.export(live,file,"stream-test")
+                assertTrue(file.length()>32L*1024*1024)
+                live.execSQL("DELETE FROM transactions")
+                val guard=com.howmuch.app.data.repository.RestoreGuard(context,
+                    LocalEncryptedBackupProvider(s,kotlinx.serialization.json.Json { encodeDefaults=true }),db)
+                assertTrue(file.inputStream().use { guard.restore(it,"stream-test",java.io.File(dir,"old.hmenc")) { true }.success })
+                assertEquals(480,db.timeline().pendingCount())
+                assertEquals(last,s.getTransactionById("big-479")!!.userNote)
+                live.execSQL("DELETE FROM transactions")
+                db.transactionDao().upsert(sample.copy(userNote="a".repeat(1048576)))
+                PortableLedger.export(live,java.io.File(dir,"limit.hmenc"),"stream-test")
+                db.transactionDao().upsert(sample.copy(userNote="a".repeat(1048577)))
+                assertTrue(runCatching { PortableLedger.export(live,java.io.File(dir,"over.hmenc"),"stream-test") }.isFailure)
+            }
+        } finally { dir.deleteRecursively();context.deleteDatabase(name) }
     }
 }

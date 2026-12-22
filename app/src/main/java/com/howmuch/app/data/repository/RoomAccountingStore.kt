@@ -2,6 +2,9 @@ package com.howmuch.app.data.repository
 
 import androidx.room.withTransaction
 import com.howmuch.app.data.local.entity.PreviousValues
+import com.howmuch.app.data.local.ScheduleSeries
+import com.howmuch.app.data.local.Schedule
+import com.howmuch.app.domain.engine.instance
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 import com.howmuch.app.data.local.DatabaseSeeder
@@ -38,9 +41,39 @@ class RoomAccountingStore @Inject constructor(
         db.timeline().save(plan)
     }
 
+    suspend fun saveSeries(series:ScheduleSeries) {
+        requireNotNull(coroutineContext[UndoFrame]).capture("series",series.id) {
+            PreviousValues(series.id,series=db.timeline().series(series.id))
+        }
+        db.timeline().saveSeries(series)
+    }
+
+    suspend fun finishPlan(before:Schedule,after:Schedule):Schedule? {
+        check(coroutineContext[UndoFrame]!=null)
+        require(!before.closed && before==db.timeline().plan(before.id)) { "计划已更新" }
+        require(before.id==after.id && before.seriesId==after.seriesId && before.periodIndex==after.periodIndex)
+        if(before.seriesId==null || !after.closed) {
+            savePlan(after)
+            return null
+        }
+        val series=requireNotNull(db.timeline().series(before.seriesId))
+        require(!series.stopped)
+        val reason=if(after.linked!=null) "LINKED" else after.closeReason
+        require(reason in setOf("LINKED","SKIPPED","STOPPED") && (reason=="LINKED")== (after.linked!=null))
+        savePlan(after.copy(closeReason=reason))
+        if(reason=="STOPPED") {
+            saveSeries(series.copy(stopped=true,revision=series.revision+1))
+            return null
+        }
+        val next=series.instance(requireNotNull(before.periodIndex)+1)
+        savePlan(next)
+        return next
+    }
+
     override suspend fun relink(id:String,target:String?) {
         val plan=attachedPlan(id)?:return
         require(target==null || attachedPlan(target)==null)
+        require(target!=null || plan.seriesId==null) { "周期已推进，请先核对后续期次，无法直接删除关联流水" }
         savePlan(plan.copy(linked=target,closed=target!=null,reminded=true))
     }
     override suspend fun entries(id: String) = db.transactionDao().entries(id)
@@ -65,7 +98,10 @@ class RoomAccountingStore @Inject constructor(
         val id = key.substringAfter('/')
         val current = when (key.substringBefore('/')) {
             "tx" -> listOf(getTransactionById(id), getTagIdsForTransaction(id).sorted(),
-                entries(id).sortedBy { it.accountId }, getRelatedTransactions(id).map { it.id }.sorted())
+                entries(id).sortedBy { it.accountId }, getRelatedTransactions(id).map { it.id }.sorted()).let {
+                val linked=attachedPlan(id)
+                if(linked==null) it else it+linked
+            }
             "schedule" -> db.timeline().plan(id)
             "account" -> listOf(getAccountById(id),getCalibrationLogs().filter { it.accountId == id }.map { it.id }.sorted())
             "log" -> listOf(getCalibrationLogs().singleOrNull { it.id == id })

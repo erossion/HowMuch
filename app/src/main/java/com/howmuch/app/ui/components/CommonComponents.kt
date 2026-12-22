@@ -423,7 +423,7 @@ fun AddTransactionSheet(
                     TimeField(bookTime) { bookTime = it }
                     if (bookTime.future()) {
                         Text(
-                            "未来日期将保存为计划，确认实际发生后才入账。",
+                            "未来日期保存为计划，可在待处理中心设为每周或每月。确认发生后才入账。",
                             style = MaterialTheme.typography.bodySmall,
                             color = warningColor()
                         )

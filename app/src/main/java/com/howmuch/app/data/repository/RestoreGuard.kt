@@ -50,6 +50,10 @@ class RestoreGuard @Inject constructor(
                     Stamp(snapshot.exportedAt,0,snapshot.transactions.count { it.deletedAt==null }.toLong())
                 }
                 val trial = stage.openHelper.writableDatabase
+                if(migration) {
+                    require(magic==StreamEnvelope.MAGIC)
+                    DatabaseSeeder(stage).ensureSeeded()
+                }
                 PortableLedger.validate(trial)
                 stage.accountDao().getAllRaw()
                 stage.categoryDao().getAllRaw()
@@ -67,10 +71,33 @@ class RestoreGuard @Inject constructor(
                     cursor=requireNotNull(stage.timeline().position(page.last().id))
                 }
                 val json=kotlinx.serialization.json.Json
-                for(plan in stage.timeline().allPlans()) {
-                    val tx=plan.template()
-                    require(tx.id==plan.id && tx.occurredAt==plan.due && tx.baseAmountCents>0)
-                    json.decodeFromString<List<String>>(plan.tags)
+                suspend fun checkTemplate(tx:com.howmuch.app.data.local.entity.TransactionEntity,due:Long) {
+                    require(tx.occurredAt==due && tx.baseAmountCents>0 && tx.originalAmountCents>0 &&
+                        tx.exchangeRate.isFinite() && tx.exchangeRate>0 && tx.deletedAt==null &&
+                        tx.fundsAt==null && tx.sourceAt==null && tx.evidence.isEmpty() && tx.externalOrderNo==null)
+                    require(stage.accountDao().getById(tx.accountId)!=null)
+                    if(tx.type==com.howmuch.app.domain.model.TransactionType.TRANSFER) {
+                        require(tx.targetAccountId!=tx.accountId && stage.accountDao().getById(requireNotNull(tx.targetAccountId))!=null)
+                    } else require(tx.targetAccountId==null)
+                }
+                trial.query("SELECT anchor,draft,tags FROM schedule_series").use { cursor ->
+                    while(cursor.moveToNext()) {
+                        val template=json.decodeFromString<com.howmuch.app.data.local.entity.TransactionEntity>(cursor.getString(1))
+                        checkTemplate(template,cursor.getLong(0))
+                        json.decodeFromString<List<String>>(cursor.getString(2))
+                    }
+                }
+                var afterPlan=""
+                while(true) {
+                    val plans=stage.timeline().planPage(afterPlan)
+                    if(plans.isEmpty()) break
+                    afterPlan=plans.last().id
+                    for(plan in plans) {
+                        val tx=plan.template()
+                        require(tx.id==plan.id)
+                        checkTemplate(tx,plan.due)
+                        json.decodeFromString<List<String>>(plan.tags)
+                    }
                 }
                 trial.query("SELECT beforeJson,afterJson FROM time_changes").use { rows ->
                     while(rows.moveToNext()) {
@@ -80,7 +107,8 @@ class RestoreGuard @Inject constructor(
                     }
                 }
                 check(trial.number("SELECT count(*) FROM transactions WHERE deletedAt IS NULL")==stamp.count)
-                val summary = "备份时间 ${java.util.Date(stamp.time)}，共 ${stamp.count} 笔。将整账替换，包括其他年份。原账将用本次密码另存。"
+                val seriesCount=trial.number("SELECT count(*) FROM schedule_series")
+                val summary = "周期系列 $seriesCount 个。备份时间 ${java.util.Date(stamp.time)}，共 ${stamp.count} 笔。将整账替换，包括其他年份。原账将用本次密码另存。"
                 if(!approve(summary)) return@withLock SyncResult(false,"已取消，账本未变")
                 check(live.revision()==revision)
                 val next = File(root,"before-${UUID.randomUUID()}.hmenc")

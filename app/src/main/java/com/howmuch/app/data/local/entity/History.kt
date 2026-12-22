@@ -23,6 +23,7 @@ data class PreviousValues(
     val rawMerged: Boolean? = null,
     val rawUpdated: Long? = null,
     val plan: com.howmuch.app.data.local.Schedule? = null,
+    val series: com.howmuch.app.data.local.ScheduleSeries? = null,
     val planAware: Boolean = false
 )
 

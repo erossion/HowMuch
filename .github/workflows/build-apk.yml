@@ -72,6 +72,10 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/feat/') || github.ref == 'refs/heads/main'))
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [29, 35]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -88,7 +92,7 @@ jobs:
       - run: ./gradlew assembleBeta assembleBetaAndroidTest
       - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 35
+          api-level: ${{ matrix.api }}
           arch: x86_64
           disable-animations: true
           script: ./gradlew connectedBetaAndroidTest
@@ -106,14 +110,14 @@ jobs:
                       failure = next(iter(case))
                       detail = (failure.get("message") or "") + " " + (failure.text or "")
                       print("::error::" + name + " " + detail.replace("\n", " ")[:420])
-          for name in ["eachSchemaOpens", "cashAndPendingTies", "hugeLedgerProtectionAndOldBackup","movedEvidenceUndoAndPlan","repairSurvivesRestartAndProtectsLaterChanges", "storagePageShowsUsageAndStartsDisabled", "encryptedRotationAndTrialRestore", "calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries", "v5AndV6BackupRestoreAndCrossMonthSuspectRecall"]:
+          for name in ["seriesAdvanceRetryUndoAndRestore","largeEncryptedFileRoundTrip","threeSupplementsUndoAsOneCommand","eachSchemaOpens", "cashAndPendingTies", "hugeLedgerProtectionAndOldBackup","movedEvidenceUndoAndPlan","repairSurvivesRestartAndProtectsLaterChanges", "storagePageShowsUsageAndStartsDisabled", "encryptedRotationAndTrialRestore", "calendarAndSearchScope", "rollbackAndConcurrentRetryAcrossReopen", "v1UpgradePreservesBalancesAndRebuildsEntries", "v5AndV6BackupRestoreAndCrossMonthSuspectRecall"]:
               if not cases.get(name):
                   raise RuntimeError("Missing or failing test " + name)
               print("::notice::Passed " + name)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Room-instrumentation-${{ github.run_number }}
+          name: Room-instrumentation-${{ github.run_number }}-${{ matrix.api }}
           path: app/build/reports/androidTests/connected/
   build:
     # Named repository pushes only. Pull requests never use the release signer.
@@ -255,7 +259,11 @@ jobs:
             echo '请下载 **app-release.apk**。安装前请将加密备份另存到应用外，并保管密码。正式版沿用原签名，可以直接覆盖升级。'
             echo
             echo 'Beta 和正式版使用独立账本。若从 Beta 切换，请先备份两个账本，恢复备份会替换目标账本。'
-            if [[ "$TAG" == v2.3.0 ]]; then
+            if [[ "$TAG" == v2.4.0 ]]; then
+              echo "- 支持每周、每月循环计划，在待处理中心设置。到期提醒，确认发生后才入账。可改期、调整金额、暂停、跳过漏期或停止。"
+              echo "- 旧计划保留为单次。升级时自动生成本机保护副本。建议先另存加密备份并留足空间，升级时请等待账本打开。"
+              echo "- 继续支持旧版备份。整账恢复后请核对计划并手动恢复提醒。"
+            elif [[ "$TAG" == v2.3.0 ]]; then
               echo
               echo '优化流水与待处理翻页、重复核对和统计刷新。批量补充凭据不会新增入账，操作前请逐组核对。新增按商户归类、规则管理、收支速览和桌面快捷入口。数据库保持 v6。'
             elif [[ "$TAG" == v2.2.1 ]]; then

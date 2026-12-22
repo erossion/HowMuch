@@ -1214,8 +1214,9 @@ private fun PlanPendingItem(vm: MainViewModel, state: MainUiState, plan: Schedul
                 if (plan.reminded) {
                     TextButton(onClick = { vm.resolve(plan, action = "enable") }) { Text("恢复提醒") }
                 }
-                TextButton(onClick = { vm.resolve(plan, action = "cancel") }) { Text("取消计划") }
+                if(plan.seriesId==null) TextButton(onClick = { vm.resolve(plan, action = "cancel") }) { Text("取消计划") }
             }
+            RecurrenceControls(vm,plan)
         }
     }
 }

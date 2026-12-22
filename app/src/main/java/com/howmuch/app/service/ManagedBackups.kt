@@ -321,6 +321,8 @@ class EncryptedBackupWorker @AssistedInject constructor(
     private val backups: ManagedBackups
 ) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
+        val app=applicationContext as com.howmuch.app.HowMuchApplication
+        if(app.startup.value!=com.howmuch.app.HowMuchApplication.Startup.READY) return Result.retry()
         backups.runScheduled()
         return Result.success()
     }

@@ -540,7 +540,7 @@ class PreUiHardeningTest {
     @Test
     fun portableLedgerFrozenSchemasMatchRoomJsonAssets() {
         val json = Json
-        for (version in listOf(5, 6)) {
+        for (version in listOf(5, 6, 7)) {
             val file = File("schemas/com.howmuch.app.data.local.HowMuchDatabase/$version.json")
                 .takeIf { it.exists() }
                 ?: File("app/schemas/com.howmuch.app.data.local.HowMuchDatabase/$version.json")

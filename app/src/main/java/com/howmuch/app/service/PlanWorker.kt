@@ -19,13 +19,15 @@ fun schedulePlans(context:Context) {
 class PlanWorker @AssistedInject constructor(@Assisted context:Context,@Assisted params:WorkerParameters,
     private val database:HowMuchDatabase):CoroutineWorker(context,params) {
     override suspend fun doWork():Result {
+        val app=applicationContext as com.howmuch.app.HowMuchApplication
+        if(app.startup.value!=com.howmuch.app.HowMuchApplication.Startup.READY) return Result.retry()
         val manager=applicationContext.getSystemService(NotificationManager::class.java)
         if(!manager.areNotificationsEnabled()) return Result.success()
         val plans=database.timeline()
         val due=plans.due(System.currentTimeMillis())
         if(due.isEmpty()) return Result.success()
         manager.createNotificationChannel(NotificationChannel("plans","计划到期提醒",NotificationManager.IMPORTANCE_DEFAULT))
-        val open=PendingIntent.getActivity(applicationContext,0,Intent(applicationContext,MainActivity::class.java),
+        val open=PendingIntent.getActivity(applicationContext,0,Intent(applicationContext,MainActivity::class.java).setAction("howmuch.plans"),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         try {
             manager.notify(63007,Notification.Builder(applicationContext,"plans").setSmallIcon(android.R.drawable.ic_popup_reminder)

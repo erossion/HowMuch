@@ -19,6 +19,8 @@ class SummaryWorker @AssistedInject constructor(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        val app=applicationContext as com.howmuch.app.HowMuchApplication
+        if(app.startup.value!=com.howmuch.app.HowMuchApplication.Startup.READY) return Result.retry()
         val settings = preferencesRepository.current()
         if ((settings.notificationMode == NotificationMode.PERIODIC_SUMMARY ||
                 settings.notificationMode == NotificationMode.HYBRID) &&
